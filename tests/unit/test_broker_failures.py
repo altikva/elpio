@@ -319,6 +319,7 @@ class FakeNatsMsg:
         self.data = data
         self.error = error
         self.calls = []
+        self.nak_delays = []
         self.num_delivered = num_delivered
         self.queue = None
 
@@ -334,8 +335,9 @@ class FakeNatsMsg:
     async def ack(self):
         await self._record("ack")
 
-    async def nak(self):
+    async def nak(self, delay=None):
         await self._record("nak")
+        self.nak_delays.append(delay)
         if self.queue is not None:
             self.num_delivered += 1
             self.queue.append(self)
@@ -490,16 +492,38 @@ def test_nats_exhausted_failure_publishes_then_acks(nats_module, nats_broker):
     assert raw.calls == ["ack"]
 
 
-def test_nats_failed_dead_letter_publish_is_logged_and_still_acks(
-    nats_module, nats_broker, caplog
-):
-    # Pins today's behaviour: the message is acked although the dead-letter
-    # publish failed, so it is lost.
+def test_nats_failed_dead_letter_publish_naks_with_a_delay(nats_module, nats_broker, caplog):
     nats_module.client.js.publish_error = ConnectionError("lost")
     raw = _deliver(nats_broker, FakeNatsMsg())
     _step(nats_broker, 500, max_attempts=1)
-    assert "NatsBroker: dead_letter publish failed" in caplog.text
-    assert raw.calls == ["ack"]
+    assert raw.calls == ["nak"]
+    assert raw.nak_delays == [brokers._NATS_DEAD_LETTER_RETRY_SECONDS]
+    assert nats_broker._inflight == {}
+    assert "dead_letter publish to 'jobs.dead' failed" in caplog.text
+    assert "stream must cover that subject" in caplog.text
+
+
+def test_nats_redelivery_goes_to_the_dead_letter_subject_again(nats_module, nats_broker):
+    js = nats_module.client.js
+    js.publish_error = ConnectionError("lost")
+    raw = _deliver(nats_broker, FakeNatsMsg())
+    _step(nats_broker, 500, max_attempts=3)
+    _step(nats_broker, 500, max_attempts=3)
+    _step(nats_broker, 500, max_attempts=3)
+    assert js.published == []
+
+    js.publish_error = None
+    _step(nats_broker, 500, max_attempts=3)
+    assert js.published == [("jobs.dead", b'{"n": 1}')]
+    assert raw.calls == ["nak", "nak", "nak", "ack"]
+    assert nats_broker._sub.messages == []
+
+
+def test_nats_failed_dead_letter_nak_is_logged_not_raised(nats_module, nats_broker, caplog):
+    nats_module.client.js.publish_error = ConnectionError("lost")
+    _deliver(nats_broker, FakeNatsMsg(error=ConnectionError("lost")))
+    assert _step(nats_broker, 500, max_attempts=1) is True
+    assert "NatsBroker: dead_letter nak failed" in caplog.text
 
 
 def test_nats_clean_close_closes_connection_and_loop(nats_module):

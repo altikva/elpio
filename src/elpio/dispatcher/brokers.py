@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 _REDIS_RETRY_PREFIX = b"elpio-envelope:v1:"
 # RabbitMQ message header holding the number of failed attempts.
 _RABBITMQ_ATTEMPTS_HEADER = "x-elpio-attempts"
+# How long NATS waits before redelivering a message that could not be
+# dead-lettered. Without a delay a missing stream would make it loop at full speed.
+_NATS_DEAD_LETTER_RETRY_SECONDS = 30
 
 
 @dataclass
@@ -317,6 +320,10 @@ class NatsBroker(Broker):
     an async dispatcher core that awaits the nats client natively; until then we
     guard every ``run_until_complete`` so a transient failure (a dropped
     connection mid-ack, say) logs and is swallowed instead of crashing the loop.
+
+    A JetStream stream must cover the dead-letter subject (``<queue>.dead`` by
+    default), otherwise publishing to it fails. The message is then not acked: it
+    is redelivered after a delay until the dead-letter publish succeeds.
     """
 
     def __init__(
@@ -404,11 +411,24 @@ class NatsBroker(Broker):
             self._run(raw.nak() if requeue else raw.term(), what="nack")
 
     def dead_letter(self, msg: Message) -> None:
-        self._run(
-            self._js.publish(self._dlq, json.dumps(msg.body).encode()),
-            what="dead_letter publish",
-        )
         raw = self._inflight.pop(msg.id, None)
+        try:
+            self._loop.run_until_complete(
+                self._js.publish(self._dlq, json.dumps(msg.body).encode())
+            )
+        except Exception:
+            # Not through _run: acking after a failed publish would lose the message.
+            logger.exception(
+                "NatsBroker: dead_letter publish to %r failed; a JetStream stream must "
+                "cover that subject. The message is not acked and will be redelivered.",
+                self._dlq,
+            )
+            if raw is not None:
+                self._run(
+                    raw.nak(delay=_NATS_DEAD_LETTER_RETRY_SECONDS),
+                    what="dead_letter nak",
+                )
+            return
         if raw is not None:
             self._run(raw.ack(), what="dead_letter ack")
 

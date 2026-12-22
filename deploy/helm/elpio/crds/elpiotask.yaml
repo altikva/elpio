@@ -83,7 +83,13 @@ spec:
                         tokenEnv:
                           type: string
                           description: Env var name holding an auth token (NATS).
-                queue: { type: string }
+                queue:
+                  type: string
+                  description: >-
+                    Queue to consume. For NATS this is the JetStream subject, and
+                    a stream must also cover the dead-letter subject
+                    <queue>.dead, or exhausted messages are redelivered until one
+                    does.
                 handlerService:
                   type: string
                   description: Name of an ElpioService that handles dequeued tasks.

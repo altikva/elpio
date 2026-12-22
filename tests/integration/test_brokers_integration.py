@@ -111,3 +111,48 @@ def test_nats_jetstream_roundtrip():
         broker.ack(msg)
     finally:
         broker.close()  # drain the connection so no coroutine outlives the loop
+
+
+def test_nats_uncovered_dead_letter_subject_redelivers(monkeypatch):
+    nats = pytest.importorskip("nats")
+    import asyncio
+    import time
+
+    from elpio.dispatcher import brokers
+
+    addr = os.getenv("ELPIO_NATS_ADDRESS", "localhost:4222")
+    queue = f"{QUEUE}-nodlq"
+
+    async def provision_and_publish():
+        nc = await nats.connect(f"nats://{addr}")
+        js = nc.jetstream()
+        try:
+            await js.delete_stream(queue)
+        except Exception:
+            pass
+        # The stream covers the work subject only, not ``<queue>.dead``.
+        await js.add_stream(name=queue, subjects=[queue])
+        await js.publish(queue, json.dumps({"task": "d"}).encode())
+        await nc.close()
+
+    try:
+        asyncio.run(provision_and_publish())
+    except Exception as exc:  # pragma: no cover - env dependent
+        pytest.skip(f"nats/jetstream unavailable: {exc}")
+
+    monkeypatch.setattr(brokers, "_NATS_DEAD_LETTER_RETRY_SECONDS", 1)
+    broker = brokers.NatsBroker(addr, queue)
+    try:
+        first = broker.poll()
+        assert first is not None and first.body == {"task": "d"}
+        broker.dead_letter(first)
+
+        deadline = time.monotonic() + 15
+        again = None
+        while again is None and time.monotonic() < deadline:
+            again = broker.poll()
+        assert again is not None and again.body == {"task": "d"}
+        assert again.attempts == 1
+        broker.ack(again)
+    finally:
+        broker.close()
