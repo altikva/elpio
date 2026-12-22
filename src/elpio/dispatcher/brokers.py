@@ -10,10 +10,15 @@
 
 ``MemoryBroker`` backs tests and local dev; ``RedisBroker`` is the first real
 backend (a Redis list used as a queue). NATS/RabbitMQ are follow-ups.
+
+A redelivery comes back from ``poll()`` as a new ``Message``, so each adapter
+has to restore ``attempts`` from what its broker holds; without that the
+dispatcher never reaches ``max_attempts`` and a failing message loops forever.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -23,6 +28,12 @@ from typing import Any, Iterable, List, Optional
 from elpio.dispatcher.core import Broker, Message
 
 logger = logging.getLogger(__name__)
+
+# Marks a Redis entry the dispatcher requeued. Producers push raw JSON, and no
+# JSON document can start this way, so their bodies are never read as envelopes.
+_REDIS_RETRY_PREFIX = b"elpio-envelope:v1:"
+# RabbitMQ message header holding the number of failed attempts.
+_RABBITMQ_ATTEMPTS_HEADER = "x-elpio-attempts"
 
 
 @dataclass
@@ -129,6 +140,8 @@ class MemoryBroker(Broker):
 class RedisBroker(Broker):
     """A Redis list as a FIFO queue (LPOP to consume, RPUSH to requeue).
 
+    A requeued message that has failed is stored as a prefixed envelope holding
+    its attempt count and body; anything else on the list is a raw JSON body.
     Messages that exhaust their retries are RPUSHed to a dead-letter list
     (``dlq``, defaulting to ``"<queue>:dead"``) instead of being dropped.
     """
@@ -167,23 +180,41 @@ class RedisBroker(Broker):
         raw = self._client.lpop(self._queue)
         if raw is None:
             return None
+        data = raw.encode() if isinstance(raw, str) else raw
+        attempts = 0
+        if data.startswith(_REDIS_RETRY_PREFIX):
+            envelope = json.loads(data[len(_REDIS_RETRY_PREFIX) :])
+            attempts, body = envelope["attempts"], envelope["body"]
+        else:
+            body = json.loads(data)
         self._seq += 1
-        return Message(id=f"{self._queue}-{self._seq}", body=json.loads(raw))
+        return Message(id=f"{self._queue}-{self._seq}", body=body, attempts=attempts)
 
     def ack(self, msg: Message) -> None:
         # LPOP already removed it; nothing to do.
         return None
 
     def nack(self, msg: Message, requeue: bool = True) -> None:
-        if requeue:
-            self._client.rpush(self._queue, json.dumps(msg.body))
+        if not requeue:
+            return
+        if msg.attempts:
+            envelope = {"attempts": msg.attempts, "body": msg.body}
+            entry = _REDIS_RETRY_PREFIX.decode() + json.dumps(envelope)
+        else:
+            entry = json.dumps(msg.body)
+        self._client.rpush(self._queue, entry)
 
     def dead_letter(self, msg: Message) -> None:
         self._client.rpush(self._dlq, json.dumps(msg.body))
 
 
 class RabbitMQBroker(Broker):
-    """A durable RabbitMQ queue consumed one message at a time (basic_get)."""
+    """A durable RabbitMQ queue consumed one message at a time (basic_get).
+
+    A requeue cannot change a delivery's headers, so a retry is published again
+    with the attempt count and the original is acked afterwards. A crash between
+    the two leaves a duplicate rather than losing the message.
+    """
 
     def __init__(
         self,
@@ -214,6 +245,9 @@ class RabbitMQBroker(Broker):
             params["ssl_options"] = pika.SSLOptions(ctx, server_hostname=host)
         self._conn = pika.BlockingConnection(pika.ConnectionParameters(**params))
         self._ch = self._conn.channel()
+        # Make a publish raise when the broker does not take the message, so an
+        # original is only acked once its copy is safe.
+        self._ch.confirm_delivery()
         self._queue = queue
         self._dlq = dlq or f"{queue}.dead"
         self._ch.queue_declare(queue=queue, durable=True)
@@ -221,28 +255,54 @@ class RabbitMQBroker(Broker):
         self._inflight: dict = {}
 
     def poll(self) -> Optional[Message]:
-        method, _props, body = self._ch.basic_get(self._queue, auto_ack=False)
+        method, props, body = self._ch.basic_get(self._queue, auto_ack=False)
         if method is None:
             return None
         mid = str(method.delivery_tag)
-        self._inflight[mid] = method.delivery_tag
-        return Message(id=mid, body=json.loads(body))
+        self._inflight[mid] = (method.delivery_tag, props, body)
+        attempts = (props.headers or {}).get(_RABBITMQ_ATTEMPTS_HEADER, 0)
+        return Message(id=mid, body=json.loads(body), attempts=attempts)
 
     def ack(self, msg: Message) -> None:
-        tag = self._inflight.pop(msg.id, None)
-        if tag is not None:
-            self._ch.basic_ack(tag)
+        delivery = self._inflight.pop(msg.id, None)
+        if delivery is not None:
+            self._ch.basic_ack(delivery[0])
 
     def nack(self, msg: Message, requeue: bool = True) -> None:
-        tag = self._inflight.pop(msg.id, None)
-        if tag is not None:
-            self._ch.basic_nack(tag, requeue=requeue)
+        delivery = self._inflight.get(msg.id)
+        if delivery is None:
+            return
+        tag, props, body = delivery
+        if requeue:
+            self._republish(props, body, msg.attempts)
+            self._ch.basic_ack(tag)
+        else:
+            self._ch.basic_nack(tag, requeue=False)
+        del self._inflight[msg.id]
+
+    def _republish(self, props: Any, body: bytes, attempts: int) -> None:
+        """Put a copy of a delivery at the back of the queue with its count."""
+        headers = dict(props.headers or {})
+        # CC would send a copy of every retry to the queues it names.
+        headers.pop("CC", None)
+        headers[_RABBITMQ_ATTEMPTS_HEADER] = attempts
+        retry = copy.copy(props)
+        retry.headers = headers
+        # RabbitMQ refuses a user_id other than the publishing connection's user.
+        retry.user_id = None
+        self._ch.basic_publish(
+            exchange="",
+            routing_key=self._queue,
+            body=body,
+            properties=retry,
+            mandatory=True,
+        )
 
     def dead_letter(self, msg: Message) -> None:
         self._ch.basic_publish(exchange="", routing_key=self._dlq, body=json.dumps(msg.body))
-        tag = self._inflight.pop(msg.id, None)
-        if tag is not None:
-            self._ch.basic_ack(tag)
+        delivery = self._inflight.pop(msg.id, None)
+        if delivery is not None:
+            self._ch.basic_ack(delivery[0])
 
 
 class NatsBroker(Broker):
@@ -329,7 +389,9 @@ class NatsBroker(Broker):
         self._seq += 1
         mid = str(self._seq)
         self._inflight[mid] = raw
-        return Message(id=mid, body=json.loads(raw.data))
+        # JetStream counts this delivery too; ``attempts`` counts past failures.
+        attempts = raw.metadata.num_delivered - 1
+        return Message(id=mid, body=json.loads(raw.data), attempts=attempts)
 
     def ack(self, msg: Message) -> None:
         raw = self._inflight.pop(msg.id, None)

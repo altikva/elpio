@@ -5,8 +5,10 @@
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the broker adapters' failure paths: connect
-#              errors, ack and nack after the handler, and close.
+#              errors, ack and nack after the handler, the retry count across
+#              redeliveries, and close.
 
+import json
 import sys
 import types
 
@@ -84,10 +86,39 @@ def test_redis_success_consumes_the_message(redis_module):
     assert broker._client.lists == {"jobs": []}
 
 
-def test_redis_failure_requeues_the_body(redis_module):
+def test_redis_failure_requeues_the_body_with_its_retry_count(redis_module):
     broker = _redis_broker('{"n": 1}')
     _step(broker, 500)
+    again = broker.poll()
+    assert (again.body, again.attempts) == ({"n": 1}, 1)
+
+
+def test_redis_requeue_without_a_failure_keeps_the_raw_body(redis_module):
+    broker = _redis_broker('{"n": 1}')
+    broker.nack(broker.poll())
     assert broker._client.lists == {"jobs": ['{"n": 1}']}
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"attempts": 2, "body": {"n": 1}},
+        {"elpio-envelope": {"attempts": 2}},
+        "elpio-envelope:v1:{}",
+        [1, 2],
+    ],
+)
+def test_redis_producer_body_is_never_read_as_an_envelope(redis_module, body):
+    msg = _redis_broker(json.dumps(body)).poll()
+    assert (msg.body, msg.attempts) == (body, 0)
+
+
+def test_redis_reads_an_envelope_returned_as_bytes(redis_module):
+    broker = _redis_broker('{"n": 1}')
+    _step(broker, 500)
+    items = broker._client.lists["jobs"]
+    items[0] = items[0].encode() if isinstance(items[0], str) else items[0]
+    assert broker.poll().attempts == 1
 
 
 def test_redis_exhausted_failure_goes_to_the_dead_letter_list(redis_module):
@@ -105,28 +136,54 @@ def test_redis_nack_without_requeue_drops_the_message(redis_module):
 # ---- RabbitMQ ---------------------------------------------------------------
 
 
+def _properties(headers=None, user_id=None, content_type=None):
+    return types.SimpleNamespace(headers=headers, user_id=user_id, content_type=content_type)
+
+
 class FakeChannel:
+    """The ``jobs`` queue plus a record of every call made on the channel."""
+
     def __init__(self):
-        self.deliveries = []
+        self.deliveries = []  # (tag, body) or (tag, body, properties)
+        self.unacked = {}
         self.calls = []
+        self.publishes = []  # (routing_key, body, properties, mandatory)
+        self.confirms = False
+        self._tag = 100
 
     def queue_declare(self, queue, durable):
         pass
 
+    def confirm_delivery(self):
+        self.confirms = True
+
+    def _enqueue(self, body, properties):
+        self._tag += 1
+        self.deliveries.append((self._tag, body, properties))
+
     def basic_get(self, queue, auto_ack):
         if not self.deliveries:
             return None, None, None
-        tag, body = self.deliveries.pop(0)
-        return types.SimpleNamespace(delivery_tag=tag), None, body
+        tag, body, *rest = self.deliveries.pop(0)
+        properties = rest[0] if rest else _properties()
+        self.unacked[tag] = (body, properties)
+        return types.SimpleNamespace(delivery_tag=tag), properties, body
 
     def basic_ack(self, tag):
         self.calls.append(("ack", tag))
+        self.unacked.pop(tag, None)
 
     def basic_nack(self, tag, requeue):
         self.calls.append(("nack", tag, requeue))
+        delivery = self.unacked.pop(tag, None)
+        if requeue and delivery:
+            self._enqueue(*delivery)
 
-    def basic_publish(self, exchange, routing_key, body):
+    def basic_publish(self, exchange, routing_key, body, properties=None, mandatory=False):
         self.calls.append(("publish", routing_key, body))
+        self.publishes.append((routing_key, body, properties, mandatory))
+        if routing_key == "jobs":
+            self._enqueue(body, properties)
 
 
 class FakeConnection:
@@ -185,11 +242,53 @@ def test_rabbitmq_success_acks_the_delivery_once(pika_module):
     assert broker._ch.calls == [("ack", 7)]
 
 
-def test_rabbitmq_failure_nacks_with_requeue(pika_module):
+def test_rabbitmq_failure_republishes_then_acks(pika_module):
     broker = _rabbit_broker((7, b'{"n": 1}'))
     _step(broker, 500)
     broker.nack(Message(id="7"))  # no longer in flight
-    assert broker._ch.calls == [("nack", 7, True)]
+    assert broker._ch.calls == [("publish", "jobs", b'{"n": 1}'), ("ack", 7)]
+
+
+def test_rabbitmq_republish_is_confirmed_and_must_be_routable(pika_module):
+    broker = _rabbit_broker((7, b'{"n": 1}'))
+    _step(broker, 500)
+    assert broker._ch.confirms is True
+    assert broker._ch.publishes[0][3] is True
+
+
+def test_rabbitmq_republish_keeps_the_producer_properties(pika_module):
+    original = _properties(
+        headers={"trace": "abc", "CC": ["audit"]},
+        user_id="producer",
+        content_type="application/json",
+    )
+    broker = _rabbit_broker((7, b'{"n": 1}', original))
+    _step(broker, 500)
+    sent = broker._ch.publishes[0][2]
+    # CC would copy each retry to other queues; a foreign user_id is refused.
+    assert sent.headers == {"trace": "abc", "x-elpio-attempts": 1}
+    assert sent.user_id is None
+    assert sent.content_type == "application/json"
+    assert original.headers == {"trace": "abc", "CC": ["audit"]}
+
+
+def test_rabbitmq_nack_without_requeue_rejects_the_delivery(pika_module):
+    broker = _rabbit_broker((7, b'{"n": 1}'))
+    broker.nack(broker.poll(), requeue=False)
+    assert broker._ch.calls == [("nack", 7, False)]
+
+
+def test_rabbitmq_failed_republish_leaves_the_delivery_unacked(pika_module):
+    broker = _rabbit_broker((7, b'{"n": 1}'))
+
+    def lose_connection(**kwargs):
+        raise ConnectionError("lost")
+
+    broker._ch.basic_publish = lose_connection
+    with pytest.raises(ConnectionError):
+        _step(broker, 500)
+    assert broker._ch.calls == []
+    assert list(broker._inflight) == ["7"]
 
 
 def test_rabbitmq_exhausted_failure_publishes_then_acks(pika_module):
@@ -209,17 +308,23 @@ def test_rabbitmq_failed_dead_letter_publish_leaves_the_delivery_unacked(pika_mo
     with pytest.raises(ConnectionError):
         broker.dead_letter(msg)
     assert broker._ch.calls == []
-    assert broker._inflight == {"7": 7}
+    assert list(broker._inflight) == ["7"]
 
 
 # ---- NATS -------------------------------------------------------------------
 
 
 class FakeNatsMsg:
-    def __init__(self, data=b'{"n": 1}', error=None):
+    def __init__(self, data=b'{"n": 1}', error=None, num_delivered=1):
         self.data = data
         self.error = error
         self.calls = []
+        self.num_delivered = num_delivered
+        self.queue = None
+
+    @property
+    def metadata(self):
+        return types.SimpleNamespace(num_delivered=self.num_delivered)
 
     async def _record(self, name):
         if self.error:
@@ -231,6 +336,9 @@ class FakeNatsMsg:
 
     async def nak(self):
         await self._record("nak")
+        if self.queue is not None:
+            self.num_delivered += 1
+            self.queue.append(self)
 
     async def term(self):
         await self._record("term")
@@ -244,7 +352,11 @@ class FakeSubscription:
     async def fetch(self, batch, timeout):
         if self.error:
             raise self.error
-        return [self.messages.pop(0)] if self.messages else []
+        if not self.messages:
+            return []
+        msg = self.messages.pop(0)
+        msg.queue = self.messages
+        return [msg]
 
 
 class FakeJetStream:
@@ -404,3 +516,66 @@ def test_nats_close_error_is_logged_and_the_loop_still_closes(nats_module, caplo
     broker.close()
     assert "NatsBroker: close failed" in caplog.text
     assert broker._loop.is_closed()
+
+
+# ---- Retries across redeliveries, every adapter ------------------------------
+
+
+@pytest.fixture(params=["redis", "rabbitmq", "nats"])
+def adapter(request):
+    """A broker holding one message, with readers for both of its queues."""
+    if request.param == "redis":
+        request.getfixturevalue("redis_module")
+        broker = _redis_broker('{"n": 1}')
+        lists = broker._client.lists
+        yield broker, lambda: lists.get("jobs", []), lambda: lists.get("jobs:dead", [])
+    elif request.param == "rabbitmq":
+        request.getfixturevalue("pika_module")
+        broker = _rabbit_broker((7, b'{"n": 1}'))
+        channel = broker._ch
+        yield (
+            broker,
+            lambda: channel.deliveries,
+            lambda: [body for key, body, _, _ in channel.publishes if key == "jobs.dead"],
+        )
+    else:
+        module = request.getfixturevalue("nats_module")
+        broker = request.getfixturevalue("nats_broker")
+        _deliver(broker, FakeNatsMsg())
+        published = module.client.js.published
+        yield broker, lambda: broker._sub.messages, lambda: [data for _, data in published]
+
+
+def _drain(broker, statuses, max_attempts):
+    """Dispatch for ten steps, the handler answering ``statuses`` then its last one."""
+    bodies = []
+
+    def poster(url, body):
+        bodies.append(body)
+        return statuses[min(len(bodies), len(statuses)) - 1]
+
+    dispatcher = Dispatcher(broker, "http://handler", poster=poster, max_attempts=max_attempts)
+    for _ in range(10):
+        dispatcher.step()
+    return bodies
+
+
+@pytest.mark.parametrize("max_attempts", [1, 3])
+def test_failing_message_is_dead_lettered_after_max_attempts(adapter, max_attempts):
+    broker, pending, dead = adapter
+    assert _drain(broker, [500], max_attempts) == [{"n": 1}] * max_attempts
+    assert list(pending()) == []
+    assert [json.loads(body) for body in dead()] == [{"n": 1}]
+
+
+def test_success_after_one_failure_is_not_dead_lettered(adapter):
+    broker, pending, dead = adapter
+    assert _drain(broker, [500, 200], 3) == [{"n": 1}] * 2
+    assert list(pending()) == []
+    assert list(dead()) == []
+
+
+@pytest.mark.parametrize("num_delivered, attempts", [(1, 0), (2, 1), (3, 2)])
+def test_nats_attempts_count_the_earlier_deliveries(nats_broker, num_delivered, attempts):
+    _deliver(nats_broker, FakeNatsMsg(num_delivered=num_delivered))
+    assert nats_broker.poll().attempts == attempts
