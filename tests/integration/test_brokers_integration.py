@@ -99,9 +99,11 @@ class RabbitMQBackend:
     def dead_letters(self):
         bodies = []
         while True:
-            method, _props, body = self._ch.basic_get(self.dlq, auto_ack=True)
+            method, props, body = self._ch.basic_get(self.dlq, auto_ack=True)
             if method is None:
                 return bodies
+            # Persistent, though the test publishes the original without it.
+            assert props.delivery_mode == 2
             bodies.append(json.loads(body))
 
     def cleanup(self):

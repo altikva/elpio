@@ -6,6 +6,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- RabbitMQ dispatcher: a dead-lettered message is now persistent, so it survives a
+  broker restart, and keeps the producer's properties, except `user_id`,
+  `expiration` and the `CC` header. If the dead-letter queue is missing, the
+  publish fails and the original is not acked, where the message used to be lost.
 - NATS dispatcher: a failed dead-letter publish no longer acks the message, which
   lost it. It is redelivered after 30 seconds. A JetStream stream must cover
   `<queue>.dead`.
