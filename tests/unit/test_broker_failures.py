@@ -6,8 +6,9 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the broker adapters' failure paths: connect
 #              errors, ack and nack after the handler, the retry count across
-#              redeliveries, and close.
+#              redeliveries, reconnection after a dropped connection, and close.
 
+import asyncio
 import json
 import sys
 import types
@@ -15,7 +16,7 @@ import types
 import pytest
 
 from elpio.dispatcher import brokers
-from elpio.dispatcher.brokers import TLSConfig
+from elpio.dispatcher.brokers import Backoff, TLSConfig
 from elpio.dispatcher.core import Dispatcher, Message
 
 
@@ -25,19 +26,50 @@ def _step(broker, status, **kwargs):
     return dispatcher.step()
 
 
+def _errors(tree):
+    """Exception classes mirroring a client library's, from ``name -> parent``."""
+    classes = {}
+    for name, parent in tree.items():
+        classes[name] = type(name, (classes[parent] if parent else Exception,), {})
+    return types.SimpleNamespace(**classes)
+
+
 # ---- Redis ------------------------------------------------------------------
+
+REDIS_ERRORS = _errors(
+    {
+        "RedisError": None,
+        "ConnectionError": "RedisError",
+        "TimeoutError": "RedisError",
+        "AuthenticationError": "ConnectionError",
+        "AuthorizationError": "ConnectionError",
+        "ResponseError": "RedisError",
+    }
+)
 
 
 class FakeRedis:
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.lists = {}
+        self.failures = []  # raised by the next calls, one each
+        self.closed = 0
+
+    def _maybe_fail(self):
+        if self.failures:
+            raise self.failures.pop(0)
+
+    def close(self):
+        self.closed += 1
+        self._maybe_fail()
 
     def lpop(self, key):
+        self._maybe_fail()
         items = self.lists.get(key)
         return items.pop(0) if items else None
 
     def rpush(self, key, value):
+        self._maybe_fail()
         self.lists.setdefault(key, []).append(value)
 
 
@@ -45,12 +77,13 @@ class FakeRedis:
 def redis_module(monkeypatch):
     module = types.ModuleType("redis")
     module.Redis = FakeRedis
+    module.exceptions = REDIS_ERRORS
     monkeypatch.setitem(sys.modules, "redis", module)
     return module
 
 
-def _redis_broker(*bodies):
-    broker = brokers.RedisBroker("redis.infra", "jobs")
+def _redis_broker(*bodies, **kwargs):
+    broker = brokers.RedisBroker("redis.infra", "jobs", **kwargs)
     broker._client.lists["jobs"] = list(bodies)
     return broker
 
@@ -140,6 +173,28 @@ def _properties(headers=None, user_id=None, content_type=None):
     return types.SimpleNamespace(headers=headers, user_id=user_id, content_type=content_type)
 
 
+def _connection_closed_init(self, reply_code, reply_text):
+    self.reply_code = reply_code
+    Exception.__init__(self, reply_code, reply_text)
+
+
+PIKA_ERRORS = _errors(
+    {
+        "AMQPError": None,
+        "AMQPConnectionError": "AMQPError",
+        "StreamLostError": "AMQPConnectionError",
+        "AuthenticationError": "AMQPConnectionError",
+        "ProbableAuthenticationError": "AMQPConnectionError",
+        "ProbableAccessDeniedError": "AMQPConnectionError",
+        "IncompatibleProtocolError": "AMQPConnectionError",
+        "ConnectionClosedByBroker": "AMQPConnectionError",
+        "AMQPChannelError": "AMQPError",
+        "ChannelWrongStateError": "AMQPChannelError",
+    }
+)
+PIKA_ERRORS.ConnectionClosedByBroker.__init__ = _connection_closed_init
+
+
 class FakeChannel:
     """The ``jobs`` queue plus a record of every call made on the channel."""
 
@@ -150,6 +205,21 @@ class FakeChannel:
         self.publishes = []  # (routing_key, body, properties, mandatory)
         self.confirms = False
         self._tag = 100
+        self.failures = {}  # method name -> raised by its next call
+        self.connection = None
+
+    def _maybe_fail(self, method):
+        error = self.failures.pop(method, None)
+        if error is not None:
+            if isinstance(error, PIKA_ERRORS.AMQPConnectionError):
+                self.connection.is_open = False
+            raise error
+
+    def redeliveries(self):
+        """What the broker holds once this channel is gone, tags starting over."""
+        held = list(self.unacked.values())
+        held += [(body, rest[0] if rest else _properties()) for _, body, *rest in self.deliveries]
+        return [(tag, body, props) for tag, (body, props) in enumerate(held, start=1)]
 
     def queue_declare(self, queue, durable):
         pass
@@ -162,6 +232,7 @@ class FakeChannel:
         self.deliveries.append((self._tag, body, properties))
 
     def basic_get(self, queue, auto_ack):
+        self._maybe_fail("basic_get")
         if not self.deliveries:
             return None, None, None
         tag, body, *rest = self.deliveries.pop(0)
@@ -170,6 +241,7 @@ class FakeChannel:
         return types.SimpleNamespace(delivery_tag=tag), properties, body
 
     def basic_ack(self, tag):
+        self._maybe_fail("basic_ack")
         self.calls.append(("ack", tag))
         self.unacked.pop(tag, None)
 
@@ -180,6 +252,7 @@ class FakeChannel:
             self._enqueue(*delivery)
 
     def basic_publish(self, exchange, routing_key, body, properties=None, mandatory=False):
+        self._maybe_fail("basic_publish")
         self.calls.append(("publish", routing_key, body))
         self.publishes.append((routing_key, body, properties, mandatory))
         if routing_key == "jobs":
@@ -190,23 +263,46 @@ class FakeConnection:
     def __init__(self, params):
         self.params = params
         self._channel = FakeChannel()
+        self._channel.connection = self
+        self.is_open = True
+        self.closed = 0
+        self.close_error = None
 
     def channel(self):
         return self._channel
+
+    def close(self):
+        self.closed += 1
+        if self.close_error:
+            raise self.close_error
+        self.is_open = False
 
 
 @pytest.fixture
 def pika_module(monkeypatch):
     module = types.ModuleType("pika")
     module.ConnectionParameters = lambda **kwargs: kwargs
-    module.BlockingConnection = FakeConnection
+    module.exceptions = PIKA_ERRORS
+    module.connections = []
+    module.refusals = []  # raised by the next connection attempts, one each
+
+    def connect(params):
+        if module.refusals:
+            raise module.refusals.pop(0)
+        conn = FakeConnection(params)
+        if module.connections:
+            conn._channel.deliveries = module.connections[-1]._channel.redeliveries()
+        module.connections.append(conn)
+        return conn
+
+    module.BlockingConnection = connect
     module.SSLOptions = lambda context, server_hostname: context
     monkeypatch.setitem(sys.modules, "pika", module)
     return module
 
 
-def _rabbit_broker(*deliveries):
-    broker = brokers.RabbitMQBroker("rabbit.infra", "jobs")
+def _rabbit_broker(*deliveries, **kwargs):
+    broker = brokers.RabbitMQBroker("rabbit.infra", "jobs", **kwargs)
     broker._ch.deliveries = list(deliveries)
     return broker
 
@@ -280,15 +376,11 @@ def test_rabbitmq_nack_without_requeue_rejects_the_delivery(pika_module):
 
 def test_rabbitmq_failed_republish_leaves_the_delivery_unacked(pika_module):
     broker = _rabbit_broker((7, b'{"n": 1}'))
-
-    def lose_connection(**kwargs):
-        raise ConnectionError("lost")
-
-    broker._ch.basic_publish = lose_connection
-    with pytest.raises(ConnectionError):
+    broker._ch.failures["basic_publish"] = PIKA_ERRORS.AMQPChannelError("unroutable")
+    with pytest.raises(PIKA_ERRORS.AMQPChannelError):
         _step(broker, 500)
     assert broker._ch.calls == []
-    assert list(broker._inflight) == ["7"]
+    assert list(broker._inflight) == ["1-7"]
 
 
 def test_rabbitmq_exhausted_failure_publishes_then_acks(pika_module):
@@ -300,18 +392,25 @@ def test_rabbitmq_exhausted_failure_publishes_then_acks(pika_module):
 def test_rabbitmq_failed_dead_letter_publish_leaves_the_delivery_unacked(pika_module):
     broker = _rabbit_broker((7, b'{"n": 1}'))
     msg = broker.poll()
-
-    def lose_connection(**kwargs):
-        raise ConnectionError("lost")
-
-    broker._ch.basic_publish = lose_connection
-    with pytest.raises(ConnectionError):
+    broker._ch.failures["basic_publish"] = PIKA_ERRORS.AMQPChannelError("nacked")
+    with pytest.raises(PIKA_ERRORS.AMQPChannelError):
         broker.dead_letter(msg)
     assert broker._ch.calls == []
-    assert list(broker._inflight) == ["7"]
+    assert list(broker._inflight) == [msg.id]
 
 
 # ---- NATS -------------------------------------------------------------------
+
+
+NATS_ERRORS = _errors(
+    {
+        "Error": None,
+        "ConnectionClosedError": "Error",
+        "NoServersError": "Error",
+        "StaleConnectionError": "Error",
+        "AuthorizationError": "Error",
+    }
+)
 
 
 class FakeNatsMsg:
@@ -367,12 +466,15 @@ class FakeJetStream:
         self.subscribed = None
         self.published = []
         self.publish_error = None
+        self.on_publish = None
 
     async def pull_subscribe(self, subject, durable):
         self.subscribed = (subject, durable)
         return self.subscription
 
     async def publish(self, subject, data):
+        if self.on_publish:
+            self.on_publish()
         if self.publish_error:
             raise self.publish_error
         self.published.append((subject, data))
@@ -383,6 +485,7 @@ class FakeNatsClient:
         self.js = FakeJetStream()
         self.closed = 0
         self.close_error = None
+        self.is_closed = False
 
     def jetstream(self):
         return self.js
@@ -391,15 +494,24 @@ class FakeNatsClient:
         self.closed += 1
         if self.close_error:
             raise self.close_error
+        self.is_closed = True
 
 
 @pytest.fixture
 def nats_module(monkeypatch):
     module = types.ModuleType("nats")
     module.client = FakeNatsClient()
+    module.errors = NATS_ERRORS
+    module.connects = 0
+    module.refusals = []  # raised by the next connection attempts, one each
 
     async def connect(**kwargs):
         module.kwargs = kwargs
+        module.connects += 1
+        if module.refusals:
+            raise module.refusals.pop(0)
+        if module.client.is_closed:
+            module.client = FakeNatsClient()
         return module.client
 
     module.connect = connect
@@ -603,3 +715,344 @@ def test_success_after_one_failure_is_not_dead_lettered(adapter):
 def test_nats_attempts_count_the_earlier_deliveries(nats_broker, num_delivered, attempts):
     _deliver(nats_broker, FakeNatsMsg(num_delivered=num_delivered))
     assert nats_broker.poll().attempts == attempts
+
+
+# ---- Reconnection after a dropped connection ---------------------------------
+
+
+def _backoff(slept, **kwargs):
+    """A backoff that records its sleeps instead of sleeping."""
+    return Backoff(sleep=slept.append, **kwargs)
+
+
+def test_backoff_doubles_up_to_its_cap():
+    backoff = Backoff(first=0.5, cap=3.0)
+    assert [backoff.delay(n) for n in range(1, 6)] == [0.5, 1.0, 2.0, 3.0, 3.0]
+    assert backoff.delay(100_000) == 3.0
+
+
+def test_redis_poll_retries_after_a_drop(redis_module, caplog):
+    slept = []
+    broker = _redis_broker('{"n": 1}', backoff=_backoff(slept))
+    broker._client.failures = [REDIS_ERRORS.ConnectionError("lost")]
+    assert broker.poll().body == {"n": 1}
+    assert slept == [0.5]
+    assert "RedisBroker: poll lost the connection" in caplog.text
+
+
+@pytest.mark.parametrize("error", ["ConnectionError", "TimeoutError"])
+@pytest.mark.parametrize("max_attempts, queue", [(3, "jobs"), (1, "jobs:dead")])
+def test_redis_retries_a_nack_or_dead_letter_after_a_drop(
+    redis_module, error, max_attempts, queue
+):
+    broker = _redis_broker('{"n": 1}', backoff=_backoff([]))
+    msg = broker.poll()
+    broker._client.failures = [getattr(REDIS_ERRORS, error)("lost")]
+    if max_attempts == 1:
+        broker.dead_letter(msg)
+    else:
+        broker.nack(msg)
+    assert len(broker._client.lists[queue]) == 1
+
+
+@pytest.mark.parametrize("call", ["nack", "dead_letter"])
+def test_redis_never_gives_up_a_message_it_holds(redis_module, call):
+    slept = []
+    broker = _redis_broker('{"n": 1}', backoff=_backoff(slept, attempts=2, cap=1.0))
+    msg = broker.poll()
+    broker._client.failures = [REDIS_ERRORS.ConnectionError("lost")] * 5
+    broker.stop()
+    getattr(broker, call)(msg)
+    queue = "jobs" if call == "nack" else "jobs:dead"
+    assert len(broker._client.lists[queue]) == 1
+    assert slept == [0.5, 1.0, 1.0, 1.0, 1.0]
+
+
+def test_redis_poll_gives_up_after_its_attempts(redis_module, caplog):
+    slept = []
+    broker = _redis_broker(backoff=_backoff(slept, attempts=3))
+    broker._client.failures = [REDIS_ERRORS.ConnectionError("lost")] * 3
+    with pytest.raises(REDIS_ERRORS.ConnectionError):
+        broker.poll()
+    assert slept == [0.5, 1.0]
+    assert "gave up after 3 attempts" in caplog.text
+
+
+def test_a_shutdown_cuts_a_long_backoff_short(redis_module):
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        broker.stop()
+
+    broker = _redis_broker(backoff=Backoff(first=30.0, sleep=sleep))
+    broker._client.failures = [REDIS_ERRORS.ConnectionError("lost")] * 2
+    assert broker.poll() is None
+    assert slept == [1.0]
+
+
+@pytest.mark.parametrize(
+    "error", ["AuthenticationError", "AuthorizationError", "ResponseError"]
+)
+def test_redis_errors_a_retry_cannot_fix_surface(redis_module, error):
+    slept = []
+    broker = _redis_broker(backoff=_backoff(slept))
+    broker._client.failures = [getattr(REDIS_ERRORS, error)("no")]
+    with pytest.raises(getattr(REDIS_ERRORS, error)):
+        broker.poll()
+    assert slept == []
+
+
+def test_a_bad_certificate_surfaces_even_wrapped_as_a_connection_error(redis_module):
+    import ssl
+
+    slept = []
+    broker = _redis_broker(backoff=_backoff(slept))
+
+    def refuse(key):
+        try:
+            raise ssl.SSLCertVerificationError("self signed certificate")
+        except ssl.SSLError:
+            raise REDIS_ERRORS.ConnectionError("error connecting")
+
+    broker._client.lpop = refuse
+    with pytest.raises(REDIS_ERRORS.ConnectionError):
+        broker.poll()
+    assert slept == []
+
+
+def test_redis_close_can_be_repeated_and_does_not_raise(redis_module, caplog):
+    broker = _redis_broker()
+    broker.close()
+    broker._client.failures = [REDIS_ERRORS.ConnectionError("lost")]
+    broker.close()
+    assert broker._client.closed == 2
+    assert "RedisBroker: close failed" in caplog.text
+
+
+def _lost():
+    return PIKA_ERRORS.StreamLostError("lost")
+
+
+def test_rabbitmq_poll_reconnects_after_a_drop(pika_module):
+    slept = []
+    broker = _rabbit_broker((7, b'{"n": 1}'), backoff=_backoff(slept))
+    broker._ch.failures["basic_get"] = _lost()
+    assert broker.poll().body == {"n": 1}
+    assert len(pika_module.connections) == 2
+    assert broker._ch.confirms is True
+    assert slept == [0.5]
+
+
+@pytest.mark.parametrize(
+    "status, max_attempts, method",
+    [
+        (200, 3, "basic_ack"),
+        (500, 3, "basic_publish"),
+        (500, 3, "basic_ack"),
+        (500, 1, "basic_publish"),
+        (500, 1, "basic_ack"),
+    ],
+)
+def test_rabbitmq_never_settles_an_old_tag_on_the_new_channel(
+    pika_module, status, max_attempts, method
+):
+    broker = _rabbit_broker((7, b'{"n": 1}'), backoff=_backoff([]))
+    broker._ch.failures[method] = _lost()
+    _step(broker, status, max_attempts=max_attempts)
+    assert len(pika_module.connections) == 2
+    assert broker._ch.calls == []
+    assert broker._inflight == {}
+    # The broker redelivers what was never acked.
+    assert broker.poll().body == {"n": 1}
+
+
+def test_rabbitmq_message_ids_do_not_repeat_across_connections(pika_module):
+    broker = _rabbit_broker((1, b'{"n": 1}'), backoff=_backoff([]))
+    before = broker.poll()
+    broker._ch.failures["basic_get"] = _lost()
+    after = broker.poll()
+    broker.ack(before)
+    assert before.id != after.id
+    assert broker._ch.calls == []
+
+
+def test_rabbitmq_reconnect_backs_off_until_the_broker_is_back(pika_module):
+    slept = []
+    broker = _rabbit_broker((7, b'{"n": 1}'), backoff=_backoff(slept))
+    broker._ch.failures["basic_get"] = _lost()
+    pika_module.refusals = [
+        PIKA_ERRORS.AMQPConnectionError("refused"),
+        PIKA_ERRORS.ConnectionClosedByBroker(320, "CONNECTION_FORCED"),
+    ]
+    assert broker.poll().body == {"n": 1}
+    assert slept == [0.5, 1.0, 1.0, 1.0]  # 0.5, 1 and 2 seconds, in steps of at most 1
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        PIKA_ERRORS.AuthenticationError("no"),
+        PIKA_ERRORS.ProbableAuthenticationError("no"),
+        PIKA_ERRORS.ProbableAccessDeniedError("no"),
+        PIKA_ERRORS.ConnectionClosedByBroker(403, "ACCESS_REFUSED"),
+        PIKA_ERRORS.ConnectionClosedByBroker(530, "NOT_ALLOWED"),
+    ],
+)
+def test_rabbitmq_refusals_surface_on_reconnect(pika_module, error):
+    broker = _rabbit_broker(backoff=_backoff([]))
+    broker._ch.failures["basic_get"] = _lost()
+    pika_module.refusals = [error]
+    with pytest.raises(type(error)):
+        broker.poll()
+
+
+def test_rabbitmq_closed_channel_on_a_live_connection_surfaces(pika_module):
+    broker = _rabbit_broker(backoff=_backoff([]))
+    broker._ch.failures["basic_get"] = PIKA_ERRORS.ChannelWrongStateError("closed")
+    with pytest.raises(PIKA_ERRORS.ChannelWrongStateError):
+        broker.poll()
+    assert len(pika_module.connections) == 1
+
+
+def test_rabbitmq_close_can_be_repeated(pika_module):
+    broker = _rabbit_broker()
+    broker.close()
+    broker.close()
+    assert broker._conn.closed == 1
+
+
+def test_rabbitmq_close_error_is_logged_not_raised(pika_module, caplog):
+    broker = _rabbit_broker()
+    broker._conn.close_error = PIKA_ERRORS.StreamLostError("lost")
+    broker.close()
+    assert "RabbitMQBroker: close failed" in caplog.text
+
+
+@pytest.fixture
+def reconnecting_nats(nats_module):
+    slept = []
+    broker = brokers.NatsBroker("nats.infra:4222", "jobs", backoff=_backoff(slept, attempts=3))
+    yield nats_module, broker, slept
+    broker.close()
+
+
+def test_nats_leaves_a_client_that_is_still_reconnecting_alone(reconnecting_nats, caplog):
+    module, broker, _ = reconnecting_nats
+    broker._sub.error = asyncio.TimeoutError()
+    assert broker.poll() is None
+    assert module.connects == 1
+    assert "poll failed" not in caplog.text
+
+
+def test_nats_rebuilds_the_connection_once_the_client_gave_up(reconnecting_nats):
+    module, broker, _ = reconnecting_nats
+    old = module.client
+    old.is_closed = True
+    assert broker.poll() is None
+    assert module.client is not old
+    assert module.client.js.subscribed == ("jobs", "jobs-workers")
+    _deliver(broker, FakeNatsMsg())
+    assert broker.poll().body == {"n": 1}
+
+
+@pytest.mark.parametrize("settle", ["ack", "nack", "dead_letter"])
+def test_nats_leaves_a_closed_connections_message_to_redelivery(reconnecting_nats, settle):
+    module, broker, _ = reconnecting_nats
+    raw = _deliver(broker, FakeNatsMsg())
+    msg = broker.poll()
+    module.client.is_closed = True
+    getattr(broker, settle)(msg)
+    assert module.connects == 2
+    assert raw.calls == []
+    assert module.client.js.published == []
+    assert broker._inflight == {}
+
+
+def test_nats_connection_closing_during_a_dead_letter_reconnects(reconnecting_nats):
+    module, broker, _ = reconnecting_nats
+    old = module.client
+    raw = _deliver(broker, FakeNatsMsg())
+    msg = broker.poll()
+
+    def close_for_good():
+        old.is_closed = True
+
+    old.js.on_publish = close_for_good
+    old.js.publish_error = NATS_ERRORS.ConnectionClosedError()
+    broker.dead_letter(msg)
+    assert module.client is not old
+    assert raw.calls == []
+
+
+def test_nats_reconnect_backs_off_then_gives_up(reconnecting_nats):
+    module, broker, slept = reconnecting_nats
+    module.client.is_closed = True
+    module.refusals = [NATS_ERRORS.NoServersError()]
+    assert broker.poll() is None
+    assert slept == [0.5, 1.0]
+
+    module.client.is_closed = True
+    module.refusals = [NATS_ERRORS.NoServersError(), asyncio.TimeoutError()]
+    with pytest.raises(asyncio.TimeoutError):
+        broker.poll()
+
+
+def test_nats_authorization_error_surfaces_on_reconnect(reconnecting_nats):
+    module, broker, slept = reconnecting_nats
+    module.client.is_closed = True
+    module.refusals = [NATS_ERRORS.AuthorizationError()]
+    with pytest.raises(NATS_ERRORS.AuthorizationError):
+        broker.poll()
+    assert slept == [0.5]  # for the closed client, none for the refusal
+
+
+# ---- Against the installed client libraries ----------------------------------
+# Skipped without the ``dispatcher`` extra: they hold the fakes above to the
+# real exception classes.
+
+
+def _classifier(cls, attribute, module):
+    broker = object.__new__(cls)
+    setattr(broker, attribute, module)
+    return broker
+
+
+def test_real_redis_exceptions_are_classified():
+    redis = pytest.importorskip("redis")
+    broker = _classifier(brokers.RedisBroker, "_redis", redis)
+    errors = redis.exceptions
+    assert broker._is_lost(errors.ConnectionError())
+    assert broker._is_lost(errors.TimeoutError())
+    assert not broker._is_lost(errors.AuthenticationError())
+    assert not broker._is_lost(errors.AuthorizationError())
+    assert not broker._is_lost(errors.ResponseError())
+
+
+def test_real_pika_exceptions_are_classified():
+    pika = pytest.importorskip("pika")
+    broker = _classifier(brokers.RabbitMQBroker, "_pika", pika)
+    broker._conn = types.SimpleNamespace(is_open=False)
+    errors = pika.exceptions
+    assert broker._is_lost(errors.StreamLostError())
+    assert broker._is_lost(errors.AMQPConnectionError())
+    assert broker._is_lost(errors.ConnectionWrongStateError())
+    assert broker._is_lost(errors.ChannelWrongStateError())
+    assert broker._is_lost(errors.ConnectionClosedByBroker(320, "forced"))
+    assert not broker._is_lost(errors.ConnectionClosedByBroker(403, "refused"))
+    assert not broker._is_lost(errors.ProbableAuthenticationError())
+    assert not broker._is_lost(errors.ProbableAccessDeniedError())
+    broker._conn.is_open = True
+    assert not broker._is_lost(errors.ChannelWrongStateError())
+
+
+def test_real_nats_exceptions_are_classified():
+    nats = pytest.importorskip("nats")
+    broker = _classifier(brokers.NatsBroker, "_nats", nats)
+    broker._loop = types.SimpleNamespace(is_closed=lambda: True)  # for __del__
+    broker._closed = True
+    errors = nats.errors
+    assert broker._is_lost(errors.ConnectionClosedError())
+    assert broker._is_lost(errors.NoServersError())
+    assert broker._is_lost(errors.TimeoutError())
+    assert not broker._is_lost(errors.AuthorizationError())
