@@ -118,7 +118,13 @@ def _with_jetstream(action):
     addr = os.getenv("ELPIO_NATS_ADDRESS", "localhost:4222")
 
     async def run():
-        nc = await nats.connect(f"nats://{addr}", allow_reconnect=False, connect_timeout=5)
+        # The first connection still retries with reconnects off; cap it. 0 means no limit.
+        nc = await nats.connect(
+            f"nats://{addr}",
+            allow_reconnect=False,
+            max_reconnect_attempts=1,
+            connect_timeout=5,
+        )
         try:
             return await action(nc.jetstream())
         finally:
