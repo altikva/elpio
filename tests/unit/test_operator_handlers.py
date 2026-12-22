@@ -60,6 +60,9 @@ class FakeCluster:
         self.reads = []
         self.objects = {}
         self.apply_error = None
+        self.merged = []
+        self.deleted = []
+        self.errors = {}
         self.resources = self
 
     def get(self, api_version, kind):
@@ -74,14 +77,40 @@ class _FakeResource:
         self.cluster = cluster
         self.key = (api_version, kind)
 
-    def get(self, name, namespace):
+    def get(self, name=None, namespace=None, label_selector=None):
+        if name is None:
+            return self._list(namespace, label_selector)
         self.cluster.reads.append((*self.key, name, namespace))
         try:
             return _Found(self.cluster.objects[(*self.key, name)])
         except KeyError:
             raise LookupError("404") from None
 
+    def _list(self, namespace, label_selector):
+        self._raise("list")
+        key, _, value = label_selector.partition("=")
+        items = [
+            obj
+            for (api_version, kind, _name), obj in self.cluster.objects.items()
+            if (api_version, kind) == self.key
+            and obj.get("metadata", {}).get("labels", {}).get(key) == value
+        ]
+        return _Found({"items": items})
+
+    def _raise(self, verb):
+        if verb in self.cluster.errors:
+            raise self.cluster.errors[verb]
+
+    def delete(self, name, namespace, **kwargs):
+        self._raise("delete")
+        self.cluster.deleted.append(name)
+        del self.cluster.objects[(*self.key, name)]
+
     def patch(self, body, **kwargs):
+        if kwargs.get("content_type") == "application/merge-patch+json":
+            self._raise("merge")
+            self.cluster.merged.append((kwargs["name"], body))
+            return
         if self.cluster.apply_error:
             raise self.cluster.apply_error
         assert self.key == (body["apiVersion"], body["kind"])
@@ -423,6 +452,7 @@ def test_function_reconcile_starts_the_build(cluster, events):
     assert patch.status["observedGeneration"] == 3
     assert patch.status["serviceApplied"] is False
     assert patch.status["ready"] is False
+    assert patch.status["failedBuild"] is None
     conditions = _conditions(patch)
     assert set(conditions) == {"Ready", "BuildReady"}
     assert {c["status"] for c in conditions.values()} == {"False"}
@@ -654,6 +684,140 @@ def test_function_settle_reads_the_build_recorded_by_an_earlier_version(cluster,
 
     assert _applied_names(cluster, "ElpioService") == ["hello"]
     assert patch.status["phase"] == "Ready"
+
+
+def _seed_run(cluster, name, succeeded="True", uid="uid-1", function="hello", spec=None):
+    run = {
+        "metadata": {
+            "name": name,
+            "labels": {"elpio.io/function": function},
+            "ownerReferences": [{"uid": uid}],
+        },
+        "spec": spec or {},
+    }
+    if succeeded:
+        run["status"] = {"conditions": [{"type": "Succeeded", "status": succeeded}]}
+    cluster.seed("tekton.dev/v1", "PipelineRun", name, run)
+
+
+def test_function_reconcile_deletes_old_runs_and_keeps_the_newest(cluster, events):
+    for name in ("hello-build", "hello-build-1", "hello-build-2", "hello-build-9"):
+        _seed_run(cluster, name)
+    _seed_run(cluster, "hello-build-10", succeeded="False")
+
+    _reconcile_function(kopf.Patch(), meta=_generation(11))
+
+    # Ordered by number, not by name; the run of an earlier version is oldest.
+    assert sorted(cluster.deleted) == ["hello-build", "hello-build-1", "hello-build-2"]
+    assert not cluster.merged
+
+
+def test_function_reconcile_keeps_an_earlier_version_run_within_the_limit(cluster, events):
+    _seed_run(cluster, "hello-build")
+    _seed_run(cluster, "hello-build-2")
+
+    _reconcile_function(kopf.Patch())
+
+    assert not cluster.deleted
+
+
+@pytest.mark.parametrize("succeeded", [None, "Unknown"])
+def test_function_reconcile_cancels_a_superseded_build(cluster, events, succeeded):
+    _seed_run(cluster, "hello-build-2", succeeded=succeeded)
+
+    _reconcile_function(kopf.Patch())
+
+    assert cluster.merged == [
+        (
+            "hello-build-2",
+            {
+                "metadata": {"annotations": {"elpio.io/superseded": "true"}},
+                "spec": {"status": "Cancelled"},
+            },
+        )
+    ]
+    assert not cluster.deleted
+
+
+def test_function_reconcile_does_not_cancel_a_run_twice(cluster, events):
+    _seed_run(cluster, "hello-build-2", succeeded="Unknown", spec={"status": "Cancelled"})
+
+    _reconcile_function(kopf.Patch())
+
+    assert not cluster.merged
+
+
+def test_function_reconcile_leaves_runs_it_does_not_own(cluster, events):
+    for number in (1, 2, 3, 4):
+        _seed_run(cluster, f"other-{number}-build-1", succeeded="Unknown", function="other")
+    for number in (0, 1, 2):
+        _seed_run(cluster, f"manual-{number}-build-1", succeeded="Unknown", uid="someone-else")
+
+    _reconcile_function(kopf.Patch())
+
+    assert not cluster.deleted
+    assert not cluster.merged
+
+
+def test_function_resume_tidies_without_building_again(cluster, events):
+    for name in ("hello-build", "hello-build-1", "hello-build-2", "hello-build-3"):
+        _seed_run(cluster, name)
+
+    result = _reconcile_function(kopf.Patch(), status=_built(serviceApplied=True, phase="Ready"))
+
+    assert result is None
+    assert not cluster.applied
+    assert cluster.deleted == ["hello-build"]
+
+
+@pytest.mark.parametrize("verb", ["list", "merge", "delete"])
+def test_function_reconcile_records_the_build_when_cleanup_fails(cluster, events, caplog, verb):
+    _seed_run(cluster, "hello-build")
+    _seed_run(cluster, "hello-build-1")
+    _seed_run(cluster, "hello-build-2", succeeded="Unknown")
+    cluster.errors[verb] = RuntimeError("forbidden")
+    patch = kopf.Patch()
+
+    with caplog.at_level(logging.WARNING):
+        _reconcile_function(patch)
+
+    assert patch.status["build"] == "hello-build-3"
+    assert "forbidden" in caplog.text
+
+
+def test_function_settle_reports_a_failure_once(cluster, events):
+    _seed_build(cluster, "False")
+    status = _built()
+
+    for _tick in range(3):
+        patch = kopf.Patch()
+        _settle_function(patch, status)
+        status.update(patch.status)
+
+    assert [e["reason"] for e in events] == ["BuildFailed"]
+    assert status["failedBuild"] == "hello-build-3"
+
+
+def test_function_settle_recovers_from_a_failure_written_late(cluster, events):
+    # A tick started before the update wrote the older run's failure afterwards.
+    _seed_build(cluster, "Unknown")
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built(phase="BuildFailed", failedBuild="hello-build-2"))
+
+    assert patch.status["phase"] == "Building"
+
+
+def test_function_settle_ignores_a_cancelled_superseded_run(cluster, events):
+    _seed_run(cluster, "hello-build-3", succeeded="False")
+    run = cluster.objects[("tekton.dev/v1", "PipelineRun", "hello-build-3")]
+    run["metadata"]["annotations"] = {"elpio.io/superseded": "true"}
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built(phase="Building"))
+
+    assert not patch.status
+    assert not events
 
 
 # -- ElpioTask ----------------------------------------------------------------
