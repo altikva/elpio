@@ -9,7 +9,8 @@
 """Broker implementations.
 
 ``MemoryBroker`` backs tests and local dev; ``RedisBroker`` is the first real
-backend (a Redis list used as a queue). NATS/RabbitMQ are follow-ups.
+backend (a Redis list used as a queue); ``RabbitMQBroker`` and ``NatsBroker``
+(JetStream) cover the other two. Each one has a dead-letter destination.
 
 A redelivery comes back from ``poll()`` as a new ``Message``, so each adapter
 has to restore ``attempts`` from what its broker holds; without that the
@@ -356,6 +357,10 @@ class RabbitMQBroker(_ReconnectingBroker):
     with the attempt count and the original is acked afterwards. A crash between
     the two leaves a duplicate rather than losing the message.
 
+    A message that exhausts its retries goes to a durable dead-letter queue
+    (``dlq``, defaulting to ``"<queue>.dead"``) the same way, as a persistent
+    message.
+
     A lost connection voids the delivery tags of its channel. What was in flight
     is left for RabbitMQ to redeliver, never settled on the new channel.
     """
@@ -447,28 +452,46 @@ class RabbitMQBroker(_ReconnectingBroker):
 
     def _republish(self, props: Any, body: bytes, attempts: int) -> None:
         """Put a copy of a delivery at the back of the queue with its count."""
+        retry = self._copy_properties(props)
+        retry.headers[_RABBITMQ_ATTEMPTS_HEADER] = attempts
+        self._publish(self._queue, body, retry)
+
+    def _copy_properties(self, props: Any) -> Any:
+        """The producer's properties, made safe to publish a second time."""
         headers = dict(props.headers or {})
-        # CC would send a copy of every retry to the queues it names.
+        # CC would send every copy to the queues it names.
         headers.pop("CC", None)
-        headers[_RABBITMQ_ATTEMPTS_HEADER] = attempts
-        retry = copy.copy(props)
-        retry.headers = headers
+        clone = copy.copy(props)
+        clone.headers = headers
         # RabbitMQ refuses a user_id other than the publishing connection's user.
-        retry.user_id = None
+        clone.user_id = None
+        return clone
+
+    def _publish(self, queue: str, body: bytes, props: Any) -> None:
+        """Publish to ``queue``; raises if the broker refuses or cannot route it."""
         self._ch.basic_publish(
             exchange="",
-            routing_key=self._queue,
+            routing_key=queue,
             body=body,
-            properties=retry,
+            properties=props,
             mandatory=True,
         )
 
     def dead_letter(self, msg: Message) -> None:
         def settle() -> None:
-            if msg.id not in self._inflight:
+            delivery = self._inflight.get(msg.id)
+            if delivery is None:
                 return
-            self._ch.basic_publish(exchange="", routing_key=self._dlq, body=json.dumps(msg.body))
-            self._ch.basic_ack(self._inflight.pop(msg.id)[0])
+            tag, props, body = delivery
+            dead = self._copy_properties(props)
+            dead.delivery_mode = 2  # persistent: survives a broker restart
+            # A producer's TTL would delete the message from the dead-letter queue.
+            dead.expiration = None
+            # A message moved back to the queue starts with all its attempts.
+            dead.headers.pop(_RABBITMQ_ATTEMPTS_HEADER, None)
+            self._publish(self._dlq, body, dead)
+            self._ch.basic_ack(tag)
+            del self._inflight[msg.id]
 
         self._call("dead_letter", settle)
 

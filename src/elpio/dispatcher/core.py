@@ -9,8 +9,8 @@
 """Broker-agnostic dispatch loop.
 
 A ``Dispatcher`` polls a ``Broker`` for a ``Message`` and POSTs it to the handler
-URL. 2xx acks; anything else retries up to ``max_attempts`` (then the message is
-dropped — a dead-letter queue is a follow-up). Both the broker and the HTTP
+URL. 2xx acks; anything else retries up to ``max_attempts``, then the message is
+handed to ``Broker.dead_letter``, which by default drops it. Both the broker and the HTTP
 poster are injectable, so the loop is testable without a network or a broker.
 """
 

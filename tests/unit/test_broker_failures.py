@@ -169,8 +169,16 @@ def test_redis_nack_without_requeue_drops_the_message(redis_module):
 # ---- RabbitMQ ---------------------------------------------------------------
 
 
-def _properties(headers=None, user_id=None, content_type=None):
-    return types.SimpleNamespace(headers=headers, user_id=user_id, content_type=content_type)
+def _properties(
+    headers=None, user_id=None, content_type=None, delivery_mode=None, expiration=None
+):
+    return types.SimpleNamespace(
+        headers=headers,
+        user_id=user_id,
+        content_type=content_type,
+        delivery_mode=delivery_mode,
+        expiration=expiration,
+    )
 
 
 def _connection_closed_init(self, reply_code, reply_text):
@@ -190,6 +198,8 @@ PIKA_ERRORS = _errors(
         "ConnectionClosedByBroker": "AMQPConnectionError",
         "AMQPChannelError": "AMQPError",
         "ChannelWrongStateError": "AMQPChannelError",
+        "UnroutableError": "AMQPChannelError",
+        "NackError": "AMQPChannelError",
     }
 )
 PIKA_ERRORS.ConnectionClosedByBroker.__init__ = _connection_closed_init
@@ -386,17 +396,52 @@ def test_rabbitmq_failed_republish_leaves_the_delivery_unacked(pika_module):
 def test_rabbitmq_exhausted_failure_publishes_then_acks(pika_module):
     broker = _rabbit_broker((7, b'{"n": 1}'))
     _step(broker, 500, max_attempts=1)
-    assert broker._ch.calls == [("publish", "jobs.dead", '{"n": 1}'), ("ack", 7)]
+    assert broker._ch.calls == [("publish", "jobs.dead", b'{"n": 1}'), ("ack", 7)]
 
 
-def test_rabbitmq_failed_dead_letter_publish_leaves_the_delivery_unacked(pika_module):
+def test_rabbitmq_dead_letter_is_persistent_and_must_be_routable(pika_module):
     broker = _rabbit_broker((7, b'{"n": 1}'))
+    _step(broker, 500, max_attempts=1)
+    _, _, properties, mandatory = broker._ch.publishes[0]
+    assert broker._ch.confirms is True
+    assert properties.delivery_mode == 2
+    assert mandatory is True
+
+
+def test_rabbitmq_dead_letter_keeps_the_producer_properties(pika_module):
+    headers = {"trace": "abc", "CC": ["audit"], "x-elpio-attempts": 2}
+    original = _properties(
+        headers=dict(headers),
+        user_id="producer",
+        content_type="application/json",
+        delivery_mode=1,
+        expiration="60000",
+    )
+    broker = _rabbit_broker((7, b'{"n": 1}', original))
+    _step(broker, 500, max_attempts=1)
+    sent = broker._ch.publishes[0][2]
+    assert sent.headers == {"trace": "abc"}
+    assert sent.user_id is None
+    assert sent.expiration is None
+    assert sent.content_type == "application/json"
+    assert sent.delivery_mode == 2
+    assert original.headers == headers
+    assert original.delivery_mode == 1
+
+
+@pytest.mark.parametrize("error", ["UnroutableError", "NackError"])
+def test_rabbitmq_failed_dead_letter_publish_leaves_the_delivery_unacked(pika_module, error):
+    slept = []
+    broker = _rabbit_broker((7, b'{"n": 1}'), backoff=_backoff(slept))
     msg = broker.poll()
-    broker._ch.failures["basic_publish"] = PIKA_ERRORS.AMQPChannelError("nacked")
-    with pytest.raises(PIKA_ERRORS.AMQPChannelError):
+    broker._ch.failures["basic_publish"] = getattr(PIKA_ERRORS, error)(error)
+    with pytest.raises(getattr(PIKA_ERRORS, error)):
         broker.dead_letter(msg)
     assert broker._ch.calls == []
     assert list(broker._inflight) == [msg.id]
+    # Not a lost connection: no wait and no second connection.
+    assert slept == []
+    assert len(pika_module.connections) == 1
 
 
 # ---- NATS -------------------------------------------------------------------
@@ -1042,6 +1087,8 @@ def test_real_pika_exceptions_are_classified():
     assert not broker._is_lost(errors.ConnectionClosedByBroker(403, "refused"))
     assert not broker._is_lost(errors.ProbableAuthenticationError())
     assert not broker._is_lost(errors.ProbableAccessDeniedError())
+    assert not broker._is_lost(errors.UnroutableError([]))
+    assert not broker._is_lost(errors.NackError([]))
     broker._conn.is_open = True
     assert not broker._is_lost(errors.ChannelWrongStateError())
 
