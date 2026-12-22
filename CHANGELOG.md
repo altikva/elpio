@@ -6,6 +6,14 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `ElpioFunction`: an operator restart no longer sends a function back to
+  `Building` for good, and an update now publishes once its build succeeds.
+  Each generation of the spec gets its own PipelineRun,
+  `<name>-build-<generation>`, cut to 63 characters. Earlier runs are kept, with
+  their workspace volumes, until the function is deleted. A function left in
+  `Building` by this bug is built once more after the upgrade. A failed build is
+  retried by changing the spec. The `image` tag is reused between builds, so an
+  update that keeps it does not by itself roll the running service.
 - NATS dispatcher: a failed dead-letter publish no longer acks the message, which
   lost it. It is redelivered after 30 seconds. A JetStream stream must cover
   `<queue>.dead`.
