@@ -10,6 +10,12 @@ All notable changes to Elpio are documented here. Format loosely follows
   `BlockingConnection`, which the RabbitMQ adapter is built on, so a fresh install
   of `elpio[dispatcher]` would fail at startup once 2.0 is out. Moving off
   `BlockingConnection` is separate work.
+- Redis dispatcher: a requeue or dead-letter that meets a temporary server error
+  (`READONLY`, `OOM`, `LOADING`, `CLUSTERDOWN`, `TRYAGAIN`, `MASTERDOWN`) is
+  retried, where the message used to be lost. `READONLY` drops the connection
+  first. On any other error the worker still fails, after writing the message
+  body and its list to the error log so it can be pushed back. Treat those logs
+  as holding whatever personal data the messages hold.
 - RabbitMQ dispatcher: a dead-lettered message is now persistent, so it survives a
   broker restart, and keeps the producer's properties, except `user_id`,
   `expiration` and the `CC` header. If the dead-letter queue is missing, the
