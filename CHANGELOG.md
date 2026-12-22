@@ -6,6 +6,14 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `ElpioFunction`: old build runs no longer pile up. The run of the current
+  generation and the two newest older ones are kept; the rest are deleted with
+  their workspace volumes, `<name>-build` runs of earlier versions included. This
+  happens at each spec change and when the operator restarts. No new RBAC verb.
+- `ElpioFunction`: a build superseded by a spec change is cancelled, so it stops
+  using resources and no longer goes on to push its image.
+- `ElpioFunction`: a failed build raises one `BuildFailed` event, where it used
+  to raise one every 15 seconds.
 - Dispatcher extra: `pika` is capped below 2.0 (`pika>=1.3,<2`). pika 2.0 removes
   `BlockingConnection`, which the RabbitMQ adapter is built on, so a fresh install
   of `elpio[dispatcher]` would fail at startup once 2.0 is out. Moving off
@@ -39,8 +47,7 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioFunction`: an operator restart no longer sends a function back to
   `Building` for good, and an update now publishes once its build succeeds.
   Each generation of the spec gets its own PipelineRun,
-  `<name>-build-<generation>`, cut to 63 characters. Earlier runs are kept, with
-  their workspace volumes, until the function is deleted. A function left in
+  `<name>-build-<generation>`, cut to 63 characters. A function left in
   `Building` by this bug is built once more after the upgrade. A failed build is
   retried by changing the spec.
 - `ElpioFunction`: an update that keeps its `image` tag now reaches the running

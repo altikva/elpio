@@ -19,13 +19,15 @@ from __future__ import annotations
 import kopf
 
 from elpio.function import (
+    SUPERSEDED_ANNOTATION,
     next_action,
     pipelinerun_digest,
     pipelinerun_phase,
     render_pipeline_run,
     render_service,
+    superseded_builds,
 )
-from elpio.k8s import apply_object, get_object
+from elpio.k8s import apply_object, delete_object, get_object, list_objects, merge_object
 from elpio.models.function import GROUP, PLURAL, VERSION, FunctionSpec
 from elpio.operator.common import owner_reference
 from elpio.status import condition, merge_conditions, now_rfc3339
@@ -44,6 +46,37 @@ def _build_conditions(status, ok: bool, reason: str, message: str):
 
 def _get_build(run_name: str, namespace: str):
     return get_object("tekton.dev/v1", "PipelineRun", run_name, namespace)
+
+
+def _tidy_builds(name: str, namespace: str, uid: str, current: str, generation, logger) -> None:
+    """Cancel superseded builds and delete the old ones.
+
+    Best effort: a failure here must not keep the current build from being
+    recorded. What is left over is tried again at the next spec change or
+    operator restart.
+    """
+    try:
+        runs = list_objects("tekton.dev/v1", "PipelineRun", namespace, f"elpio.io/function={name}")
+    except Exception as exc:
+        logger.warning("could not list the builds of %s/%s: %s", namespace, name, exc)
+        return
+    delete, cancel = superseded_builds(runs, current, generation, uid)
+    for run_name in cancel:
+        body = {
+            "metadata": {"annotations": {SUPERSEDED_ANNOTATION: "true"}},
+            "spec": {"status": "Cancelled"},
+        }
+        try:
+            merge_object("tekton.dev/v1", "PipelineRun", run_name, namespace, body)
+            logger.info("cancelled superseded build %s/%s", namespace, run_name)
+        except Exception as exc:
+            logger.warning("could not cancel build %s/%s: %s", namespace, run_name, exc)
+    for run_name in delete:
+        try:
+            delete_object("tekton.dev/v1", "PipelineRun", run_name, namespace)
+            logger.info("deleted old build %s/%s", namespace, run_name)
+        except Exception as exc:
+            logger.warning("could not delete build %s/%s: %s", namespace, run_name, exc)
 
 
 def _published(status, generation) -> bool:
@@ -80,6 +113,9 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
     generation = meta.get("generation")
     # A resume, or a label or annotation change, leaves the generation as it was.
     if _already_handled(status, generation, namespace):
+        # A resume after an upgrade finds the runs an earlier version left.
+        if status.get("build"):
+            _tidy_builds(name, namespace, meta["uid"], status["build"], generation, logger)
         return None
 
     parsed = FunctionSpec.from_cr(dict(spec))
@@ -90,6 +126,7 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
     apply_object(run)
     logger.info("started build %s for function %s/%s", run_name, namespace, name)
     kopf.event(body, type="Normal", reason="BuildStarted", message=f"building image {parsed.image}")
+    _tidy_builds(name, namespace, meta["uid"], run_name, generation, logger)
 
     patch.status["image"] = parsed.image
     patch.status["build"] = run_name
@@ -97,6 +134,8 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
     patch.status["observedGeneration"] = generation
     patch.status["serviceApplied"] = False
     patch.status["ready"] = False
+    # The same run name can be built again, and its failure must then be reported.
+    patch.status["failedBuild"] = None
     patch.status["conditions"] = _build_conditions(status, False, "Building", "build in progress")
     return {"image": parsed.image, "phase": "Building"}
 
@@ -110,8 +149,16 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
     # status.build belongs to an older spec until reconcile has seen this one.
     if status.get("observedGeneration") != generation:
         return
+    # This build's failure is already reported. It is keyed by run name because a
+    # tick that started before an update can write the older run's failure late.
+    if status.get("phase") == "BuildFailed" and status.get("failedBuild") == status["build"]:
+        return
     # Read the recorded name: earlier versions called every build <name>-build.
     pr = _get_build(status["build"], namespace)
+    # Only a tick that started before an update can read a run cancelled since.
+    annotations = ((pr or {}).get("metadata") or {}).get("annotations") or {}
+    if annotations.get(SUPERSEDED_ANNOTATION):
+        return
     build_status = (pr or {}).get("status")
     phase = pipelinerun_phase(build_status)
     action = next_action(phase, service_applied=False)
@@ -138,6 +185,7 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
         kopf.event(body, type="Normal", reason="Reconciled", message=f"published ElpioService {name}")
     elif action == "fail":
         patch.status["phase"] = "BuildFailed"
+        patch.status["failedBuild"] = status["build"]
         patch.status["ready"] = False
         patch.status["conditions"] = _build_conditions(status, False, "BuildFailed", "build pipeline failed")
         kopf.warn(body, reason="BuildFailed", message="build pipeline failed")

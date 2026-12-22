@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.models.function import FunctionSpec
 
@@ -29,6 +29,12 @@ _NAME_LIMIT = 63
 # Pipeline result holding the digest of the image the build pushed.
 _DIGEST_RESULT = "IMAGE_DIGEST"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+# Earlier versions called every build <name>-build; those sort as generation 0.
+_RUN_GENERATION = re.compile(r"-build(?:-(\d+))?$")
+# Older runs kept next to the current one, each with its 1Gi workspace volume.
+KEPT_OLD_BUILDS = 2
+# Set on a run the operator cancels, so that its end is not read as a failed build.
+SUPERSEDED_ANNOTATION = "elpio.io/superseded"
 
 
 def build_name(name: str, generation: int) -> str:
@@ -186,6 +192,37 @@ def pipelinerun_digest(status: Optional[Dict[str, Any]]) -> Optional[str]:
             value = str(result.get("value") or "").strip()
             return value if _DIGEST.fullmatch(value) else None
     return None
+
+
+def superseded_builds(
+    runs: List[Dict[str, Any]], current: str, generation: int, owner_uid: str
+) -> Tuple[List[str], List[str]]:
+    """Split the runs a function no longer needs into names to delete and to cancel.
+
+    Only runs owned by the function and older than ``generation`` count, and
+    never ``current``. The newest ``KEPT_OLD_BUILDS`` of them are kept, and
+    those still unfinished are to be cancelled; the rest are to be deleted.
+    """
+    older = []
+    for run in runs:
+        meta = run.get("metadata") or {}
+        match = _RUN_GENERATION.search(meta.get("name") or "")
+        owners = [ref.get("uid") for ref in meta.get("ownerReferences") or []]
+        if match is None or meta["name"] == current or owner_uid not in owners:
+            continue
+        number = int(match.group(1) or 0)
+        if number < generation:
+            older.append((number, run))
+    older.sort(key=lambda item: item[0], reverse=True)
+
+    delete = [run["metadata"]["name"] for _, run in older[KEPT_OLD_BUILDS:]]
+    cancel = [
+        run["metadata"]["name"]
+        for _, run in older[:KEPT_OLD_BUILDS]
+        if pipelinerun_phase(run.get("status")) in ("Pending", "Running")
+        and (run.get("spec") or {}).get("status") != "Cancelled"
+    ]
+    return delete, cancel
 
 
 def next_action(phase: str, service_applied: bool) -> str:
