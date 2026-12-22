@@ -41,22 +41,60 @@ def _build_conditions(status, ok: bool, reason: str, message: str):
     )
 
 
+def _get_build(run_name: str, namespace: str):
+    return get_object("tekton.dev/v1", "PipelineRun", run_name, namespace)
+
+
+def _published(status, generation) -> bool:
+    """True when the ElpioService carries this generation of the spec.
+
+    A timer tick that started before an update can write ``serviceApplied``
+    after reconcile has reset it, so the generation is checked too. Status from
+    an earlier version does not record it.
+    """
+    if not status.get("serviceApplied"):
+        return False
+    return status.get("publishedGeneration", generation) == generation
+
+
+def _already_handled(status, generation, namespace: str) -> bool:
+    """True when this generation of the spec needs no new build."""
+    if status.get("observedGeneration") != generation:
+        return False
+    if _published(status, generation):
+        # Published but not Ready: an earlier version restarted the build and
+        # left nothing to settle it. Build again to recover.
+        return status.get("phase") == "Ready"
+    if status.get("phase") == "BuildFailed":
+        return True
+    # Still building. A run removed in the meantime would never settle.
+    return _get_build(status["build"], namespace) is not None
+
+
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
 def reconcile_function(spec, meta, name, namespace, patch, logger, status, body, **_):
     """Kick off the build. The ElpioService is created later, once it succeeds."""
+    generation = meta.get("generation")
+    # A resume, or a label or annotation change, leaves the generation as it was.
+    if _already_handled(status, generation, namespace):
+        return None
+
     parsed = FunctionSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioFunction", name, meta["uid"])
+    run = render_pipeline_run(name, namespace, parsed, owner=owner, generation=generation)
+    run_name = run["metadata"]["name"]
 
-    apply_object(render_pipeline_run(name, namespace, parsed, owner=owner))
-    logger.info("started build %s-build for function %s/%s", name, namespace, name)
+    apply_object(run)
+    logger.info("started build %s for function %s/%s", run_name, namespace, name)
     kopf.event(body, type="Normal", reason="BuildStarted", message=f"building image {parsed.image}")
 
     patch.status["image"] = parsed.image
-    patch.status["build"] = f"{name}-build"
+    patch.status["build"] = run_name
     patch.status["phase"] = "Building"
-    patch.status["observedGeneration"] = meta.get("generation")
+    patch.status["observedGeneration"] = generation
+    patch.status["serviceApplied"] = False
     patch.status["ready"] = False
     patch.status["conditions"] = _build_conditions(status, False, "Building", "build in progress")
     return {"image": parsed.image, "phase": "Building"}
@@ -65,11 +103,16 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
 def settle_function(spec, status, meta, name, namespace, patch, logger, body, **_):
     """Poll the build; publish the ElpioService only once it has succeeded."""
-    if status.get("serviceApplied"):
+    generation = meta.get("generation")
+    if _published(status, generation):
         return
-    pr = get_object("tekton.dev/v1", "PipelineRun", f"{name}-build", namespace)
+    # status.build belongs to an older spec until reconcile has seen this one.
+    if status.get("observedGeneration") != generation:
+        return
+    # Read the recorded name: earlier versions called every build <name>-build.
+    pr = _get_build(status["build"], namespace)
     phase = pipelinerun_phase((pr or {}).get("status"))
-    action = next_action(phase, bool(status.get("serviceApplied")))
+    action = next_action(phase, service_applied=False)
 
     if action == "apply":
         parsed = FunctionSpec.from_cr(dict(spec))
@@ -77,6 +120,7 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
         apply_object(render_service(name, namespace, parsed, owner=owner))
         logger.info("build for %s/%s succeeded; published ElpioService", namespace, name)
         patch.status["serviceApplied"] = True
+        patch.status["publishedGeneration"] = generation
         patch.status["serviceName"] = name  # the produced ElpioService shares the name
         patch.status["phase"] = "Ready"
         patch.status["ready"] = True
@@ -89,4 +133,5 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
         kopf.warn(body, reason="BuildFailed", message="build pipeline failed")
     else:
         patch.status["phase"] = "Building"
+        patch.status["ready"] = False
         patch.status["conditions"] = _build_conditions(status, False, "Building", "build in progress")

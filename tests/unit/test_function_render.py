@@ -6,7 +6,10 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the function render.
 
+import pytest
+
 from elpio.function import (
+    build_name,
     next_action,
     pipelinerun_phase,
     render_function,
@@ -74,6 +77,37 @@ def test_split_renders_match_combined():
     svc = render_service("fn", "demo", SPEC, owner)
     assert pr["kind"] == "PipelineRun" and svc["kind"] == "ElpioService"
     assert render_function("fn", "demo", SPEC, owner) == [pr, svc]
+
+
+def test_each_generation_gets_its_own_pipelinerun():
+    pr = _by_kind(render_function("fn", "demo", SPEC, generation=7))["PipelineRun"]
+    assert pr["metadata"]["name"] == "fn-build-7"
+    assert pr["metadata"]["labels"]["elpio.io/function"] == "fn"
+
+
+@pytest.mark.parametrize("length", [1, 55, 56, 63, 253])
+def test_build_name_fits_the_limit(length):
+    name = build_name("f" * length, 1)
+    assert len(name) <= 63
+    assert name.endswith("-build-1")
+
+
+def test_build_name_keeps_a_name_that_fits():
+    assert build_name("f" * 55, 1) == "f" * 55 + "-build-1"
+
+
+def test_cut_build_names_stay_distinct():
+    prefix = "f" * 60
+    names = {build_name(prefix + "a", 1), build_name(prefix + "b", 1), build_name(prefix + "a", 2)}
+    assert len(names) == 3
+    assert build_name(prefix + "a", 1) == build_name(prefix + "a", 1)
+
+
+@pytest.mark.parametrize("separator", ["-", "."])
+def test_cut_build_name_stays_a_valid_object_name(separator):
+    # The cut falls right after the separator.
+    name = build_name("f" * 45 + separator + "g" * 20, 1)
+    assert f"{separator}-" not in name
 
 
 def test_pipelinerun_phase_from_conditions():

@@ -16,15 +16,35 @@ object dicts out, no cluster calls, so it is unit-testable without a cluster.
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any, Dict, List, Optional
 
 from elpio.models.function import FunctionSpec
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 _PIPELINE = "elpio-buildpacks"
+# Tekton copies a PipelineRun name into a label value on its pods.
+_NAME_LIMIT = 63
 
 
-def _pipeline_run(name: str, namespace: str, spec: FunctionSpec, labels: Dict[str, str]) -> Dict[str, Any]:
+def build_name(name: str, generation: int) -> str:
+    """Name of the PipelineRun that builds one generation of a function.
+
+    A started PipelineRun is not run again, so each spec change needs its own.
+    A name too long for the limit is cut and gets a digest of the full name, so
+    that two functions sharing a prefix do not share a build.
+    """
+    suffix = f"-build-{generation}"
+    if len(name) + len(suffix) <= _NAME_LIMIT:
+        return f"{name}{suffix}"
+    digest = hashlib.sha256(name.encode()).hexdigest()[:8]
+    head = name[: _NAME_LIMIT - len(suffix) - len(digest) - 1].rstrip("-.")
+    return f"{head}-{digest}{suffix}"
+
+
+def _pipeline_run(
+    run_name: str, namespace: str, spec: FunctionSpec, labels: Dict[str, str]
+) -> Dict[str, Any]:
     params: List[Dict[str, str]] = [
         {"name": "APP_IMAGE", "value": spec.image},
         {"name": "BUILDER_IMAGE", "value": spec.builder},
@@ -40,7 +60,7 @@ def _pipeline_run(name: str, namespace: str, spec: FunctionSpec, labels: Dict[st
     return {
         "apiVersion": "tekton.dev/v1",
         "kind": "PipelineRun",
-        "metadata": {"name": f"{name}-build", "namespace": namespace, "labels": labels},
+        "metadata": {"name": run_name, "namespace": namespace, "labels": labels},
         "spec": {
             "pipelineRef": {"name": _PIPELINE},
             "params": params,
@@ -84,10 +104,15 @@ def _with_owner(obj: Dict[str, Any], owner: Optional[Dict[str, Any]]) -> Dict[st
 
 
 def render_pipeline_run(
-    name: str, namespace: str, spec: FunctionSpec, owner: Optional[Dict[str, Any]] = None
+    name: str,
+    namespace: str,
+    spec: FunctionSpec,
+    owner: Optional[Dict[str, Any]] = None,
+    generation: int = 1,
 ) -> Dict[str, Any]:
     labels = {**_MANAGED, "elpio.io/function": name}
-    return _with_owner(_pipeline_run(name, namespace, spec, labels), owner)
+    run = _pipeline_run(build_name(name, generation), namespace, spec, labels)
+    return _with_owner(run, owner)
 
 
 def render_service(
@@ -102,9 +127,10 @@ def render_function(
     namespace: str,
     spec: FunctionSpec,
     owner: Optional[Dict[str, Any]] = None,
+    generation: int = 1,
 ) -> List[Dict[str, Any]]:
     return [
-        render_pipeline_run(name, namespace, spec, owner),
+        render_pipeline_run(name, namespace, spec, owner, generation),
         render_service(name, namespace, spec, owner),
     ]
 

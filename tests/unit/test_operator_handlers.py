@@ -360,10 +360,10 @@ def test_startup_logs_only_when_the_exporter_starts(monkeypatch, caplog, started
 # -- ElpioFunction ------------------------------------------------------------
 
 
-def _reconcile_function(patch, spec=FUNCTION_SPEC, status=None):
+def _reconcile_function(patch, spec=FUNCTION_SPEC, status=None, meta=META):
     return function_handlers.reconcile_function(
         spec=spec,
-        meta=META,
+        meta=meta,
         name="hello",
         namespace="demo",
         patch=patch,
@@ -373,11 +373,11 @@ def _reconcile_function(patch, spec=FUNCTION_SPEC, status=None):
     )
 
 
-def _settle_function(patch, status):
+def _settle_function(patch, status, meta=META):
     function_handlers.settle_function(
         spec=FUNCTION_SPEC,
         status=status,
-        meta=META,
+        meta=meta,
         name="hello",
         namespace="demo",
         patch=patch,
@@ -386,10 +386,23 @@ def _settle_function(patch, status):
     )
 
 
-def _seed_build(cluster, succeeded):
-    cluster.seed("tekton.dev/v1", "PipelineRun", "hello-build", {
+def _seed_build(cluster, succeeded, name="hello-build-3"):
+    cluster.seed("tekton.dev/v1", "PipelineRun", name, {
         "status": {"conditions": [{"type": "Succeeded", "status": succeeded}]}
     })
+
+
+def _built(**status):
+    """Status as reconcile leaves it for the current generation."""
+    return {"observedGeneration": 3, "build": "hello-build-3", **status}
+
+
+def _generation(number):
+    return {**META, "generation": number}
+
+
+def _applied_names(cluster, kind="PipelineRun"):
+    return [o["metadata"]["name"] for o in cluster.applied if o["kind"] == kind]
 
 
 def test_function_reconcile_starts_the_build(cluster, events):
@@ -399,14 +412,15 @@ def test_function_reconcile_starts_the_build(cluster, events):
 
     (run,) = cluster.applied
     assert (run["apiVersion"], run["kind"]) == ("tekton.dev/v1", "PipelineRun")
-    assert run["metadata"]["name"] == "hello-build"
+    assert run["metadata"]["name"] == "hello-build-3"
     assert run["metadata"]["namespace"] == "demo"
     assert run["metadata"]["ownerReferences"] == [_owner("ElpioFunction")]
     assert {"name": "APP_IMAGE", "value": "registry.test/fn:1"} in run["spec"]["params"]
     assert patch.status["image"] == "registry.test/fn:1"
-    assert patch.status["build"] == "hello-build"
+    assert patch.status["build"] == "hello-build-3"
     assert patch.status["phase"] == "Building"
     assert patch.status["observedGeneration"] == 3
+    assert patch.status["serviceApplied"] is False
     assert patch.status["ready"] is False
     conditions = _conditions(patch)
     assert set(conditions) == {"Ready", "BuildReady"}
@@ -432,13 +446,14 @@ def test_function_settle_publishes_the_service_after_a_successful_build(cluster,
     _seed_build(cluster, "True")
     patch = kopf.Patch()
 
-    _settle_function(patch, {})
+    _settle_function(patch, _built())
 
     (service,) = cluster.applied
     assert (service["apiVersion"], service["kind"]) == ("elpio.io/v1alpha1", "ElpioService")
     assert service["metadata"]["ownerReferences"] == [_owner("ElpioFunction")]
     assert service["spec"]["image"] == "registry.test/fn:1"
     assert patch.status["serviceApplied"] is True
+    assert patch.status["publishedGeneration"] == 3
     assert patch.status["serviceName"] == "hello"
     assert patch.status["phase"] == "Ready"
     assert patch.status["ready"] is True
@@ -450,7 +465,7 @@ def test_function_settle_reports_a_failed_build(cluster, events):
     _seed_build(cluster, "False")
     patch = kopf.Patch()
 
-    _settle_function(patch, {})
+    _settle_function(patch, _built())
 
     assert patch.status["phase"] == "BuildFailed"
     assert patch.status["ready"] is False
@@ -468,7 +483,7 @@ def test_function_settle_waits_while_the_build_is_pending_or_running(cluster, ev
     patch = kopf.Patch()
     previous = {"type": "Ready", "status": "False", "lastTransitionTime": EARLIER}
 
-    _settle_function(patch, {"conditions": [previous]})
+    _settle_function(patch, _built(conditions=[previous]))
 
     assert patch.status["phase"] == "Building"
     assert _conditions(patch)["Ready"]["lastTransitionTime"] == EARLIER
@@ -479,11 +494,139 @@ def test_function_settle_waits_while_the_build_is_pending_or_running(cluster, ev
 def test_function_settle_does_nothing_once_the_service_is_applied(cluster, events):
     patch = kopf.Patch()
 
-    _settle_function(patch, {"serviceApplied": True})
+    _settle_function(patch, _built(serviceApplied=True))
 
     assert not cluster.reads
     assert not cluster.applied
     assert not patch.status
+
+
+@pytest.mark.parametrize(
+    "status, run",
+    [
+        (_built(serviceApplied=True, phase="Ready"), None),
+        (_built(serviceApplied=False, phase="Building"), "Unknown"),
+        (_built(serviceApplied=False, phase="BuildFailed"), "False"),
+        # Written before builds were numbered.
+        ({"observedGeneration": 3, "build": "hello-build", "serviceApplied": True,
+          "phase": "Ready"}, None),
+        ({"observedGeneration": 3, "build": "hello-build", "phase": "Building"}, "Unknown"),
+        ({"observedGeneration": 3, "build": "hello-build", "phase": "BuildFailed"}, "False"),
+    ],
+)
+def test_function_reconcile_leaves_an_unchanged_generation_alone(cluster, events, status, run):
+    if run:
+        _seed_build(cluster, run, name=status["build"])
+    patch = kopf.Patch()
+
+    result = _reconcile_function(patch, status=status)
+
+    assert result is None
+    assert not cluster.applied
+    assert not patch.status
+    assert not events
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        # The spec changed while the operator was down.
+        {"observedGeneration": 2, "build": "hello-build-2", "serviceApplied": True,
+         "phase": "Ready"},
+        {"observedGeneration": 2, "build": "hello-build-2", "phase": "Building"},
+        {"observedGeneration": 2, "build": "hello-build", "phase": "BuildFailed"},
+        # Published, then sent back to Building by an earlier version.
+        {"observedGeneration": 3, "build": "hello-build", "serviceApplied": True,
+         "phase": "Building"},
+        # The run of an unfinished build is gone.
+        _built(serviceApplied=False, phase="Building"),
+    ],
+)
+def test_function_reconcile_builds_when_the_status_cannot_settle(cluster, events, status):
+    patch = kopf.Patch()
+
+    _reconcile_function(patch, status=status)
+
+    assert _applied_names(cluster) == ["hello-build-3"]
+    assert patch.status["build"] == "hello-build-3"
+    assert patch.status["serviceApplied"] is False
+    assert patch.status["observedGeneration"] == 3
+
+
+def test_function_update_publishes_only_after_its_own_build(cluster, events):
+    status = {}
+
+    def step(handler, meta):
+        patch = kopf.Patch()
+        handler(patch, status=status, meta=meta)
+        status.update(patch.status)
+
+    def reconcile(meta):
+        step(_reconcile_function, meta)
+
+    def settle(meta):
+        step(_settle_function, meta)
+
+    reconcile(_generation(1))
+    _seed_build(cluster, "True", name="hello-build-1")
+    settle(_generation(1))
+    assert status["phase"] == "Ready"
+
+    reconcile(_generation(2))
+    settle(_generation(2))
+    assert status["phase"] == "Building"
+    assert status["serviceApplied"] is False
+
+    # A second update lands while build 2 runs; its success must not publish 3.
+    reconcile(_generation(3))
+    _seed_build(cluster, "True", name="hello-build-2")
+    settle(_generation(3))
+    assert status["phase"] == "Building"
+    assert _applied_names(cluster, "ElpioService") == ["hello"]
+
+    _seed_build(cluster, "True", name="hello-build-3")
+    settle(_generation(3))
+    assert status["phase"] == "Ready"
+    assert _applied_names(cluster, "ElpioService") == ["hello", "hello"]
+    assert _applied_names(cluster) == ["hello-build-1", "hello-build-2", "hello-build-3"]
+
+
+@pytest.mark.parametrize("status", [{}, _built(serviceApplied=False, phase="Building")])
+def test_function_settle_waits_for_reconcile_to_see_the_generation(cluster, events, status):
+    _seed_build(cluster, "True")
+    patch = kopf.Patch()
+
+    _settle_function(patch, status, meta=_generation(4))
+
+    assert not cluster.reads
+    assert not cluster.applied
+    assert not patch.status
+
+
+@pytest.mark.parametrize("succeeded, phase", [("True", "Ready"), ("Unknown", "Building")])
+def test_function_settle_ignores_a_publish_of_an_older_generation(
+    cluster, events, succeeded, phase
+):
+    # What a tick started before the update leaves behind once reconcile ran.
+    stale = _built(serviceApplied=True, publishedGeneration=2, phase="Ready", ready=True)
+    _seed_build(cluster, succeeded)
+    patch = kopf.Patch()
+
+    _settle_function(patch, stale)
+
+    assert patch.status["phase"] == phase
+    assert patch.status["ready"] is (phase == "Ready")
+    assert _applied_names(cluster, "ElpioService") == (["hello"] if phase == "Ready" else [])
+
+
+def test_function_settle_reads_the_build_recorded_by_an_earlier_version(cluster, events):
+    _seed_build(cluster, "True", name="hello-build")
+    patch = kopf.Patch()
+
+    _settle_function(patch, {"observedGeneration": 3, "build": "hello-build"})
+
+    assert _applied_names(cluster, "ElpioService") == ["hello"]
+    assert patch.status["phase"] == "Ready"
 
 
 # -- ElpioTask ----------------------------------------------------------------
