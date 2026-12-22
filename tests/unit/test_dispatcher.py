@@ -6,6 +6,12 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the dispatcher.
 
+import os
+import signal
+
+import pytest
+
+from elpio.dispatcher import main as entrypoint
 from elpio.dispatcher.core import Dispatcher, Message
 from elpio.dispatcher.brokers import MemoryBroker
 from elpio.dispatcher.main import tick
@@ -100,3 +106,58 @@ def test_tick_posts_to_handler(monkeypatch):
     poster = RecordingPoster(200)
     assert tick(poster=poster) == 200
     assert poster.calls == [("http://handler.demo", {"event": "tick"})]
+
+
+class ClosingBroker(MemoryBroker):
+    def __init__(self, messages=None):
+        super().__init__(messages)
+        self.stopped = self.closed = 0
+
+    def stop(self):
+        self.stopped += 1
+
+    def close(self):
+        self.closed += 1
+
+
+def test_run_returns_once_stopped_from_an_idle_wait():
+    broker = ClosingBroker()
+    d = Dispatcher(broker, "http://h", poster=RecordingPoster(), sleeper=lambda _: d.stop())
+    d.run()
+    assert broker.stopped == 1
+
+
+@pytest.fixture
+def restore_sigterm():
+    previous = signal.getsignal(signal.SIGTERM)
+    yield
+    signal.signal(signal.SIGTERM, previous)
+
+
+def test_sigterm_settles_the_message_in_hand_then_closes(monkeypatch, restore_sigterm):
+    first, second = Message(id="1"), Message(id="2")
+    broker = ClosingBroker([first, second])
+
+    def poster(url, body):
+        os.kill(os.getpid(), signal.SIGTERM)
+        return 200
+
+    dispatcher = Dispatcher(broker, "http://h", poster=poster)
+    monkeypatch.setattr(entrypoint, "build_from_env", lambda: dispatcher)
+    entrypoint.main([])
+    assert broker.acked == [first]
+    assert broker.poll() is second
+    assert broker.closed == 1
+
+
+def test_broker_is_closed_when_the_loop_fails(monkeypatch, restore_sigterm):
+    class FailingBroker(ClosingBroker):
+        def poll(self):
+            raise RuntimeError("boom")
+
+    broker = FailingBroker()
+    dispatcher = Dispatcher(broker, "http://h", poster=RecordingPoster())
+    monkeypatch.setattr(entrypoint, "build_from_env", lambda: dispatcher)
+    with pytest.raises(RuntimeError):
+        entrypoint.main([])
+    assert broker.closed == 1

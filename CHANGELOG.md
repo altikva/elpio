@@ -9,6 +9,19 @@ All notable changes to Elpio are documented here. Format loosely follows
 - NATS dispatcher: a failed dead-letter publish no longer acks the message, which
   lost it. It is redelivered after 30 seconds. A JetStream stream must cover
   `<queue>.dead`.
+- Dispatcher: a lost broker connection is retried with a capped backoff, where the
+  worker used to exit (Redis, RabbitMQ) or keep polling a dead connection (NATS).
+  Refused credentials, bad certificates and configuration errors still surface.
+  A call that holds no message gives up after ten attempts; a Redis requeue or
+  dead-letter is retried until it goes through. SIGTERM now lets the message in
+  hand be settled, then closes the connection. An empty NATS queue no longer logs
+  an error on every poll.
+- Dispatcher: a failing message is now dead-lettered after `ELPIO_MAX_ATTEMPTS`
+  deliveries on Redis, RabbitMQ and NATS; the count used to restart at each
+  redelivery, so it was retried for ever. RabbitMQ retries go to the back of the
+  queue. A dispatcher from an earlier version cannot read a Redis entry that has
+  been retried, and loses it: scale the dispatcher to zero when switching
+  versions.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and
