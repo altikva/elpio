@@ -6,6 +6,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- Dispatcher extra: `pika` is capped below 2.0 (`pika>=1.3,<2`). pika 2.0 removes
+  `BlockingConnection`, which the RabbitMQ adapter is built on, so a fresh install
+  of `elpio[dispatcher]` would fail at startup once 2.0 is out. Moving off
+  `BlockingConnection` is separate work.
 - RabbitMQ dispatcher: a dead-lettered message is now persistent, so it survives a
   broker restart, and keeps the producer's properties, except `user_id`,
   `expiration` and the `CC` header. If the dead-letter queue is missing, the
