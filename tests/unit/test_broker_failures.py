@@ -43,9 +43,24 @@ REDIS_ERRORS = _errors(
         "TimeoutError": "RedisError",
         "AuthenticationError": "ConnectionError",
         "AuthorizationError": "ConnectionError",
+        "BusyLoadingError": "ConnectionError",
         "ResponseError": "RedisError",
+        "ReadOnlyError": "ResponseError",
+        "OutOfMemoryError": "ResponseError",
+        "NoPermissionError": "ResponseError",
+        "ClusterDownError": "ResponseError",
+        "MasterDownError": "ClusterDownError",
+        "TryAgainError": "ResponseError",
     }
 )
+
+
+class FakePool:
+    def __init__(self):
+        self.disconnects = 0
+
+    def disconnect(self):
+        self.disconnects += 1
 
 
 class FakeRedis:
@@ -54,6 +69,7 @@ class FakeRedis:
         self.lists = {}
         self.failures = []  # raised by the next calls, one each
         self.closed = 0
+        self.connection_pool = FakePool()
 
     def _maybe_fail(self):
         if self.failures:
@@ -164,6 +180,86 @@ def test_redis_nack_without_requeue_drops_the_message(redis_module):
     broker = _redis_broker('{"n": 1}')
     broker.nack(broker.poll(), requeue=False)
     assert broker._client.lists == {"jobs": []}
+
+
+_REDIS_PUSHES = [("nack", "jobs"), ("dead_letter", "jobs:dead")]
+
+
+@pytest.mark.parametrize("method, key", _REDIS_PUSHES)
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        ("ReadOnlyError", "You can't write against a read only replica."),
+        ("OutOfMemoryError", "command not allowed when used memory > 'maxmemory'."),
+        ("BusyLoadingError", "Redis is loading the dataset in memory"),
+        ("ClusterDownError", "The cluster is down"),
+        ("MasterDownError", "Link with MASTER is down"),
+        ("TryAgainError", "Multiple keys request during rehashing of slot"),
+        # redis 5 has no dedicated class for these on a standalone client.
+        ("ResponseError", "CLUSTERDOWN The cluster is down"),
+        ("ResponseError", "MASTERDOWN Link with MASTER is down"),
+        ("ResponseError", "TRYAGAIN Multiple keys request during rehashing of slot"),
+    ],
+)
+def test_redis_push_is_retried_on_a_temporary_error(redis_module, method, key, error, text):
+    delays = []
+    broker = _redis_broker('{"n": 1}', backoff=Backoff(attempts=2, sleep=delays.append))
+    msg = broker.poll()
+    # More failures than ``attempts``: a held message is never given up on.
+    broker._client.failures = [getattr(REDIS_ERRORS, error)(text) for _ in range(3)]
+    getattr(broker, method)(msg)
+    assert broker._client.lists[key] == ['{"n": 1}']
+    assert delays == [0.5, 1.0, 1.0, 1.0]  # 0.5s, 1s, then 2s slept a second at a time
+    assert broker._client.connection_pool.disconnects == (3 if error == "ReadOnlyError" else 0)
+
+
+@pytest.mark.parametrize("method, key", _REDIS_PUSHES)
+@pytest.mark.parametrize(
+    "error, text",
+    [
+        ("ResponseError", "WRONGTYPE Operation against a key holding the wrong kind of value"),
+        ("NoPermissionError", "this user has no permissions to run the 'rpush' command"),
+        ("AuthenticationError", "invalid username-password pair"),
+    ],
+)
+def test_redis_push_surfaces_a_permanent_error_and_logs_the_message(
+    redis_module, caplog, method, key, error, text
+):
+    delays = []
+    broker = _redis_broker('{"n": 1}', backoff=Backoff(sleep=delays.append))
+    msg = broker.poll()
+    broker._client.failures = [getattr(REDIS_ERRORS, error)(text)]
+    with pytest.raises(getattr(REDIS_ERRORS, error)):
+        getattr(broker, method)(msg)
+    assert delays == []
+    [record] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert f"RPUSH to '{key}' to recover: " + '{"n": 1}' in record.getMessage()
+
+
+def test_redis_poll_does_not_retry_a_server_error(redis_module):
+    broker = _redis_broker('{"n": 1}')
+    broker._client.failures = [REDIS_ERRORS.ReadOnlyError("read only replica")]
+    with pytest.raises(REDIS_ERRORS.ReadOnlyError):
+        broker.poll()
+    assert broker._client.lists == {"jobs": ['{"n": 1}']}
+
+
+@pytest.mark.parametrize(
+    "reply, temporary",
+    [
+        ("READONLY You can't write against a read only replica.", True),
+        ("OOM command not allowed when used memory > 'maxmemory'.", True),
+        ("CLUSTERDOWN The cluster is down", True),
+        ("MASTERDOWN Link with MASTER is down", True),
+        ("TRYAGAIN Multiple keys request during rehashing of slot", True),
+        ("WRONGTYPE Operation against a key holding the wrong kind of value", False),
+        ("NOPERM this user has no permissions", False),
+    ],
+)
+def test_redis_classifies_the_installed_client_errors(reply, temporary):
+    base = pytest.importorskip("redis._parsers.base")
+    broker = brokers.RedisBroker("redis.infra", "jobs")  # connects on first command only
+    assert broker._is_temporary(base.BaseParser.parse_error(reply)) is temporary
 
 
 # ---- RabbitMQ ---------------------------------------------------------------

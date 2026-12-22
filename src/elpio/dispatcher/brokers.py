@@ -16,8 +16,9 @@ A redelivery comes back from ``poll()`` as a new ``Message``, so each adapter
 has to restore ``attempts`` from what its broker holds; without that the
 dispatcher never reaches ``max_attempts`` and a failing message loops forever.
 
-A dropped connection is retried with a capped backoff. Only connection errors
-are: refused credentials, a bad certificate and configuration errors surface.
+A dropped connection is retried with a capped backoff, and so is a temporary
+server error on a call that holds a message. Refused credentials, a bad
+certificate and configuration errors surface.
 """
 
 from __future__ import annotations
@@ -53,6 +54,9 @@ _NATS_RECONNECT_TIMEOUT_SECONDS = 10
 # AMQP ACCESS_REFUSED and NOT_ALLOWED: the broker closes for a reason that a new
 # connection with the same settings would meet again.
 _AMQP_REFUSAL_CODES = (403, 530)
+# Redis error codes that clear up by themselves or with a failover. Older clients
+# raise some of them as a plain ResponseError, with the code leading the text.
+_REDIS_TEMPORARY_CODES = ("READONLY", "OOM", "LOADING", "CLUSTERDOWN", "TRYAGAIN", "MASTERDOWN")
 # Network failures that any client library may let through unwrapped.
 _NETWORK_ERRORS = (ConnectionError, TimeoutError, socket.gaierror, ssl.SSLEOFError)
 
@@ -184,14 +188,22 @@ class _ReconnectingBroker(Broker):
     def _is_lost(self, exc: Exception) -> bool:
         """True if ``exc`` means the connection dropped and a retry may work."""
 
+    def _is_temporary(self, exc: Exception) -> bool:
+        """True if the server refused the call for a reason that should pass."""
+        return False
+
+    def _before_retry(self, exc: Exception) -> None:
+        """Get ready for another attempt after ``exc``."""
+
     def _call(
         self, what: str, operation: Callable[[], Any], *, holds_message: bool = False
     ) -> Any:
         """Run ``operation``, reconnecting with backoff while the connection is lost.
 
         With ``holds_message``, the message exists nowhere but in this process, so
-        the call is retried until it goes through. Any other call raises after
-        ``Backoff.attempts`` tries, and returns None once a shutdown is requested.
+        the call is retried until it goes through, temporary server errors
+        included. Any other call raises after ``Backoff.attempts`` tries, and
+        returns None once a shutdown is requested.
         """
         name = type(self).__name__
         for failures in itertools.count(1):
@@ -201,9 +213,13 @@ class _ReconnectingBroker(Broker):
                     self._broken = False
                 return operation()
             except Exception as exc:
-                if not self._is_lost(exc) or _bad_certificate(exc):
+                lost = self._is_lost(exc)
+                retry = lost or (holds_message and self._is_temporary(exc))
+                if not retry or _bad_certificate(exc):
                     raise
-                self._broken = True
+                if lost:
+                    self._broken = True
+                self._before_retry(exc)
                 reason = f"{type(exc).__name__}: {exc}"
                 if not holds_message:
                     if self._stopping:
@@ -216,9 +232,10 @@ class _ReconnectingBroker(Broker):
                         raise
                 delay = self._backoff.delay(failures)
                 logger.warning(
-                    "%s: %s lost the connection (%s), next attempt in %.1fs",
+                    "%s: %s %s (%s), next attempt in %.1fs",
                     name,
                     what,
+                    "lost the connection" if lost else "was refused",
                     reason,
                     delay,
                 )
@@ -265,8 +282,10 @@ class RedisBroker(_ReconnectingBroker):
     (``dlq``, defaulting to ``"<queue>:dead"``) instead of being dropped.
 
     ``LPOP`` removes the message, so a requeue or dead-letter that meets a lost
-    connection is retried until it goes through. A reply lost after Redis ran the
-    command can duplicate that push.
+    connection or a temporary server error is retried until it goes through. A
+    reply lost after Redis ran the command can duplicate that push. Any other
+    error surfaces, after the entry is written to the error log with its list so
+    that it can be pushed back by hand. That log line holds the message body.
     """
 
     def __init__(
@@ -328,13 +347,25 @@ class RedisBroker(_ReconnectingBroker):
             entry = _REDIS_RETRY_PREFIX.decode() + json.dumps(envelope)
         else:
             entry = json.dumps(msg.body)
-        self._call("nack", lambda: self._client.rpush(self._queue, entry), holds_message=True)
+        self._push("nack", self._queue, entry)
 
     def dead_letter(self, msg: Message) -> None:
-        entry = json.dumps(msg.body)
-        self._call(
-            "dead_letter", lambda: self._client.rpush(self._dlq, entry), holds_message=True
-        )
+        self._push("dead_letter", self._dlq, json.dumps(msg.body))
+
+    def _push(self, what: str, key: str, entry: str) -> None:
+        """RPUSH a message that only this process holds, logging it if that fails."""
+        try:
+            self._call(what, lambda: self._client.rpush(key, entry), holds_message=True)
+        except Exception as exc:
+            logger.error(
+                "RedisBroker: %s failed (%s: %s), message not stored. RPUSH to %r to recover: %s",
+                what,
+                type(exc).__name__,
+                exc,
+                key,
+                entry,
+            )
+            raise
 
     def close(self) -> None:
         try:
@@ -348,6 +379,25 @@ class RedisBroker(_ReconnectingBroker):
         if isinstance(exc, (errors.AuthenticationError, errors.AuthorizationError)):
             return False
         return isinstance(exc, (errors.ConnectionError, errors.TimeoutError))
+
+    def _is_temporary(self, exc: Exception) -> bool:
+        errors = self._redis.exceptions
+        classes = (
+            errors.ReadOnlyError,
+            errors.OutOfMemoryError,
+            errors.ClusterDownError,  # MasterDownError too
+            errors.TryAgainError,
+        )
+        if isinstance(exc, classes):
+            return True
+        return isinstance(exc, errors.ResponseError) and (
+            str(exc).partition(" ")[0] in _REDIS_TEMPORARY_CODES
+        )
+
+    def _before_retry(self, exc: Exception) -> None:
+        # After a failover the open connection still leads to the old primary.
+        if isinstance(exc, self._redis.exceptions.ReadOnlyError):
+            self._client.connection_pool.disconnect()
 
 
 class RabbitMQBroker(_ReconnectingBroker):
