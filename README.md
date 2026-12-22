@@ -137,6 +137,20 @@ elpio delete hello
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
 
+## NATS dead-letter subject
+
+An `ElpioTask` with a `nats` broker consumes the JetStream subject named by
+`queue` and publishes messages that exhaust their retries to `<queue>.dead`. A
+stream must cover both subjects, and Elpio does not create it. For `queue: jobs`:
+
+```bash
+nats stream add JOBS --subjects "jobs,jobs.dead" --defaults
+```
+
+Without a stream on `<queue>.dead` the dead-letter publish fails. The message is
+not acked: NATS redelivers it every 30 seconds, the handler is called again, and
+the dispatcher logs an error until the publish succeeds.
+
 ## Development
 
 ```bash

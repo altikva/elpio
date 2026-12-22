@@ -5,6 +5,11 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- NATS dispatcher: a failed dead-letter publish no longer acks the message, which
+  lost it. It is redelivered after 30 seconds. A JetStream stream must cover
+  `<queue>.dead`.
+
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and
   CC-BY-4.0 for docs. Releases up to and including 0.1.0 stay available under their
