@@ -33,6 +33,10 @@ spec:
       default: paketobuildpacks/builder-jammy-base
   workspaces:
     - name: source
+  results:
+    - name: IMAGE_DIGEST
+      description: Digest of the image the build pushed.
+      value: $(tasks.build.results.APP_IMAGE_DIGEST)
   tasks:
     # Git path: runs only when SOURCE_URL is set.
     - name: fetch-git

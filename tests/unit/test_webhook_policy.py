@@ -69,6 +69,18 @@ def test_registry_allowlist_permits_listed_image():
     assert resp["response"]["allowed"] is True
 
 
+def test_digest_reference_passes_the_allowlist_and_the_latest_ban():
+    image = "ghcr.io/acme/api@sha256:" + "a" * 64
+    policy = {"allowed_registries": ["ghcr.io/acme/api"], "ban_latest": True}
+    assert review(_ar(_svc({"image": image})), **policy)["response"]["allowed"] is True
+
+
+def test_registry_allowlist_denies_foreign_digest_reference():
+    image = "docker.io/evil/x@sha256:" + "a" * 64
+    resp = review(_ar(_svc({"image": image})), allowed_registries=["ghcr.io/acme"])
+    assert resp["response"]["allowed"] is False
+
+
 def test_uid_is_echoed():
     resp = review(_ar(_svc({"image": "ghcr.io/acme/api:1"}), uid="abc-123"))
     assert resp["response"]["uid"] == "abc-123"

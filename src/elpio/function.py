@@ -17,6 +17,7 @@ object dicts out, no cluster calls, so it is unit-testable without a cluster.
 from __future__ import annotations
 
 import hashlib
+import re
 from typing import Any, Dict, List, Optional
 
 from elpio.models.function import FunctionSpec
@@ -25,6 +26,9 @@ _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 _PIPELINE = "elpio-buildpacks"
 # Tekton copies a PipelineRun name into a label value on its pods.
 _NAME_LIMIT = 63
+# Pipeline result holding the digest of the image the build pushed.
+_DIGEST_RESULT = "IMAGE_DIGEST"
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def build_name(name: str, generation: int) -> str:
@@ -79,9 +83,24 @@ def _pipeline_run(
     }
 
 
-def _elpio_service(name: str, namespace: str, spec: FunctionSpec, labels: Dict[str, str]) -> Dict[str, Any]:
+def _pinned_image(image: str, digest: Optional[str]) -> str:
+    """``image`` with its tag replaced by ``digest``, or as written without one."""
+    if not digest:
+        return image
+    path, slash, last = image.partition("@")[0].rpartition("/")
+    # Only the last segment can hold a tag; a colon before it is a registry port.
+    return f"{path}{slash}{last.partition(':')[0]}@{digest}"
+
+
+def _elpio_service(
+    name: str,
+    namespace: str,
+    spec: FunctionSpec,
+    labels: Dict[str, str],
+    digest: Optional[str],
+) -> Dict[str, Any]:
     svc_spec: Dict[str, Any] = {
-        "image": spec.image,
+        "image": _pinned_image(spec.image, digest),
         "port": spec.port,
         "scaling": spec.scaling.model_dump(),
     }
@@ -116,10 +135,19 @@ def render_pipeline_run(
 
 
 def render_service(
-    name: str, namespace: str, spec: FunctionSpec, owner: Optional[Dict[str, Any]] = None
+    name: str,
+    namespace: str,
+    spec: FunctionSpec,
+    owner: Optional[Dict[str, Any]] = None,
+    digest: Optional[str] = None,
 ) -> Dict[str, Any]:
+    """Render the ElpioService, pinned to ``digest`` when the build reported one.
+
+    Two builds can push to the same tag, so the tag alone neither changes the
+    service after an update nor says which build it holds.
+    """
     labels = {**_MANAGED, "elpio.io/function": name}
-    return _with_owner(_elpio_service(name, namespace, spec, labels), owner)
+    return _with_owner(_elpio_service(name, namespace, spec, labels, digest), owner)
 
 
 def render_function(
@@ -145,6 +173,19 @@ def pipelinerun_phase(status: Optional[Dict[str, Any]]) -> str:
         if cond.get("type") == "Succeeded":
             return {"True": "Succeeded", "False": "Failed"}.get(cond.get("status"), "Running")
     return "Pending"
+
+
+def pipelinerun_digest(status: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Digest of the image a PipelineRun pushed, from its ``.status``.
+
+    ``None`` when the run has no usable digest, as with a pipeline installed by
+    an earlier version of Elpio.
+    """
+    for result in (status or {}).get("results") or []:
+        if result.get("name") == _DIGEST_RESULT:
+            value = str(result.get("value") or "").strip()
+            return value if _DIGEST.fullmatch(value) else None
+    return None
 
 
 def next_action(phase: str, service_applied: bool) -> str:

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import yaml
 
-from elpio.function import render_pipeline_run
+from elpio.function import pipelinerun_digest, render_pipeline_run
 from elpio.models.function import FunctionSpec
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -70,6 +70,20 @@ def test_archive_fetch_handles_common_formats():
 def test_archive_fetch_keeps_the_https_guard():
     script = _archive_script()
     assert 'ARCHIVE must be an https:// URL' in script
+
+
+def test_pipeline_reports_the_digest_the_operator_reads():
+    (result,) = PIPELINE["spec"]["results"]
+    assert result["value"] == "$(tasks.build.results.APP_IMAGE_DIGEST)"
+    digest = "sha256:" + "a" * 64
+    assert pipelinerun_digest({"results": [{"name": result["name"], "value": digest}]}) == digest
+
+
+def test_helm_pipeline_spec_matches_standalone():
+    helm_text = (ROOT / "deploy/helm/elpio/templates/buildpacks-pipeline.yaml").read_text()
+    # The spec holds no template action, so it parses without rendering the chart.
+    spec = helm_text[helm_text.index("\nspec:") : helm_text.rindex("{{- end }}")]
+    assert yaml.safe_load(spec)["spec"] == PIPELINE["spec"]
 
 
 def test_helm_pipeline_archive_script_matches_standalone():
