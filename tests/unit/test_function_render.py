@@ -11,12 +11,14 @@ import pytest
 from elpio.function import (
     build_name,
     next_action,
+    pipelinerun_digest,
     pipelinerun_phase,
     render_function,
     render_pipeline_run,
     render_service,
 )
 from elpio.models.function import FunctionSpec
+from elpio.models.service import ElpioServiceSpec
 
 SPEC = FunctionSpec.from_cr(
     {
@@ -116,6 +118,47 @@ def test_pipelinerun_phase_from_conditions():
     assert pipelinerun_phase({"conditions": [{"type": "Succeeded", "status": "Unknown"}]}) == "Running"
     assert pipelinerun_phase({"conditions": [{"type": "Succeeded", "status": "True"}]}) == "Succeeded"
     assert pipelinerun_phase({"conditions": [{"type": "Succeeded", "status": "False"}]}) == "Failed"
+
+
+DIGEST = "sha256:" + "a" * 64
+
+
+@pytest.mark.parametrize(
+    "image, repository",
+    [
+        ("ghcr.io/acme/fn:v2", "ghcr.io/acme/fn"),
+        ("ghcr.io/acme/fn", "ghcr.io/acme/fn"),
+        ("localhost:5000/fn:v2", "localhost:5000/fn"),
+        ("localhost:5000/fn", "localhost:5000/fn"),
+        ("fn:v2", "fn"),
+        ("ghcr.io/acme/fn:v2@sha256:" + "b" * 64, "ghcr.io/acme/fn"),
+    ],
+)
+def test_service_is_pinned_to_the_digest(image, repository):
+    svc = render_service("fn", "demo", SPEC.model_copy(update={"image": image}), digest=DIGEST)
+    assert svc["spec"]["image"] == f"{repository}@{DIGEST}"
+    # The service handler parses the reference again before rendering the engine.
+    assert str(ElpioServiceSpec.from_cr(svc["spec"]).image) == f"{repository}@{DIGEST}"
+
+
+def test_pipelinerun_digest_reads_the_result():
+    results = [{"name": "OTHER", "value": "x"}, {"name": "IMAGE_DIGEST", "value": DIGEST + "\n"}]
+    assert pipelinerun_digest({"results": results}) == DIGEST
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        None,
+        {},
+        {"results": None},
+        {"results": [{"name": "OTHER", "value": DIGEST}]},
+        {"results": [{"name": "IMAGE_DIGEST", "value": ""}]},
+        {"results": [{"name": "IMAGE_DIGEST", "value": "sha256:short"}]},
+    ],
+)
+def test_pipelinerun_digest_is_none_without_a_usable_result(status):
+    assert pipelinerun_digest(status) is None
 
 
 def test_next_action_gating():

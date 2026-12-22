@@ -20,6 +20,7 @@ import kopf
 
 from elpio.function import (
     next_action,
+    pipelinerun_digest,
     pipelinerun_phase,
     render_pipeline_run,
     render_service,
@@ -111,13 +112,22 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
         return
     # Read the recorded name: earlier versions called every build <name>-build.
     pr = _get_build(status["build"], namespace)
-    phase = pipelinerun_phase((pr or {}).get("status"))
+    build_status = (pr or {}).get("status")
+    phase = pipelinerun_phase(build_status)
     action = next_action(phase, service_applied=False)
 
     if action == "apply":
         parsed = FunctionSpec.from_cr(dict(spec))
         owner = owner_reference("ElpioFunction", name, meta["uid"])
-        apply_object(render_service(name, namespace, parsed, owner=owner))
+        digest = pipelinerun_digest(build_status)
+        if digest is None:
+            logger.warning(
+                "build %s reported no image digest; publishing %s by tag, which may not roll "
+                "the service (is the elpio-buildpacks pipeline up to date?)",
+                status["build"],
+                parsed.image,
+            )
+        apply_object(render_service(name, namespace, parsed, owner=owner, digest=digest))
         logger.info("build for %s/%s succeeded; published ElpioService", namespace, name)
         patch.status["serviceApplied"] = True
         patch.status["publishedGeneration"] = generation

@@ -36,8 +36,14 @@ All notable changes to Elpio are documented here. Format loosely follows
   `<name>-build-<generation>`, cut to 63 characters. Earlier runs are kept, with
   their workspace volumes, until the function is deleted. A function left in
   `Building` by this bug is built once more after the upgrade. A failed build is
-  retried by changing the spec. The `image` tag is reused between builds, so an
-  update that keeps it does not by itself roll the running service.
+  retried by changing the spec.
+- `ElpioFunction`: an update that keeps its `image` tag now reaches the running
+  service. The `elpio-buildpacks` pipeline reports the digest of the image it
+  pushed, and the `ElpioService` is published as `<image>@sha256:...`, so an older
+  build that finishes last no longer changes what is served. Upgrade the pipeline
+  with the operator (`kubectl apply -f deploy/tekton`, or the Helm chart): with the
+  earlier pipeline the service is still published by tag, and the operator logs a
+  warning. Functions already published move to a digest at their next update.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and

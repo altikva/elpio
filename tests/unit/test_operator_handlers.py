@@ -386,10 +386,11 @@ def _settle_function(patch, status, meta=META):
     )
 
 
-def _seed_build(cluster, succeeded, name="hello-build-3"):
-    cluster.seed("tekton.dev/v1", "PipelineRun", name, {
-        "status": {"conditions": [{"type": "Succeeded", "status": succeeded}]}
-    })
+def _seed_build(cluster, succeeded, name="hello-build-3", digest=None):
+    status = {"conditions": [{"type": "Succeeded", "status": succeeded}]}
+    if digest:
+        status["results"] = [{"name": "IMAGE_DIGEST", "value": digest}]
+    cluster.seed("tekton.dev/v1", "PipelineRun", name, {"status": status})
 
 
 def _built(**status):
@@ -459,6 +460,32 @@ def test_function_settle_publishes_the_service_after_a_successful_build(cluster,
     assert patch.status["ready"] is True
     assert {c["status"] for c in _conditions(patch).values()} == {"True"}
     assert [e["reason"] for e in events] == ["Reconciled"]
+
+
+def test_function_update_with_the_same_tag_publishes_another_image(cluster, events):
+    digests = {n: "sha256:" + str(n) * 64 for n in (3, 4)}
+    for number, digest in digests.items():
+        build = f"hello-build-{number}"
+        _seed_build(cluster, "True", name=build, digest=digest)
+        status = {"observedGeneration": number, "build": build}
+        _settle_function(kopf.Patch(), status, meta=_generation(number))
+
+    images = [o["spec"]["image"] for o in cluster.applied]
+    assert images == [f"registry.test/fn@{digests[3]}", f"registry.test/fn@{digests[4]}"]
+
+
+def test_function_settle_publishes_the_tag_without_a_digest(cluster, events, caplog):
+    # A pipeline installed by an earlier version reports no result.
+    _seed_build(cluster, "True")
+    patch = kopf.Patch()
+
+    with caplog.at_level(logging.WARNING):
+        _settle_function(patch, _built())
+
+    (service,) = cluster.applied
+    assert service["spec"]["image"] == "registry.test/fn:1"
+    assert patch.status["phase"] == "Ready"
+    assert "reported no image digest" in caplog.text
 
 
 def test_function_settle_reports_a_failed_build(cluster, events):
