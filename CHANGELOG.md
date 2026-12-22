@@ -6,6 +6,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- Dispatcher extra: `pika` is capped below 2.0 (`pika>=1.3,<2`). pika 2.0 removes
+  `BlockingConnection`, which the RabbitMQ adapter is built on, so a fresh install
+  of `elpio[dispatcher]` would fail at startup once 2.0 is out. Moving off
+  `BlockingConnection` is separate work.
 - NATS dispatcher: a failed dead-letter publish no longer acks the message, which
   lost it. It is redelivered after 30 seconds. A JetStream stream must cover
   `<queue>.dead`.
