@@ -6,14 +6,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
-- `ElpioFunction`: an operator restart no longer sends a function back to
-  `Building` for good, and an update now publishes once its build succeeds.
-  Each generation of the spec gets its own PipelineRun,
-  `<name>-build-<generation>`, cut to 63 characters. Earlier runs are kept, with
-  their workspace volumes, until the function is deleted. A function left in
-  `Building` by this bug is built once more after the upgrade. A failed build is
-  retried by changing the spec. The `image` tag is reused between builds, so an
-  update that keeps it does not by itself roll the running service.
+- RabbitMQ dispatcher: a dead-lettered message is now persistent, so it survives a
+  broker restart, and keeps the producer's properties, except `user_id`,
+  `expiration` and the `CC` header. If the dead-letter queue is missing, the
+  publish fails and the original is not acked, where the message used to be lost.
 - NATS dispatcher: a failed dead-letter publish no longer acks the message, which
   lost it. It is redelivered after 30 seconds. A JetStream stream must cover
   `<queue>.dead`.
@@ -30,6 +26,14 @@ All notable changes to Elpio are documented here. Format loosely follows
   queue. A dispatcher from an earlier version cannot read a Redis entry that has
   been retried, and loses it: scale the dispatcher to zero when switching
   versions.
+- `ElpioFunction`: an operator restart no longer sends a function back to
+  `Building` for good, and an update now publishes once its build succeeds.
+  Each generation of the spec gets its own PipelineRun,
+  `<name>-build-<generation>`, cut to 63 characters. Earlier runs are kept, with
+  their workspace volumes, until the function is deleted. A function left in
+  `Building` by this bug is built once more after the upgrade. A failed build is
+  retried by changing the spec. The `image` tag is reused between builds, so an
+  update that keeps it does not by itself roll the running service.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and
