@@ -162,6 +162,22 @@ jobs:
           published 1 build-check-build-1
           expect 1 build-check-build-1 404
           first=$want
+          # The build pods carry the clone task's group so the clone can write
+          # to a volume owned by root; the function's own pod must not get it.
+          groups=$(kubectl get pods -l tekton.dev/pipelineRun=build-check-build-1 \
+            -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.fsGroup}{"\n"}{end}')
+          echo "$groups"
+          [ -n "$groups" ] || { echo "step 1: no build pod left to read"; exit 1; }
+          if printf '%s\n' "$groups" | grep -qv '=65532$'; then
+            echo "step 1: a build pod does not carry fsGroup 65532"; exit 1
+          fi
+          served=$(kubectl get pods -l serving.knative.dev/service=build-check \
+            -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.fsGroup}{"\n"}{end}')
+          echo "$served"
+          [ -n "$served" ] || { echo "step 1: no pod of the function to read"; exit 1; }
+          if printf '%s\n' "$served" | grep -qv '=$'; then
+            echo "step 1: the function's pod carries an fsGroup"; exit 1
+          fi
           echo "::endgroup::"
 
           echo "::group::2. Update that keeps the image tag"
