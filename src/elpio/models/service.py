@@ -28,7 +28,11 @@ PLURAL = "elpioservices"
 
 
 class ImageRef(BaseModel):
-    """A container image. Accepts a plain ``"repo:tag"`` string or an object."""
+    """A container image. Accepts a plain ``"repo:tag"`` string or an object.
+
+    The CRD only takes the object, so anything written to a cluster must use it.
+    An image pinned by digest is a ``repository`` holding ``name@sha256:...``.
+    """
 
     repository: str
     tag: Optional[str] = None
@@ -38,8 +42,12 @@ class ImageRef(BaseModel):
         if isinstance(value, ImageRef):
             return value
         if isinstance(value, str):
-            repo, _, tag = value.partition(":")
-            return cls(repository=repo, tag=tag or None)
+            if "@" in value:
+                return cls(repository=value)
+            path, slash, last = value.rpartition("/")
+            # Only the last segment can hold a tag; a colon before it is a port.
+            name, _, tag = last.partition(":")
+            return cls(repository=f"{path}{slash}{name}", tag=tag or None)
         return cls.model_validate(value)
 
     def __str__(self) -> str:

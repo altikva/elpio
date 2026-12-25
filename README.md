@@ -22,6 +22,9 @@ family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 > [Spero](https://github.com/altikva/spero) can supervise and heal them. Released images are signed
 > (keyless cosign) and ship an SBOM. The kind-based e2e harness runs per engine in CI behind
 > `ELPIO_E2E=1`.
+>
+> **Known issue in 0.1.0:** `ElpioFunction` builds fail with the default builder. Use
+> 0.2.0 or later for functions.
 
 ## Why
 
@@ -42,7 +45,7 @@ kind: ElpioService
 metadata:
   name: hello
 spec:
-  image: ghcr.io/knative/helloworld-go:latest
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
   scaling: { minScale: 0, maxScale: 10, target: 100, metric: concurrency }
 ```
 
@@ -73,7 +76,7 @@ Each `ElpioService` also supports:
 
 ```yaml
 spec:
-  image: ghcr.io/acme/api:1.4.0
+  image: { repository: ghcr.io/acme/api, tag: 1.4.0 }
   env:
     - name: DB_PASSWORD
       valueFrom: { secretKeyRef: { name: db-creds, key: password } }
@@ -136,6 +139,20 @@ elpio delete hello
 
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
+
+## NATS dead-letter subject
+
+An `ElpioTask` with a `nats` broker consumes the JetStream subject named by
+`queue` and publishes messages that exhaust their retries to `<queue>.dead`. A
+stream must cover both subjects, and Elpio does not create it. For `queue: jobs`:
+
+```bash
+nats stream add JOBS --subjects "jobs,jobs.dead" --defaults
+```
+
+Without a stream on `<queue>.dead` the dead-letter publish fails. The message is
+not acked: NATS redelivers it every 30 seconds, the handler is called again, and
+the dispatcher logs an error until the publish succeeds.
 
 ## Development
 

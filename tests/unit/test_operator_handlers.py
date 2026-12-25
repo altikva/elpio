@@ -1,0 +1,941 @@
+# -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
+# __creation__ = 2026-12-05
+# __author__ = "jndjama (Joy Ndjama)"
+# __copyright__ = "Copyright 2026 ALTIKVA."
+# __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
+# -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
+# Description: Unit tests for the kopf handlers of the four Elpio CRDs.
+
+"""Unit tests for the kopf handlers of the four Elpio CRDs.
+
+kopf's decorators return the function unchanged, so each handler is called
+directly. The Kubernetes dynamic client is replaced by an in-memory fake, which
+keeps the real ``apply_object`` / ``get_object`` path under test, and
+``kopf.event`` / ``kopf.warn`` are recorded instead of posted.
+"""
+
+import logging
+
+import kopf
+import pytest
+from kubernetes.client import ApiException
+from prometheus_client import REGISTRY
+from pydantic import ValidationError
+
+from elpio import k8s
+from elpio.operator import function_handlers, handlers, task_handlers, tenant_handlers
+
+LOG = logging.getLogger("test")
+NOW = "2026-01-02T03:04:05Z"
+EARLIER = "2025-01-01T00:00:00Z"
+BODY = {"metadata": {"name": "hello"}}
+META = {"uid": "uid-1", "generation": 3}
+
+SERVICE_SPEC = {"image": "ghcr.io/acme/hello:1"}
+FUNCTION_SPEC = {
+    "source": {"git": {"url": "https://example.test/repo.git"}},
+    "runtime": "python",
+    "image": "registry.test/fn:1",
+}
+TASK_SPEC = {
+    "broker": {"type": "redis", "address": "redis:6379"},
+    "queue": "jobs",
+    "handlerService": "worker",
+}
+
+
+class _Found:
+    def __init__(self, obj):
+        self.obj = obj
+
+    def to_dict(self):
+        return self.obj
+
+
+class FakeCluster:
+    """Stands in for the dynamic client: records applies, serves seeded objects."""
+
+    def __init__(self):
+        self.applied = []
+        self.patch_calls = []
+        self.reads = []
+        self.objects = {}
+        self.apply_error = None
+        self.merged = []
+        self.deleted = []
+        self.errors = {}
+        self.resources = self
+
+    def get(self, api_version, kind):
+        return _FakeResource(self, api_version, kind)
+
+    def seed(self, api_version, kind, name, obj):
+        self.objects[(api_version, kind, name)] = obj
+
+
+class _FakeResource:
+    def __init__(self, cluster, api_version, kind):
+        self.cluster = cluster
+        self.key = (api_version, kind)
+
+    def get(self, name=None, namespace=None, label_selector=None):
+        if name is None:
+            return self._list(namespace, label_selector)
+        self.cluster.reads.append((*self.key, name, namespace))
+        try:
+            return _Found(self.cluster.objects[(*self.key, name)])
+        except KeyError:
+            raise LookupError("404") from None
+
+    def _list(self, namespace, label_selector):
+        self._raise("list")
+        key, _, value = label_selector.partition("=")
+        items = [
+            obj
+            for (api_version, kind, _name), obj in self.cluster.objects.items()
+            if (api_version, kind) == self.key
+            and obj.get("metadata", {}).get("labels", {}).get(key) == value
+        ]
+        return _Found({"items": items})
+
+    def _raise(self, verb):
+        if verb in self.cluster.errors:
+            raise self.cluster.errors[verb]
+
+    def delete(self, name, namespace, **kwargs):
+        self._raise("delete")
+        self.cluster.deleted.append(name)
+        del self.cluster.objects[(*self.key, name)]
+
+    def patch(self, body, **kwargs):
+        if kwargs.get("content_type") == "application/merge-patch+json":
+            self._raise("merge")
+            self.cluster.merged.append((kwargs["name"], body))
+            return
+        if self.cluster.apply_error:
+            raise self.cluster.apply_error
+        assert self.key == (body["apiVersion"], body["kind"])
+        self.cluster.applied.append(body)
+        self.cluster.patch_calls.append(kwargs)
+
+
+class FakeEngine:
+    def __init__(self, name="knative", error=None):
+        self.name = name
+        self.error = error
+        self.calls = []
+
+    def render(self, name, namespace, spec, owner=None):
+        self.calls.append((name, namespace, spec, owner))
+        if self.error:
+            raise self.error
+        return [
+            {
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {"name": name, "namespace": namespace, "ownerReferences": [owner]},
+            }
+        ]
+
+    def url_for(self, name, namespace):
+        return f"http://{name}.{namespace}.test"
+
+
+@pytest.fixture
+def cluster(monkeypatch):
+    fake = FakeCluster()
+    monkeypatch.setattr(k8s, "client", lambda: fake)
+    return fake
+
+
+@pytest.fixture
+def events(monkeypatch):
+    recorded = []
+    monkeypatch.setattr(kopf, "event", lambda body, **kw: recorded.append(kw))
+    monkeypatch.setattr(kopf, "warn", lambda body, **kw: recorded.append({"type": "Warning", **kw}))
+    return recorded
+
+
+@pytest.fixture(autouse=True)
+def frozen_now(monkeypatch):
+    for module in (handlers, function_handlers, task_handlers, tenant_handlers):
+        monkeypatch.setattr(module, "now_rfc3339", lambda: NOW)
+
+
+def _use_engine(monkeypatch, engine):
+    monkeypatch.setattr(handlers, "get_engine", lambda: engine)
+    return engine
+
+
+def _conditions(patch):
+    return {c["type"]: c for c in patch.status["conditions"]}
+
+
+def _owner(kind, name="hello"):
+    return {
+        "apiVersion": "elpio.io/v1alpha1",
+        "kind": kind,
+        "name": name,
+        "uid": "uid-1",
+        "controller": True,
+        "blockOwnerDeletion": True,
+    }
+
+
+def _ready_child(status="True"):
+    return {"status": {"conditions": [{"type": "Ready", "status": status}]}}
+
+
+def _reconciles(result):
+    labels = {"kind": "ElpioService", "result": result}
+    return REGISTRY.get_sample_value("elpio_reconcile_total", labels) or 0.0
+
+
+# -- ElpioService -------------------------------------------------------------
+
+
+def _reconcile_service(patch, status=None, spec=SERVICE_SPEC):
+    return handlers.reconcile(
+        spec=spec,
+        meta=META,
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        status=status or {},
+        body=BODY,
+    )
+
+
+def _settle_service(patch, status, spec=SERVICE_SPEC):
+    handlers.settle_service(
+        spec=spec,
+        status=status,
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        body=BODY,
+    )
+
+
+def test_service_reconcile_applies_rendered_objects_and_writes_status(
+    monkeypatch, cluster, events
+):
+    engine = _use_engine(monkeypatch, FakeEngine())
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child())
+    patch = kopf.Patch()
+    before = _reconciles("success")
+
+    result = _reconcile_service(patch)
+
+    (name, namespace, parsed, owner), = engine.calls
+    assert (name, namespace, str(parsed.image)) == ("hello", "demo", SERVICE_SPEC["image"])
+    assert owner == _owner("ElpioService")
+    assert [o["kind"] for o in cluster.applied] == ["ConfigMap"]
+    assert cluster.applied[0]["metadata"]["ownerReferences"] == [owner]
+    assert cluster.patch_calls == [
+        {
+            "name": "hello",
+            "namespace": "demo",
+            "content_type": "application/apply-patch+yaml",
+            "field_manager": "elpio",
+            "force": True,
+        }
+    ]
+    assert patch.status["engine"] == "knative"
+    assert patch.status["url"] == "http://hello.demo.test"
+    assert patch.status["observedGeneration"] == 3
+    assert patch.status["ready"] is True
+    assert _conditions(patch)["Ready"] == {
+        "type": "Ready",
+        "status": "True",
+        "reason": "Reconciled",
+        "message": "served by the knative engine",
+        "lastTransitionTime": NOW,
+    }
+    assert result == {"engine": "knative", "objects": 1, "ready": True}
+    assert [e["reason"] for e in events] == ["Reconciled"]
+    assert _reconciles("success") == before + 1
+
+
+def test_service_reconcile_is_progressing_while_child_is_missing(monkeypatch, cluster, events):
+    _use_engine(monkeypatch, FakeEngine())
+    patch = kopf.Patch()
+
+    result = _reconcile_service(patch)
+
+    assert result["ready"] is False
+    assert patch.status["ready"] is False
+    assert _conditions(patch)["Ready"]["status"] == "False"
+    assert _conditions(patch)["Ready"]["reason"] == "Progressing"
+
+
+def test_service_reconcile_with_real_knative_engine(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    patch = kopf.Patch()
+
+    _reconcile_service(patch)
+
+    (service,) = cluster.applied
+    assert (service["apiVersion"], service["kind"]) == ("serving.knative.dev/v1", "Service")
+    assert service["metadata"]["ownerReferences"] == [_owner("ElpioService")]
+    assert service["spec"]["template"]["spec"]["containers"][0]["image"] == SERVICE_SPEC["image"]
+    assert patch.status["engine"] == "knative"
+
+
+@pytest.mark.parametrize(
+    "engine_name, metric, api_version, kind",
+    [
+        ("knative", "concurrency", "serving.knative.dev/v1", "Service"),
+        ("keda", "concurrency", "http.keda.sh/v1alpha1", "HTTPScaledObject"),
+        ("keda", "rps", "http.keda.sh/v1alpha1", "HTTPScaledObject"),
+        ("keda", "cpu", "keda.sh/v1alpha1", "ScaledObject"),
+    ],
+)
+def test_service_readiness_reads_the_engine_primary_child(
+    monkeypatch, cluster, events, engine_name, metric, api_version, kind
+):
+    _use_engine(monkeypatch, FakeEngine(engine_name))
+    cluster.seed(api_version, kind, "hello", _ready_child())
+    spec = {**SERVICE_SPEC, "scaling": {"metric": metric}}
+
+    result = _reconcile_service(kopf.Patch(), spec=spec)
+
+    assert cluster.reads == [(api_version, kind, "hello", "demo")]
+    assert result["ready"] is True
+
+
+@pytest.mark.parametrize("failing", ["render", "apply"])
+def test_service_reconcile_error_is_counted_warned_and_reraised(
+    monkeypatch, cluster, events, failing
+):
+    boom = RuntimeError("boom")
+    _use_engine(monkeypatch, FakeEngine(error=boom if failing == "render" else None))
+    if failing == "apply":
+        cluster.apply_error = boom
+    patch = kopf.Patch()
+    errors, successes = _reconciles("error"), _reconciles("success")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        _reconcile_service(patch)
+
+    assert not patch.status
+    assert events == [
+        {"type": "Warning", "reason": "ReconcileFailed", "message": "reconcile failed: boom"}
+    ]
+    assert _reconciles("error") == errors + 1
+    assert _reconciles("success") == successes
+
+
+def test_service_reconcile_rejects_an_invalid_spec(cluster, events):
+    patch = kopf.Patch()
+
+    with pytest.raises(ValidationError):
+        _reconcile_service(patch, spec={})
+
+    assert not cluster.applied
+    assert not patch.status
+    assert [e["reason"] for e in events] == ["ReconcileFailed"]
+
+
+@pytest.mark.parametrize(
+    "child_status, previous, event_type, reason",
+    [("True", False, "Normal", "Ready"), ("False", True, "Warning", "Progressing")],
+)
+def test_service_settle_writes_status_when_readiness_flips(
+    monkeypatch, cluster, events, child_status, previous, event_type, reason
+):
+    _use_engine(monkeypatch, FakeEngine())
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child(child_status))
+    patch = kopf.Patch()
+
+    _settle_service(patch, {"ready": previous})
+
+    assert patch.status["ready"] is (child_status == "True")
+    assert _conditions(patch)["Ready"]["status"] == child_status
+    assert [(e["type"], e["reason"]) for e in events] == [(event_type, reason)]
+    assert not cluster.applied
+
+
+def test_service_settle_is_silent_when_readiness_is_unchanged(monkeypatch, cluster, events):
+    _use_engine(monkeypatch, FakeEngine())
+    patch = kopf.Patch()
+
+    _settle_service(patch, {"ready": False})
+
+    assert not patch.status
+    assert not events
+
+
+def test_service_delete_only_logs(cluster, caplog):
+    with caplog.at_level(logging.INFO, logger="test"):
+        handlers.on_delete(name="hello", namespace="demo", logger=LOG)
+
+    assert "deleting ElpioService demo/hello" in caplog.text
+    assert not cluster.applied
+    assert not cluster.reads
+
+
+@pytest.mark.parametrize("started", [True, False])
+def test_startup_logs_only_when_the_exporter_starts(monkeypatch, caplog, started):
+    monkeypatch.setattr(handlers.metrics, "start_metrics_server", lambda: started)
+
+    with caplog.at_level(logging.INFO, logger="test"):
+        handlers.start_observability(logger=LOG)
+
+    assert ("exporter started" in caplog.text) is started
+
+
+# -- ElpioFunction ------------------------------------------------------------
+
+
+def _reconcile_function(patch, spec=FUNCTION_SPEC, status=None, meta=META):
+    return function_handlers.reconcile_function(
+        spec=spec,
+        meta=meta,
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        status=status or {},
+        body=BODY,
+    )
+
+
+def _settle_function(patch, status, meta=META):
+    function_handlers.settle_function(
+        spec=FUNCTION_SPEC,
+        status=status,
+        meta=meta,
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        body=BODY,
+    )
+
+
+def _seed_build(cluster, succeeded, name="hello-build-3", digest=None):
+    status = {"conditions": [{"type": "Succeeded", "status": succeeded}]}
+    if digest:
+        status["results"] = [{"name": "IMAGE_DIGEST", "value": digest}]
+    cluster.seed("tekton.dev/v1", "PipelineRun", name, {"status": status})
+
+
+def _built(**status):
+    """Status as reconcile leaves it for the current generation."""
+    return {"observedGeneration": 3, "build": "hello-build-3", **status}
+
+
+def _generation(number):
+    return {**META, "generation": number}
+
+
+def _applied_names(cluster, kind="PipelineRun"):
+    return [o["metadata"]["name"] for o in cluster.applied if o["kind"] == kind]
+
+
+def test_function_reconcile_starts_the_build(cluster, events):
+    patch = kopf.Patch()
+
+    result = _reconcile_function(patch)
+
+    (run,) = cluster.applied
+    assert (run["apiVersion"], run["kind"]) == ("tekton.dev/v1", "PipelineRun")
+    assert run["metadata"]["name"] == "hello-build-3"
+    assert run["metadata"]["namespace"] == "demo"
+    assert run["metadata"]["ownerReferences"] == [_owner("ElpioFunction")]
+    assert {"name": "APP_IMAGE", "value": "registry.test/fn:1"} in run["spec"]["params"]
+    assert patch.status["image"] == "registry.test/fn:1"
+    assert patch.status["build"] == "hello-build-3"
+    assert patch.status["phase"] == "Building"
+    assert patch.status["observedGeneration"] == 3
+    assert patch.status["serviceApplied"] is False
+    assert patch.status["ready"] is False
+    assert patch.status["failedBuild"] is None
+    conditions = _conditions(patch)
+    assert set(conditions) == {"Ready", "BuildReady"}
+    assert {c["status"] for c in conditions.values()} == {"False"}
+    assert {c["reason"] for c in conditions.values()} == {"Building"}
+    assert [e["reason"] for e in events] == ["BuildStarted"]
+    assert result == {"image": "registry.test/fn:1", "phase": "Building"}
+
+
+@pytest.mark.parametrize("spec, error", [({}, ValidationError), (FUNCTION_SPEC, RuntimeError)])
+def test_function_reconcile_error_leaves_status_unwritten(cluster, events, spec, error):
+    cluster.apply_error = RuntimeError("boom")
+    patch = kopf.Patch()
+
+    with pytest.raises(error):
+        _reconcile_function(patch, spec=spec)
+
+    assert not patch.status
+    assert not events
+
+
+def test_function_settle_publishes_the_service_after_a_successful_build(cluster, events):
+    _seed_build(cluster, "True")
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built())
+
+    (service,) = cluster.applied
+    assert (service["apiVersion"], service["kind"]) == ("elpio.io/v1alpha1", "ElpioService")
+    assert service["metadata"]["ownerReferences"] == [_owner("ElpioFunction")]
+    assert service["spec"]["image"] == {"repository": "registry.test/fn", "tag": "1"}
+    assert patch.status["serviceApplied"] is True
+    assert patch.status["publishedGeneration"] == 3
+    assert patch.status["serviceName"] == "hello"
+    assert patch.status["phase"] == "Ready"
+    assert patch.status["ready"] is True
+    assert {c["status"] for c in _conditions(patch).values()} == {"True"}
+    assert [e["reason"] for e in events] == ["Reconciled"]
+
+
+def test_function_update_with_the_same_tag_publishes_another_image(cluster, events):
+    digests = {n: "sha256:" + str(n) * 64 for n in (3, 4)}
+    for number, digest in digests.items():
+        build = f"hello-build-{number}"
+        _seed_build(cluster, "True", name=build, digest=digest)
+        status = {"observedGeneration": number, "build": build}
+        _settle_function(kopf.Patch(), status, meta=_generation(number))
+
+    images = [o["spec"]["image"]["repository"] for o in cluster.applied]
+    assert images == [f"registry.test/fn@{digests[3]}", f"registry.test/fn@{digests[4]}"]
+
+
+def test_function_settle_publishes_the_tag_without_a_digest(cluster, events, caplog):
+    # A pipeline installed by an earlier version reports no result.
+    _seed_build(cluster, "True")
+    patch = kopf.Patch()
+
+    with caplog.at_level(logging.WARNING):
+        _settle_function(patch, _built())
+
+    (service,) = cluster.applied
+    assert service["spec"]["image"] == {"repository": "registry.test/fn", "tag": "1"}
+    assert patch.status["phase"] == "Ready"
+    assert "reported no image digest" in caplog.text
+
+
+def test_function_settle_shows_a_failed_publish_and_recovers(cluster, events):
+    _seed_build(cluster, "True")
+    cluster.apply_error = ApiException(status=500, reason="Internal Server Error")
+    cluster.apply_error.body = '{"message": ".spec.image: expected map"}'
+    status = _built(phase="Building")
+    for _ in range(2):
+        patch = kopf.Patch()
+        _settle_function(patch, status)
+        status = {**status, **patch.status}
+
+    assert status["phase"] == "PublishFailed"
+    assert status["ready"] is False
+    assert "publishedGeneration" not in status
+    ready = _conditions(patch)["Ready"]
+    assert (ready["status"], ready["reason"]) == ("False", "PublishFailed")
+    assert ".spec.image: expected map" in ready["message"]
+    assert _conditions(patch)["BuildReady"]["status"] == "True"
+    assert [e["reason"] for e in events] == ["PublishFailed"]
+
+    cluster.apply_error = None
+    patch = kopf.Patch()
+    _settle_function(patch, status)
+    assert (patch.status["phase"], patch.status["publishedGeneration"]) == ("Ready", 3)
+
+
+def test_function_settle_reports_a_failed_build(cluster, events):
+    _seed_build(cluster, "False")
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built())
+
+    assert patch.status["phase"] == "BuildFailed"
+    assert patch.status["ready"] is False
+    assert _conditions(patch)["BuildReady"]["reason"] == "BuildFailed"
+    assert events == [
+        {"type": "Warning", "reason": "BuildFailed", "message": "build pipeline failed"}
+    ]
+    assert not cluster.applied
+
+
+@pytest.mark.parametrize("succeeded", [None, "Unknown"])
+def test_function_settle_waits_while_the_build_is_pending_or_running(cluster, events, succeeded):
+    if succeeded:
+        _seed_build(cluster, succeeded)
+    patch = kopf.Patch()
+    previous = {"type": "Ready", "status": "False", "lastTransitionTime": EARLIER}
+
+    _settle_function(patch, _built(conditions=[previous]))
+
+    assert patch.status["phase"] == "Building"
+    assert _conditions(patch)["Ready"]["lastTransitionTime"] == EARLIER
+    assert not cluster.applied
+    assert not events
+
+
+def test_function_settle_does_nothing_once_the_service_is_applied(cluster, events):
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built(serviceApplied=True))
+
+    assert not cluster.reads
+    assert not cluster.applied
+    assert not patch.status
+
+
+@pytest.mark.parametrize(
+    "status, run",
+    [
+        (_built(serviceApplied=True, phase="Ready"), None),
+        (_built(serviceApplied=False, phase="Building"), "Unknown"),
+        (_built(serviceApplied=False, phase="BuildFailed"), "False"),
+        # Written before builds were numbered.
+        ({"observedGeneration": 3, "build": "hello-build", "serviceApplied": True,
+          "phase": "Ready"}, None),
+        ({"observedGeneration": 3, "build": "hello-build", "phase": "Building"}, "Unknown"),
+        ({"observedGeneration": 3, "build": "hello-build", "phase": "BuildFailed"}, "False"),
+    ],
+)
+def test_function_reconcile_leaves_an_unchanged_generation_alone(cluster, events, status, run):
+    if run:
+        _seed_build(cluster, run, name=status["build"])
+    patch = kopf.Patch()
+
+    result = _reconcile_function(patch, status=status)
+
+    assert result is None
+    assert not cluster.applied
+    assert not patch.status
+    assert not events
+
+
+@pytest.mark.parametrize(
+    "status",
+    [
+        # The spec changed while the operator was down.
+        {"observedGeneration": 2, "build": "hello-build-2", "serviceApplied": True,
+         "phase": "Ready"},
+        {"observedGeneration": 2, "build": "hello-build-2", "phase": "Building"},
+        {"observedGeneration": 2, "build": "hello-build", "phase": "BuildFailed"},
+        # Published, then sent back to Building by an earlier version.
+        {"observedGeneration": 3, "build": "hello-build", "serviceApplied": True,
+         "phase": "Building"},
+        # The run of an unfinished build is gone.
+        _built(serviceApplied=False, phase="Building"),
+    ],
+)
+def test_function_reconcile_builds_when_the_status_cannot_settle(cluster, events, status):
+    patch = kopf.Patch()
+
+    _reconcile_function(patch, status=status)
+
+    assert _applied_names(cluster) == ["hello-build-3"]
+    assert patch.status["build"] == "hello-build-3"
+    assert patch.status["serviceApplied"] is False
+    assert patch.status["observedGeneration"] == 3
+
+
+def test_function_update_publishes_only_after_its_own_build(cluster, events):
+    status = {}
+
+    def step(handler, meta):
+        patch = kopf.Patch()
+        handler(patch, status=status, meta=meta)
+        status.update(patch.status)
+
+    def reconcile(meta):
+        step(_reconcile_function, meta)
+
+    def settle(meta):
+        step(_settle_function, meta)
+
+    reconcile(_generation(1))
+    _seed_build(cluster, "True", name="hello-build-1")
+    settle(_generation(1))
+    assert status["phase"] == "Ready"
+
+    reconcile(_generation(2))
+    settle(_generation(2))
+    assert status["phase"] == "Building"
+    assert status["serviceApplied"] is False
+
+    # A second update lands while build 2 runs; its success must not publish 3.
+    reconcile(_generation(3))
+    _seed_build(cluster, "True", name="hello-build-2")
+    settle(_generation(3))
+    assert status["phase"] == "Building"
+    assert _applied_names(cluster, "ElpioService") == ["hello"]
+
+    _seed_build(cluster, "True", name="hello-build-3")
+    settle(_generation(3))
+    assert status["phase"] == "Ready"
+    assert _applied_names(cluster, "ElpioService") == ["hello", "hello"]
+    assert _applied_names(cluster) == ["hello-build-1", "hello-build-2", "hello-build-3"]
+
+
+@pytest.mark.parametrize("status", [{}, _built(serviceApplied=False, phase="Building")])
+def test_function_settle_waits_for_reconcile_to_see_the_generation(cluster, events, status):
+    _seed_build(cluster, "True")
+    patch = kopf.Patch()
+
+    _settle_function(patch, status, meta=_generation(4))
+
+    assert not cluster.reads
+    assert not cluster.applied
+    assert not patch.status
+
+
+@pytest.mark.parametrize("succeeded, phase", [("True", "Ready"), ("Unknown", "Building")])
+def test_function_settle_ignores_a_publish_of_an_older_generation(
+    cluster, events, succeeded, phase
+):
+    # What a tick started before the update leaves behind once reconcile ran.
+    stale = _built(serviceApplied=True, publishedGeneration=2, phase="Ready", ready=True)
+    _seed_build(cluster, succeeded)
+    patch = kopf.Patch()
+
+    _settle_function(patch, stale)
+
+    assert patch.status["phase"] == phase
+    assert patch.status["ready"] is (phase == "Ready")
+    assert _applied_names(cluster, "ElpioService") == (["hello"] if phase == "Ready" else [])
+
+
+def test_function_settle_reads_the_build_recorded_by_an_earlier_version(cluster, events):
+    _seed_build(cluster, "True", name="hello-build")
+    patch = kopf.Patch()
+
+    _settle_function(patch, {"observedGeneration": 3, "build": "hello-build"})
+
+    assert _applied_names(cluster, "ElpioService") == ["hello"]
+    assert patch.status["phase"] == "Ready"
+
+
+def _seed_run(cluster, name, succeeded="True", uid="uid-1", function="hello", spec=None):
+    run = {
+        "metadata": {
+            "name": name,
+            "labels": {"elpio.io/function": function},
+            "ownerReferences": [{"uid": uid}],
+        },
+        "spec": spec or {},
+    }
+    if succeeded:
+        run["status"] = {"conditions": [{"type": "Succeeded", "status": succeeded}]}
+    cluster.seed("tekton.dev/v1", "PipelineRun", name, run)
+
+
+def test_function_reconcile_deletes_old_runs_and_keeps_the_newest(cluster, events):
+    for name in ("hello-build", "hello-build-1", "hello-build-2", "hello-build-9"):
+        _seed_run(cluster, name)
+    _seed_run(cluster, "hello-build-10", succeeded="False")
+
+    _reconcile_function(kopf.Patch(), meta=_generation(11))
+
+    # Ordered by number, not by name; the run of an earlier version is oldest.
+    assert sorted(cluster.deleted) == ["hello-build", "hello-build-1", "hello-build-2"]
+    assert not cluster.merged
+
+
+def test_function_reconcile_keeps_an_earlier_version_run_within_the_limit(cluster, events):
+    _seed_run(cluster, "hello-build")
+    _seed_run(cluster, "hello-build-2")
+
+    _reconcile_function(kopf.Patch())
+
+    assert not cluster.deleted
+
+
+@pytest.mark.parametrize("succeeded", [None, "Unknown"])
+def test_function_reconcile_cancels_a_superseded_build(cluster, events, succeeded):
+    _seed_run(cluster, "hello-build-2", succeeded=succeeded)
+
+    _reconcile_function(kopf.Patch())
+
+    assert cluster.merged == [
+        (
+            "hello-build-2",
+            {
+                "metadata": {"annotations": {"elpio.io/superseded": "true"}},
+                "spec": {"status": "Cancelled"},
+            },
+        )
+    ]
+    assert not cluster.deleted
+
+
+def test_function_reconcile_does_not_cancel_a_run_twice(cluster, events):
+    _seed_run(cluster, "hello-build-2", succeeded="Unknown", spec={"status": "Cancelled"})
+
+    _reconcile_function(kopf.Patch())
+
+    assert not cluster.merged
+
+
+def test_function_reconcile_leaves_runs_it_does_not_own(cluster, events):
+    for number in (1, 2, 3, 4):
+        _seed_run(cluster, f"other-{number}-build-1", succeeded="Unknown", function="other")
+    for number in (0, 1, 2):
+        _seed_run(cluster, f"manual-{number}-build-1", succeeded="Unknown", uid="someone-else")
+
+    _reconcile_function(kopf.Patch())
+
+    assert not cluster.deleted
+    assert not cluster.merged
+
+
+def test_function_resume_tidies_without_building_again(cluster, events):
+    for name in ("hello-build", "hello-build-1", "hello-build-2", "hello-build-3"):
+        _seed_run(cluster, name)
+
+    result = _reconcile_function(kopf.Patch(), status=_built(serviceApplied=True, phase="Ready"))
+
+    assert result is None
+    assert not cluster.applied
+    assert cluster.deleted == ["hello-build"]
+
+
+@pytest.mark.parametrize("verb", ["list", "merge", "delete"])
+def test_function_reconcile_records_the_build_when_cleanup_fails(cluster, events, caplog, verb):
+    _seed_run(cluster, "hello-build")
+    _seed_run(cluster, "hello-build-1")
+    _seed_run(cluster, "hello-build-2", succeeded="Unknown")
+    cluster.errors[verb] = RuntimeError("forbidden")
+    patch = kopf.Patch()
+
+    with caplog.at_level(logging.WARNING):
+        _reconcile_function(patch)
+
+    assert patch.status["build"] == "hello-build-3"
+    assert "forbidden" in caplog.text
+
+
+def test_function_settle_reports_a_failure_once(cluster, events):
+    _seed_build(cluster, "False")
+    status = _built()
+
+    for _tick in range(3):
+        patch = kopf.Patch()
+        _settle_function(patch, status)
+        status.update(patch.status)
+
+    assert [e["reason"] for e in events] == ["BuildFailed"]
+    assert status["failedBuild"] == "hello-build-3"
+
+
+def test_function_settle_recovers_from_a_failure_written_late(cluster, events):
+    # A tick started before the update wrote the older run's failure afterwards.
+    _seed_build(cluster, "Unknown")
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built(phase="BuildFailed", failedBuild="hello-build-2"))
+
+    assert patch.status["phase"] == "Building"
+
+
+def test_function_settle_ignores_a_cancelled_superseded_run(cluster, events):
+    _seed_run(cluster, "hello-build-3", succeeded="False")
+    run = cluster.objects[("tekton.dev/v1", "PipelineRun", "hello-build-3")]
+    run["metadata"]["annotations"] = {"elpio.io/superseded": "true"}
+    patch = kopf.Patch()
+
+    _settle_function(patch, _built(phase="Building"))
+
+    assert not patch.status
+    assert not events
+
+
+# -- ElpioTask ----------------------------------------------------------------
+
+
+def _reconcile_task(patch, spec=TASK_SPEC):
+    return task_handlers.reconcile_task(
+        spec=spec,
+        meta=META,
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        status={},
+    )
+
+
+@pytest.mark.parametrize(
+    "schedule, kinds",
+    [
+        (None, ["Deployment", "ScaledObject"]),
+        ("*/5 * * * *", ["Deployment", "ScaledObject", "CronJob"]),
+    ],
+)
+def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, kinds):
+    patch = kopf.Patch()
+
+    result = _reconcile_task(patch, spec={**TASK_SPEC, "schedule": schedule})
+
+    assert [o["kind"] for o in cluster.applied] == kinds
+    for obj in cluster.applied:
+        assert obj["metadata"]["namespace"] == "demo"
+        assert obj["metadata"]["ownerReferences"] == [_owner("ElpioTask")]
+    assert patch.status["queue"] == "jobs"
+    assert patch.status["scheduled"] is bool(schedule)
+    assert patch.status["observedGeneration"] == 3
+    assert patch.status["ready"] is True
+    assert _conditions(patch)["Ready"]["message"] == "dispatcher on queue jobs"
+    assert result == {"queue": "jobs", "objects": len(kinds)}
+
+
+@pytest.mark.parametrize("spec, error", [({}, ValidationError), (TASK_SPEC, RuntimeError)])
+def test_task_reconcile_error_leaves_status_unwritten(cluster, spec, error):
+    cluster.apply_error = RuntimeError("boom")
+    patch = kopf.Patch()
+
+    with pytest.raises(error):
+        _reconcile_task(patch, spec=spec)
+
+    assert not patch.status
+
+
+# -- ElpioTenant --------------------------------------------------------------
+
+
+def _reconcile_tenant(patch, spec):
+    return tenant_handlers.reconcile_tenant(
+        spec=spec, meta=META, name="acme", patch=patch, logger=LOG, status={}
+    )
+
+
+@pytest.mark.parametrize("spec, namespace", [({}, "acme"), ({"namespace": "team-a"}, "team-a")])
+def test_tenant_reconcile_applies_guardrails_and_writes_status(cluster, spec, namespace):
+    patch = kopf.Patch()
+
+    result = _reconcile_tenant(patch, spec)
+
+    assert [o["kind"] for o in cluster.applied] == [
+        "Namespace",
+        "ServiceAccount",
+        "NetworkPolicy",
+        "RoleBinding",
+    ]
+    assert cluster.applied[0]["metadata"]["name"] == namespace
+    assert all(o["metadata"]["namespace"] == namespace for o in cluster.applied[1:])
+    for obj in cluster.applied:
+        assert obj["metadata"]["ownerReferences"] == [_owner("ElpioTenant", "acme")]
+    assert patch.status["namespace"] == namespace
+    assert patch.status["observedGeneration"] == 3
+    assert patch.status["ready"] is True
+    assert _conditions(patch)["Ready"]["message"] == f"namespace {namespace} provisioned"
+    assert result == {"namespace": namespace, "objects": 4}
+
+
+@pytest.mark.parametrize(
+    "spec, error", [({"rbac": {"role": "root"}}, ValidationError), ({}, RuntimeError)]
+)
+def test_tenant_reconcile_error_leaves_status_unwritten(cluster, spec, error):
+    cluster.apply_error = RuntimeError("boom")
+    patch = kopf.Patch()
+
+    with pytest.raises(error):
+        _reconcile_tenant(patch, spec)
+
+    assert not patch.status

@@ -5,9 +5,16 @@ on:
     branches: [main, develop]
   pull_request:
 
+# A newer push to the same pull request cancels the run still in progress;
+# pushes to develop and main always run to completion.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 # Run Node-based actions on Node 24. Several actions we depend on (azure/setup-helm,
 # arduino/setup-task, docker/*) have no Node-24 major yet; this opts them in and
 # silences the Node 20 deprecation.
+
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 

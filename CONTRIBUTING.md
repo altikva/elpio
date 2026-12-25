@@ -31,14 +31,14 @@ section 4 of the agreement).
 
 ## Make a change
 
-1. Fork the repository and create a topic branch off `main`: `feature/...`,
+1. Fork the repository and create a topic branch off `develop`: `feature/...`,
    `fix/...`, `docs/...` or `chore/...`.
 2. Install the development environment: `task dev`.
 3. Make your change. Keep engine `render()` functions pure, and when you add a
    field to `ElpioService`, update both `src/elpio/models/service.py` and
    `deploy/crds/elpioservice.yaml`, with a unit test.
 4. Run the checks: `task lint` and `task unit`.
-5. Open a pull request against `main` and describe what changed and why.
+5. Open a pull request against `develop` and describe what changed and why.
 
 New Python files start with the Altikva header block; `task headers` applies
 it.

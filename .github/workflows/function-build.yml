@@ -1,0 +1,259 @@
+name: function-build
+
+# One real function build, end to end, on a throwaway kind cluster: git source,
+# buildpacks pipeline, image pinned by digest, service answering. CI never builds
+# an actual function, so this is run by hand on the commit about to be released.
+#
+# On demand only. It never runs on a pull request, needs no secret, and reads
+# the repository and nothing else: the registry is a local container without
+# authentication, the operator image is loaded straight into kind, and the
+# source and base images are public.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: function-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+
+      - name: Tool versions
+        run: |
+          kind version
+          kubectl version --client
+          helm version --short
+          docker version --format '{{.Server.Version}}'
+
+      - name: Create the kind cluster (retry on bring-up flake)
+        uses: nick-fields/retry@ce71cc2ab81d554ebbe88c79ab5975992d79ba08 # v3
+        with:
+          timeout_minutes: 8
+          max_attempts: 3
+          retry_wait_seconds: 20
+          command: |
+            kind delete cluster --name elpio-dev 2>/dev/null || true
+            kind create cluster --config tests/e2e/kind-config.yaml --wait 120s
+
+      # A registry both the pods and the nodes can reach, over plain HTTP.
+      - name: Local registry
+        run: |
+          set -euo pipefail
+          docker run -d --name registry --network kind registry:3
+          REG="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' registry):5000"
+          for node in $(kind get nodes --name elpio-dev); do
+            docker exec "$node" mkdir -p "/etc/containerd/certs.d/$REG"
+            echo "[host.\"http://$REG\"]" | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$REG/hosts.toml"
+          done
+          echo "APP_IMAGE=$REG/build-check:check" >> "$GITHUB_ENV"
+
+      - name: Knative and Tekton
+        run: |
+          set -euo pipefail
+          bash hack/install-knative.sh
+          kubectl apply -f https://github.com/tektoncd/pipeline/releases/download/v1.18.2/release.yaml
+          kubectl wait --for=condition=Available deployment --all -n tekton-pipelines --timeout=5m
+          kubectl wait --for=condition=Available deployment --all -n tekton-pipelines-resolvers --timeout=5m
+
+      - name: Elpio, from this commit
+        run: |
+          set -euo pipefail
+          docker build -t "elpio:$GITHUB_SHA" .
+          kind load docker-image "elpio:$GITHUB_SHA" --name elpio-dev
+          helm upgrade --install elpio deploy/helm/elpio -n elpio-system --create-namespace --wait \
+            --set image.repository=elpio --set image.tag="$GITHUB_SHA" \
+            --set functions.enabled=true --set webhook.enabled=false
+          kubectl config set-context --current --namespace=elpio-system
+
+      - name: Build, update, and update again while building
+        run: |
+          set -euo pipefail
+
+          builds() {
+            kubectl get pipelinerun -l elpio.io/function=build-check \
+              -o custom-columns='NAME:.metadata.name,REASON:.status.conditions[0].reason,DIGEST:.status.results[?(@.name=="IMAGE_DIGEST")].value'
+          }
+          reason() { kubectl get pipelinerun "$1" -o jsonpath='{.status.conditions[0].reason}'; }
+          digest() { kubectl get pipelinerun "$1" -o jsonpath='{.status.results[?(@.name=="IMAGE_DIGEST")].value}'; }
+          # The answer goes to the file answer.txt and its status to $code,
+          # both set in this shell: call is never run inside $( ). A routing
+          # error answers 404 too, so the caller also looks at the page.
+          # An answer with no status, or that never reached the function, is
+          # asked again.
+          call() {
+            local try pod
+            code=""
+            for try in 1 2 3; do
+              pod="curl-$RANDOM"
+              # Not attached: the pod runs to its end and its output is read
+              # from its log, which an attached run of a short container loses.
+              kubectl run "$pod" --restart=Never --image=curlimages/curl -- \
+                -s -m 60 -w '\n%{http_code}\n' "http://build-check.elpio-system.svc.cluster.local$1" >/dev/null
+              for _ in $(seq 1 60); do
+                case "$(kubectl get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null)" in Succeeded|Failed) break ;; esac
+                sleep 2
+              done
+              kubectl logs "$pod" >answer.txt 2>&1 || true
+              kubectl delete pod "$pod" --wait=false >/dev/null 2>&1 || true
+              code=$(grep -E '^[0-9]{3}$' answer.txt | tail -1 || true)
+              [ -z "$code" ] || [ "$code" = "000" ] || break
+              sleep 5
+            done
+            cat answer.txt
+          }
+          # Wait for a generation to be published, and stop as soon as its
+          # build has failed instead of waiting out the whole timeout.
+          published() {
+            # published <generation> <build>
+            local i state refused=0
+            for i in $(seq 1 240); do
+              [ "$(kubectl get efn build-check -o jsonpath='{.status.publishedGeneration}' 2>/dev/null)" = "$1" ] && return 0
+              # Any build that ended without succeeding, whatever its reason.
+              state=$(kubectl get pipelinerun "$2" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null || true)
+              if [ "$state" = "False" ]; then
+                echo "::error::$2 did not succeed: $(reason "$2" 2>/dev/null || true)"; builds; return 1
+              fi
+              state=$(kubectl get efn build-check -o jsonpath='{.status.phase}' 2>/dev/null || true)
+              if [ "$state" = "BuildFailed" ]; then
+                echo "::error::the function is in BuildFailed"; return 1
+              fi
+              # The operator tries a refused publication again every 15 s and
+              # a passing error clears by itself: two minutes in a row is not
+              # passing.
+              if [ "$state" = "PublishFailed" ]; then refused=$((refused + 1)); else refused=0; fi
+              if [ "$refused" -ge 24 ]; then
+                echo "::error::publication refused for two minutes: $(kubectl get efn build-check \
+                  -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}' 2>/dev/null | tr '\n' ' ' | cut -c1-600)"
+                return 1
+              fi
+              sleep 5
+            done
+            echo "::error::generation $1 was not published within 20 minutes"; return 1
+          }
+          operator_log() { kubectl logs -n elpio-system deploy/elpio-operator --tail=-1 --all-containers; }
+          expect() {
+            # expect <step> <build> <health status>
+            local step=$1 build=$2 health=$3 image
+            builds
+            # The condition, not its reason: a run with a skipped task succeeds
+            # with the reason Completed.
+            [ "$(kubectl get pipelinerun "$build" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}')" = "True" ] \
+              || { echo "::error::step $step: $build did not succeed ($(reason "$build"))"; exit 1; }
+            want=$(digest "$build")
+            [ -n "$want" ] || { echo "::error::step $step: $build reports no image digest"; exit 1; }
+            image=$(kubectl get esvc build-check -o jsonpath='{.spec.image.repository}')
+            echo "service image: $image"
+            case "$image" in *"$want") ;; *) echo "::error::step $step: the service is not pinned to $want"; exit 1 ;; esac
+            kubectl wait ksvc/build-check --for=condition=Ready --timeout=5m
+            call /
+            [ "$code" = "200" ] || { echo "::error::step $step: / answered ${code:-nothing}"; exit 1; }
+            grep -q 'Powered By Paketo Buildpacks' answer.txt || { echo "::error::step $step: / is not the sample page"; exit 1; }
+            call /actuator/health
+            [ "$code" = "$health" ] || { echo "::error::step $step: the health path answered ${code:-nothing}, expected $health"; exit 1; }
+            if [ "$health" = "200" ]; then
+              grep -q '"status":"UP"' answer.txt || { echo "::error::step $step: the health path does not say UP"; exit 1; }
+            fi
+            echo "::error::step $step: as expected (digest $want)"
+          }
+
+          echo "::group::1. First build"
+          kubectl apply -f - <<EOF
+          apiVersion: elpio.io/v1alpha1
+          kind: ElpioFunction
+          metadata:
+            name: build-check
+          spec:
+            runtime: python
+            image: $APP_IMAGE
+            source:
+              git:
+                url: https://github.com/paketo-buildpacks/samples
+                revision: fd643ee9d410f4aa702166b12272a067486e3e7e
+                subPath: python/pip
+          EOF
+          published 1 build-check-build-1
+          expect 1 build-check-build-1 404
+          first=$want
+          # The build pods carry the clone task's group so the clone can write
+          # to a volume owned by root; the function's own pod must not get it.
+          groups=$(kubectl get pods -l tekton.dev/pipelineRun=build-check-build-1 \
+            -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.fsGroup}{"\n"}{end}')
+          echo "$groups"
+          [ -n "$groups" ] || { echo "::error::step 1: no build pod left to read"; exit 1; }
+          if printf '%s\n' "$groups" | grep -qv '=65532$'; then
+            echo "::error::step 1: a build pod does not carry fsGroup 65532"; exit 1
+          fi
+          served=$(kubectl get pods -l serving.knative.dev/service=build-check \
+            -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.fsGroup}{"\n"}{end}')
+          echo "$served"
+          [ -n "$served" ] || { echo "::error::step 1: no pod of the function to read"; exit 1; }
+          if printf '%s\n' "$served" | grep -qv '=$'; then
+            echo "::error::step 1: the function's pod carries an fsGroup"; exit 1
+          fi
+          echo "::endgroup::"
+
+          echo "::group::2. Update that keeps the image tag"
+          kubectl patch efn build-check --type merge -p '{"spec":{"source":{"git":{"subPath":"nodejs/npm"}}}}'
+          published 2 build-check-build-2
+          expect 2 build-check-build-2 200
+          [ "$want" != "$first" ] || { echo "::error::step 2: the digest did not change"; exit 1; }
+          echo "::endgroup::"
+
+          echo "::group::3. Update replaced while it is still building"
+          kubectl patch efn build-check --type merge -p '{"spec":{"source":{"git":{"subPath":"python/pip"}}}}'
+          kubectl wait pipelinerun/build-check-build-3 --for=create --timeout=2m
+          kubectl patch efn build-check --type merge -p '{"spec":{"source":{"git":{"subPath":"nodejs/npm"}}}}'
+          published 4 build-check-build-4
+          expect 3 build-check-build-4 200
+          third=$(reason build-check-build-3 2>/dev/null || echo gone)
+          case "$third" in
+            Cancelled|CancelledRunningFinally|gone) echo "build 3: $third" ;;
+            *) echo "::error::step 3: build 3 was not cancelled ($third)"; exit 1 ;;
+          esac
+          if kubectl get pipelinerun build-check-build-1 >/dev/null 2>&1; then
+            echo "::error::step 3: build 1 was not cleaned up"; exit 1
+          fi
+          echo "::endgroup::"
+
+          # Read first, then judge: a log that cannot be read is a failure,
+          # not a log with nothing in it.
+          operator_log >operator.log || { echo "the operator log could not be read"; exit 1; }
+          [ -s operator.log ] || { echo "the operator log is empty"; exit 1; }
+          if grep -q 'reported no image digest' operator.log; then
+            echo "the operator logged: reported no image digest"; exit 1
+          fi
+          echo "All three steps answered as expected on $GITHUB_SHA."
+
+      - name: What happened (on failure)
+        if: failure()
+        run: |
+          kubectl get efn,esvc,ksvc,pipelinerun,pods -n elpio-system -o wide || true
+          echo "::group::operator log"
+          kubectl logs -n elpio-system deploy/elpio-operator --tail=-1 --all-containers || true
+          echo "::endgroup::"
+          echo "::group::pipeline runs"
+          kubectl describe pipelinerun -n elpio-system -l elpio.io/function=build-check || true
+          kubectl describe efn build-check -n elpio-system || true
+          kubectl describe pods -n elpio-system -l tekton.dev/pipelineRun || true
+          echo "::endgroup::"
+          echo "::group::build pod logs"
+          for pod in $(kubectl get pods -n elpio-system -l tekton.dev/pipelineRun -o name 2>/dev/null); do
+            echo "--- $pod"
+            kubectl logs -n elpio-system "$pod" --all-containers --tail=200 || true
+          done
+          echo "::endgroup::"
