@@ -105,7 +105,12 @@ def test_build_runs_as_the_user_of_the_chosen_builder():
     # A fixed user breaks as soon as a builder defines another one.
     step = _build_step()
     assert step["image"] == "$(params.BUILDER_IMAGE)"
-    assert step["securityContext"] == {"allowPrivilegeEscalation": False}
+    assert step["securityContext"] == {
+        "runAsNonRoot": True,
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
     assert "-uid" not in step["script"] and "-gid" not in step["script"]
 
 
@@ -172,3 +177,18 @@ def test_build_fails_when_the_creator_fails_or_reports_no_digest(tmp_path):
     assert done.returncode == 1
     assert "no image digest" in done.stderr
     assert not (tmp_path / "digest").exists()
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the script refuses root")
+@pytest.mark.parametrize("path", ["/etc", "/", "..", "../x", "a/..", "a/../../x"])
+def test_build_refuses_a_subpath_outside_the_source(tmp_path, path):
+    done = _run_build(tmp_path, "echo started", SOURCE_SUBPATH=path)
+    assert done.returncode == 1
+    assert "subPath must stay inside the source" in done.stderr
+    assert "started" not in done.stdout
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the script refuses root")
+@pytest.mark.parametrize("path", ["", "a", "a/b", "a/b/", "..a/b..", ".hidden"])
+def test_build_accepts_a_subpath_inside_the_source(tmp_path, path):
+    assert "started" in _run_build(tmp_path, "echo started", SOURCE_SUBPATH=path).stdout
