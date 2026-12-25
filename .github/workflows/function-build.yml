@@ -111,15 +111,30 @@ jobs:
           # build has failed instead of waiting out the whole timeout.
           published() {
             # published <generation> <build>
-            local i
+            local i state refused=0
             for i in $(seq 1 240); do
               [ "$(kubectl get efn build-check -o jsonpath='{.status.publishedGeneration}' 2>/dev/null)" = "$1" ] && return 0
-              if [ "$(reason "$2" 2>/dev/null || true)" = "Failed" ]; then
-                echo "$2 failed"; builds; return 1
+              # Any build that ended without succeeding, whatever its reason.
+              state=$(kubectl get pipelinerun "$2" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}' 2>/dev/null || true)
+              if [ "$state" = "False" ]; then
+                echo "::error::$2 did not succeed: $(reason "$2" 2>/dev/null || true)"; builds; return 1
+              fi
+              state=$(kubectl get efn build-check -o jsonpath='{.status.phase}' 2>/dev/null || true)
+              if [ "$state" = "BuildFailed" ]; then
+                echo "::error::the function is in BuildFailed"; return 1
+              fi
+              # The operator tries a refused publication again every 15 s and
+              # a passing error clears by itself: two minutes in a row is not
+              # passing.
+              if [ "$state" = "PublishFailed" ]; then refused=$((refused + 1)); else refused=0; fi
+              if [ "$refused" -ge 24 ]; then
+                echo "::error::publication refused for two minutes: $(kubectl get efn build-check \
+                  -o jsonpath='{.status.conditions[?(@.type=="Ready")].message}' 2>/dev/null | tr '\n' ' ' | cut -c1-600)"
+                return 1
               fi
               sleep 5
             done
-            echo "generation $1 was not published within 20 minutes"; return 1
+            echo "::error::generation $1 was not published within 20 minutes"; return 1
           }
           operator_log() { kubectl logs -n elpio-system deploy/elpio-operator --tail=-1 --all-containers; }
           expect() {
@@ -129,7 +144,7 @@ jobs:
             [ "$(reason "$build")" = "Succeeded" ] || { echo "step $step: $build did not succeed"; exit 1; }
             want=$(digest "$build")
             [ -n "$want" ] || { echo "step $step: $build reports no image digest"; exit 1; }
-            image=$(kubectl get esvc build-check -o jsonpath='{.spec.image}')
+            image=$(kubectl get esvc build-check -o jsonpath='{.spec.image.repository}')
             echo "service image: $image"
             case "$image" in *"$want") ;; *) echo "step $step: the service is not pinned to $want"; exit 1 ;; esac
             kubectl wait ksvc/build-check --for=condition=Ready --timeout=5m
@@ -221,6 +236,8 @@ jobs:
           echo "::endgroup::"
           echo "::group::pipeline runs"
           kubectl describe pipelinerun -n elpio-system -l elpio.io/function=build-check || true
+          kubectl describe efn build-check -n elpio-system || true
+          kubectl describe pods -n elpio-system -l tekton.dev/pipelineRun || true
           echo "::endgroup::"
           echo "::group::build pod logs"
           for pod in $(kubectl get pods -n elpio-system -l tekton.dev/pipelineRun -o name 2>/dev/null); do
