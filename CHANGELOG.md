@@ -62,8 +62,12 @@ All notable changes to Elpio are documented here. Format loosely follows
   Platform API the current lifecycle no longer supports and runs as user 1000,
   which the builder does not define. The pipeline now has its own build step. It
   runs as the user the builder image declares, never as root, so it follows
-  `spec.builder`. A custom builder needs lifecycle 0.14 or later. Upgrade the
-  pipeline with the operator.
+  `spec.builder`. A custom builder needs lifecycle 0.14 or later and a numeric,
+  non-root user. Upgrade the pipeline with the operator.
+- `ElpioFunction`: a Go function builds. The build asked for a process named `web`,
+  which the Go buildpack does not define; the default process of the buildpacks is
+  used instead.
+- `ElpioFunction`: a `subPath` that is absolute or contains `..` fails the build.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and

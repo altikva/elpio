@@ -30,10 +30,66 @@ from elpio.models.function import FunctionSpec
 pytestmark = pytest.mark.integration
 
 ROOT = Path(__file__).resolve().parents[2]
-SERVER = (
-    "require('http').createServer((q, r) => r.end('built by elpio'))"
-    ".listen(process.env.PORT)"
+GREETING = "built by elpio"
+# One function per announced runtime, each with a dependency to install.
+SOURCES = {
+    "node": {
+        "package.json": '{"name": "check", "version": "1.0.0", "dependencies": {"ms": "2.1.3"}}',
+        "server.js": """
+const ms = require("ms");
+require("http")
+  .createServer((q, r) => r.end(ms("1s") === 1000 ? "built by elpio" : "no dependency"))
+  .listen(process.env.PORT);
+""",
+    },
+    "python": {
+        "requirements.txt": "itsdangerous==2.2.0\n",
+        "Procfile": "web: python server.py\n",
+        "server.py": """
+import os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+import itsdangerous
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(itsdangerous.want_bytes("built by elpio"))
+
+
+HTTPServer(("", int(os.environ["PORT"])), Handler).serve_forever()
+""",
+    },
+    "go": {
+        "go.mod": "module example.com/check\n\ngo 1.21\n\nrequire github.com/google/uuid v1.6.0\n",
+        "go.sum": (
+            "github.com/google/uuid v1.6.0 h1:NIvaJDMOsjHA8n1jAhLSgzrAzy1Hgr+hNrb57e+94F0=\n"
+            "github.com/google/uuid v1.6.0/go.mod h1:TIyPZe4MgqvfeYDBFedMoGGpEw/LqOeaOT+nhxU+yHo=\n"
+        ),
+        "main.go": """
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"os"
+
+	"github.com/google/uuid"
 )
+
+func main() {
+	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if uuid.NewString() != "" {
+			fmt.Fprint(w, "built by elpio")
+		}
+	})
+	http.ListenAndServe(":"+os.Getenv("PORT"), nil)
+}
+""",
+    },
+}
 
 
 def _docker(*args, check=True, timeout=600):
@@ -47,10 +103,10 @@ def _docker(*args, check=True, timeout=600):
 def docker_names():
     """A network, a volume and container names, removed afterwards."""
     prefix = f"elpio-it-{uuid.uuid4().hex[:8]}"
-    names = {k: f"{prefix}-{k}" for k in ("net", "src", "registry", "app")}
+    names = {k: f"{prefix}-{k}" for k in ("net", "src", "fill", "registry", "app")}
     _docker("network", "create", names["net"])
     yield names
-    _docker("rm", "-f", names["app"], names["registry"], check=False)
+    _docker("rm", "-f", names["app"], names["registry"], names["fill"], check=False)
     _docker("volume", "rm", "-f", names["src"], check=False)
     _docker("network", "rm", names["net"], check=False)
 
@@ -73,7 +129,8 @@ def _get(url, deadline=60):
             time.sleep(1)
 
 
-def test_default_builder_builds_a_function_that_answers(docker_names):
+@pytest.mark.parametrize("runtime", sorted(SOURCES))
+def test_default_builder_builds_a_function_that_answers(docker_names, tmp_path, runtime):
     net, src = docker_names["net"], docker_names["src"]
     _docker("run", "-d", "--name", docker_names["registry"], "--network", net,
             "-p", "127.0.0.1::5000", "registry:3")
@@ -81,10 +138,16 @@ def test_default_builder_builds_a_function_that_answers(docker_names):
     # The lifecycle speaks plain HTTP to a private address, as in a cluster.
     registry = _docker("inspect", "-f", inspect, docker_names["registry"]) + ":5000"
 
-    # What git-clone leaves on a volume: files of user 65532, and lost+found.
-    _docker("run", "--rm", "-e", f"SERVER={SERVER}", "-v", f"{src}:/src", "alpine:3.20", "sh", "-c",
-            'mkdir /src/svc && printf %s "$SERVER" > /src/svc/server.js'
+    # What git-clone leaves on a volume: files only user 65532 can change, and
+    # lost+found. Installing the dependencies must not need to write there.
+    for name, text in SOURCES[runtime].items():
+        (tmp_path / name).write_text(text)
+    fill = docker_names["fill"]
+    _docker("create", "--name", fill, "-v", f"{src}:/src", "alpine:3.20", "sh", "-c",
+            "mkdir /src/svc && cp /in/* /src/svc/ && chmod 644 /src/svc/*"
             " && chown -R 65532:65532 /src && mkdir -m 700 /src/lost+found")
+    _docker("cp", f"{tmp_path}/.", f"{fill}:/in")
+    _docker("start", "-a", fill)
 
     step = _build_step()
     values = {
@@ -97,11 +160,15 @@ def test_default_builder_builds_a_function_that_answers(docker_names):
     builder = FunctionSpec.model_fields["builder"].default
     out = _docker(
         "run", "--rm", "--network", net, "--security-opt", "no-new-privileges",
+        "--cap-drop", "ALL",
         "-v", f"{src}:/workspace/source",
         "--tmpfs", "/build:exec,mode=0777", "--tmpfs", "/layers:exec,mode=0777",
         "--tmpfs", "/results:mode=0777",
         *env, "--entrypoint", "sh", builder, "-c", step["script"] + "\necho; cat /results/digest",
     )
+    # runAsNonRoot only accepts a user given by number.
+    user = _docker("inspect", "-f", "{{.Config.User}}", builder).partition(":")[0]
+    assert user.isdigit() and user != "0"
     digest = out.splitlines()[-1]
     assert digest.startswith("sha256:"), out[-4000:]
 
@@ -110,4 +177,4 @@ def test_default_builder_builds_a_function_that_answers(docker_names):
     _docker("run", "-d", "--name", docker_names["app"], "-e", "PORT=8080",
             "-p", "127.0.0.1::8080", f"{published}/check@{digest}")
     address = _docker("port", docker_names["app"], "8080/tcp").splitlines()[0]
-    assert _get(f"http://{address}/") == "built by elpio"
+    assert _get(f"http://{address}/") == GREETING

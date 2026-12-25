@@ -146,9 +146,15 @@ spec:
             image: $(params.BUILDER_IMAGE)
             imagePullPolicy: Always
             # No runAsUser: the step runs as the user the builder image declares,
-            # whichever builder the function picks.
+            # whichever builder the function picks. Kubernetes refuses it if that
+            # user is root, or is given by name.
             securityContext:
+              runAsNonRoot: true
               allowPrivilegeEscalation: false
+              capabilities:
+                drop: ["ALL"]
+              seccompProfile:
+                type: RuntimeDefault
             env:
               - name: CNB_PLATFORM_API
                 value: "0.9"
@@ -177,6 +183,11 @@ spec:
                 echo "the builder image runs as user $uid but declares CNB_USER_ID=${CNB_USER_ID:-}" >&2
                 exit 1
               fi
+              case "/$SOURCE_SUBPATH/" in
+                //?*|*/../*)
+                  echo "subPath must stay inside the source: $SOURCE_SUBPATH" >&2
+                  exit 1 ;;
+              esac
               # The fetched source belongs to another user. Build from a copy
               # rather than change its owner, which would take root.
               mkdir /build/app
@@ -186,11 +197,12 @@ spec:
                 if [ "${entry##*/}" = "lost+found" ]; then continue; fi
                 cp -RP "$entry" /build/app/
               done
+              # No process type: "web" is not always there, a Go build names its
+              # process after the binary. The buildpacks mark the default one.
               /cnb/lifecycle/creator \
                 -app="/build/app/$SOURCE_SUBPATH" \
                 -layers=/layers \
                 -report=/layers/report.toml \
-                -process-type=web \
                 "$APP_IMAGE"
               digest="$(sed -n 's/^[[:space:]]*digest = "\(sha256:[0-9a-f]*\)".*/\1/p' /layers/report.toml)"
               if [ -z "$digest" ]; then
