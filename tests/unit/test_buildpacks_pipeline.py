@@ -6,8 +6,11 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the buildpacks pipeline.
 
+import os
+import subprocess
 from pathlib import Path
 
+import pytest
 import yaml
 
 from elpio.function import pipelinerun_digest, render_pipeline_run
@@ -91,3 +94,81 @@ def test_helm_pipeline_archive_script_matches_standalone():
     helm_text = (ROOT / "deploy/helm/elpio/templates/buildpacks-pipeline.yaml").read_text()
     for ext in ("*.tar.gz|*.tgz", "*.tar.bz2|*.tbz2", "*.tar.xz|*.txz", "*.zip"):
         assert ext in helm_text
+
+
+def _build_step():
+    (step,) = next(t for t in PIPELINE["spec"]["tasks"] if t["name"] == "build")["taskSpec"]["steps"]
+    return step
+
+
+def test_build_runs_as_the_user_of_the_chosen_builder():
+    # A fixed user breaks as soon as a builder defines another one.
+    step = _build_step()
+    assert step["image"] == "$(params.BUILDER_IMAGE)"
+    assert step["securityContext"] == {"allowPrivilegeEscalation": False}
+    assert "-uid" not in step["script"] and "-gid" not in step["script"]
+
+
+def _run_build(tmp_path, creator, **env):
+    """Run the build script with its directories under ``tmp_path``."""
+    for name in ("build", "layers", "source"):
+        (tmp_path / name).mkdir(exist_ok=True)
+    stub = tmp_path / "creator"
+    stub.write_text(f"#!/bin/sh\n{creator}\n")
+    stub.chmod(0o755)
+    script = _build_step()["script"].replace("/cnb/lifecycle/creator", str(stub))
+    for name in ("build", "layers"):
+        script = script.replace(f"/{name}", str(tmp_path / name))
+    return subprocess.run(
+        ["sh", "-c", script],
+        capture_output=True,
+        text=True,
+        env={
+            "PATH": os.environ["PATH"],
+            "CNB_USER_ID": str(os.getuid()),
+            "APP_IMAGE": "registry.test/app:1",
+            "SOURCE_DIR": str(tmp_path / "source"),
+            "SOURCE_SUBPATH": "",
+            "DIGEST_PATH": str(tmp_path / "digest"),
+            **env,
+        },
+    )
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the script refuses root")
+def test_build_copies_the_source_and_reports_the_digest(tmp_path):
+    source = tmp_path / "source"
+    (source / "svc").mkdir(parents=True)
+    (source / "svc" / "main.py").write_text("x")
+    (source / ".hidden").write_text("x")
+    (source / "lost+found").mkdir(mode=0o000)
+    digest = "sha256:" + "a" * 64
+    report = f'[image]\n  tags = ["t"]\n  digest = "{digest}"\n'
+    done = _run_build(
+        tmp_path,
+        f"printf '%s\\n' \"$@\"\ncat > {tmp_path}/layers/report.toml <<'EOF'\n{report}EOF",
+        SOURCE_SUBPATH="svc",
+    )
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "digest").read_text() == digest
+    app = tmp_path / "build" / "app"
+    assert sorted(p.name for p in app.iterdir()) == [".hidden", "svc"]
+    args = done.stdout.splitlines()
+    assert f"-app={app}/svc" in args and args[-1] == "registry.test/app:1"
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the script refuses root")
+def test_build_fails_when_the_builder_user_does_not_match(tmp_path):
+    done = _run_build(tmp_path, "exit 0", CNB_USER_ID="1")
+    assert done.returncode == 1
+    assert "CNB_USER_ID=1" in done.stderr
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="the script refuses root")
+def test_build_fails_when_the_creator_fails_or_reports_no_digest(tmp_path):
+    assert _run_build(tmp_path, "exit 51").returncode == 51
+    (tmp_path / "build" / "app").rmdir()
+    done = _run_build(tmp_path, f"echo '[image]' > {tmp_path}/layers/report.toml")
+    assert done.returncode == 1
+    assert "no image digest" in done.stderr
+    assert not (tmp_path / "digest").exists()

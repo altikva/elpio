@@ -57,10 +57,13 @@ All notable changes to Elpio are documented here. Format loosely follows
   with the operator (`kubectl apply -f deploy/tekton`, or the Helm chart): with the
   earlier pipeline the service is still published by tag, and the operator logs a
   warning. Functions already published move to a digest at their next update.
-- `ElpioFunction`: the `elpio-buildpacks` pipeline uses version 0.6 of the catalog
-  `buildpacks` task. Version 0.5 asks for Platform API 0.4, which the lifecycle in
-  the current default builder no longer supports, so builds would fail. A custom
-  `builder` must now support Platform API 0.9.
+- `ElpioFunction`: a function builds with the default builder. The
+  `elpio-buildpacks` pipeline used the catalog `buildpacks` task, which asks for a
+  Platform API the current lifecycle no longer supports and runs as user 1000,
+  which the builder does not define. The pipeline now has its own build step. It
+  runs as the user the builder image declares, never as root, so it follows
+  `spec.builder`. A custom builder needs lifecycle 0.14 or later. Upgrade the
+  pipeline with the operator.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and
