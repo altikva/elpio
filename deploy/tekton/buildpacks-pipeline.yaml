@@ -117,7 +117,7 @@ spec:
           - name: name
             value: buildpacks
           - name: version
-            value: "0.5"
+            value: "0.6"
       params:
         - name: APP_IMAGE
           value: $(params.APP_IMAGE)
