@@ -45,7 +45,7 @@ kind: ElpioService
 metadata:
   name: hello
 spec:
-  image: ghcr.io/knative/helloworld-go:latest
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
   scaling: { minScale: 0, maxScale: 10, target: 100, metric: concurrency }
 ```
 
@@ -76,7 +76,7 @@ Each `ElpioService` also supports:
 
 ```yaml
 spec:
-  image: ghcr.io/acme/api:1.4.0
+  image: { repository: ghcr.io/acme/api, tag: 1.4.0 }
   env:
     - name: DB_PASSWORD
       valueFrom: { secretKeyRef: { name: db-creds, key: password } }

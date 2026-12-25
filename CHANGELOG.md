@@ -6,6 +6,13 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `ElpioFunction`: the service of a built function is published. Its image was
+  written as a string, which the `ElpioService` CRD refuses, so no function was
+  ever served. If publishing fails for another reason, the function now says so in
+  its `Ready` condition (`PublishFailed`) and in an event, and it is tried again.
+- The `ElpioService` examples write `image` as an object, the only form the CRD
+  accepts. Images on a registry with a port, and images pinned by digest, are now
+  read correctly by the admission policy.
 - `ElpioFunction`: the build pods set `fsGroup: 65532`, the group of the git clone,
   so it can write to a volume that belongs to root, as cloud disks usually do.
 - `ElpioFunction`: old build runs no longer pile up. The run of the current

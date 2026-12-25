@@ -53,7 +53,7 @@ def test_pipelinerun_carries_source_and_image_params():
 def test_derived_service_runs_built_image():
     svc = _by_kind(render_function("fn", "demo", SPEC))["ElpioService"]
     assert svc["apiVersion"] == "elpio.io/v1alpha1"
-    assert svc["spec"]["image"] == "ghcr.io/acme/fn:v2"
+    assert svc["spec"]["image"] == {"repository": "ghcr.io/acme/fn", "tag": "v2"}
     assert svc["spec"]["env"] == [{"name": "STAGE", "value": "prod"}]
     assert svc["spec"]["scaling"]["maxScale"] == 3
 
@@ -136,7 +136,7 @@ DIGEST = "sha256:" + "a" * 64
 )
 def test_service_is_pinned_to_the_digest(image, repository):
     svc = render_service("fn", "demo", SPEC.model_copy(update={"image": image}), digest=DIGEST)
-    assert svc["spec"]["image"] == f"{repository}@{DIGEST}"
+    assert svc["spec"]["image"] == {"repository": f"{repository}@{DIGEST}"}
     # The service handler parses the reference again before rendering the engine.
     assert str(ElpioServiceSpec.from_cr(svc["spec"]).image) == f"{repository}@{DIGEST}"
 

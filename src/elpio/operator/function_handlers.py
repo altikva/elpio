@@ -27,7 +27,14 @@ from elpio.function import (
     render_service,
     superseded_builds,
 )
-from elpio.k8s import apply_object, delete_object, get_object, list_objects, merge_object
+from elpio.k8s import (
+    apply_object,
+    delete_object,
+    error_message,
+    get_object,
+    list_objects,
+    merge_object,
+)
 from elpio.models.function import GROUP, PLURAL, VERSION, FunctionSpec
 from elpio.operator.common import owner_reference
 from elpio.status import condition, merge_conditions, now_rfc3339
@@ -39,6 +46,27 @@ def _build_conditions(status, ok: bool, reason: str, message: str):
         [
             condition("Ready", ok, reason=reason, message=message),
             condition("BuildReady", ok, reason=reason, message=message),
+        ],
+        now_rfc3339(),
+    )
+
+
+def _publish_failed(status, patch, body, logger, function: str, exc: Exception) -> None:
+    """Show on the function that its image is built but cannot be served.
+
+    The timer tries again at its next tick, so the event is raised only once.
+    """
+    message = f"the image is built, but its ElpioService was not published: {error_message(exc)}"
+    logger.error("%s: %s", function, message)
+    if status.get("phase") != "PublishFailed":
+        kopf.warn(body, reason="PublishFailed", message=message)
+    patch.status["phase"] = "PublishFailed"
+    patch.status["ready"] = False
+    patch.status["conditions"] = merge_conditions(
+        status.get("conditions"),
+        [
+            condition("Ready", False, reason="PublishFailed", message=message),
+            condition("BuildReady", True, reason="BuildSucceeded", message="image built"),
         ],
         now_rfc3339(),
     )
@@ -174,7 +202,11 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
                 status["build"],
                 parsed.image,
             )
-        apply_object(render_service(name, namespace, parsed, owner=owner, digest=digest))
+        try:
+            apply_object(render_service(name, namespace, parsed, owner=owner, digest=digest))
+        except Exception as exc:
+            _publish_failed(status, patch, body, logger, f"{namespace}/{name}", exc)
+            return
         logger.info("build for %s/%s succeeded; published ElpioService", namespace, name)
         patch.status["serviceApplied"] = True
         patch.status["publishedGeneration"] = generation

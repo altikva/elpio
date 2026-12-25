@@ -21,6 +21,7 @@ import re
 from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.models.function import FunctionSpec
+from elpio.models.service import ImageRef
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 _PIPELINE = "elpio-buildpacks"
@@ -112,7 +113,7 @@ def _elpio_service(
     digest: Optional[str],
 ) -> Dict[str, Any]:
     svc_spec: Dict[str, Any] = {
-        "image": _pinned_image(spec.image, digest),
+        "image": ImageRef.coerce(_pinned_image(spec.image, digest)).model_dump(exclude_none=True),
         "port": spec.port,
         "scaling": spec.scaling.model_dump(),
     }

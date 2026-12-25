@@ -18,6 +18,7 @@ import logging
 
 import kopf
 import pytest
+from kubernetes.client import ApiException
 from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
@@ -482,7 +483,7 @@ def test_function_settle_publishes_the_service_after_a_successful_build(cluster,
     (service,) = cluster.applied
     assert (service["apiVersion"], service["kind"]) == ("elpio.io/v1alpha1", "ElpioService")
     assert service["metadata"]["ownerReferences"] == [_owner("ElpioFunction")]
-    assert service["spec"]["image"] == "registry.test/fn:1"
+    assert service["spec"]["image"] == {"repository": "registry.test/fn", "tag": "1"}
     assert patch.status["serviceApplied"] is True
     assert patch.status["publishedGeneration"] == 3
     assert patch.status["serviceName"] == "hello"
@@ -500,7 +501,7 @@ def test_function_update_with_the_same_tag_publishes_another_image(cluster, even
         status = {"observedGeneration": number, "build": build}
         _settle_function(kopf.Patch(), status, meta=_generation(number))
 
-    images = [o["spec"]["image"] for o in cluster.applied]
+    images = [o["spec"]["image"]["repository"] for o in cluster.applied]
     assert images == [f"registry.test/fn@{digests[3]}", f"registry.test/fn@{digests[4]}"]
 
 
@@ -513,9 +514,34 @@ def test_function_settle_publishes_the_tag_without_a_digest(cluster, events, cap
         _settle_function(patch, _built())
 
     (service,) = cluster.applied
-    assert service["spec"]["image"] == "registry.test/fn:1"
+    assert service["spec"]["image"] == {"repository": "registry.test/fn", "tag": "1"}
     assert patch.status["phase"] == "Ready"
     assert "reported no image digest" in caplog.text
+
+
+def test_function_settle_shows_a_failed_publish_and_recovers(cluster, events):
+    _seed_build(cluster, "True")
+    cluster.apply_error = ApiException(status=500, reason="Internal Server Error")
+    cluster.apply_error.body = '{"message": ".spec.image: expected map"}'
+    status = _built(phase="Building")
+    for _ in range(2):
+        patch = kopf.Patch()
+        _settle_function(patch, status)
+        status = {**status, **patch.status}
+
+    assert status["phase"] == "PublishFailed"
+    assert status["ready"] is False
+    assert "publishedGeneration" not in status
+    ready = _conditions(patch)["Ready"]
+    assert (ready["status"], ready["reason"]) == ("False", "PublishFailed")
+    assert ".spec.image: expected map" in ready["message"]
+    assert _conditions(patch)["BuildReady"]["status"] == "True"
+    assert [e["reason"] for e in events] == ["PublishFailed"]
+
+    cluster.apply_error = None
+    patch = kopf.Patch()
+    _settle_function(patch, status)
+    assert (patch.status["phase"], patch.status["publishedGeneration"]) == ("Ready", 3)
 
 
 def test_function_settle_reports_a_failed_build(cluster, events):

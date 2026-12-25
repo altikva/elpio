@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import logging
 import os
 from typing import Any, Dict, List, Optional
@@ -165,6 +166,15 @@ def list_objects(
     dyn = dyn or client()
     api = dyn.resources.get(api_version=api_version, kind=kind)
     return api.get(namespace=namespace, label_selector=label_selector).to_dict().get("items") or []
+
+
+def error_message(exc: Exception) -> str:
+    """One line saying why a call failed: the API server's own message if any."""
+    try:
+        message = json.loads(getattr(exc, "body", None) or "")["message"]
+    except (KeyError, TypeError, ValueError):
+        message = str(exc) or type(exc).__name__
+    return " ".join(str(message).split())[:500]
 
 
 def merge_object(
