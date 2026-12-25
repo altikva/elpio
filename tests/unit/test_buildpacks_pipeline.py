@@ -154,6 +154,8 @@ def test_build_copies_the_source_and_reports_the_digest(tmp_path):
         f"printf '%s\\n' \"$@\"\ncat > {tmp_path}/layers/report.toml <<'EOF'\n{report}EOF",
         SOURCE_SUBPATH="svc",
     )
+    # pytest cannot delete an unreadable directory.
+    (source / "lost+found").chmod(0o700)
     assert done.returncode == 0, done.stderr
     assert (tmp_path / "digest").read_text() == digest
     app = tmp_path / "build" / "app"
