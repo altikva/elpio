@@ -97,17 +97,11 @@ spec:
                 *.zip)            unzip -q /tmp/src.archive -d "$dest" ;;
                 *) echo "unsupported archive format: $ARCHIVE_URL" >&2; exit 1 ;;
               esac
+              # The build runs as another user, whatever modes the archive holds.
+              chmod -R a+rX "$dest"
     - name: build
+      # Skipped fetch tasks don't block; build runs after whichever fetched.
       runAfter: [fetch-git, fetch-archive]
-      taskRef:
-        resolver: hub
-        params:
-          - name: kind
-            value: task
-          - name: name
-            value: buildpacks
-          - name: version
-            value: "0.6"
       params:
         - name: APP_IMAGE
           value: $(params.APP_IMAGE)
@@ -118,4 +112,81 @@ spec:
       workspaces:
         - name: source
           workspace: source
+      # Not the catalog buildpacks task: it runs the builder as user 1000, and the
+      # lifecycle refuses a user the builder image does not define.
+      taskSpec:
+        params:
+          - name: APP_IMAGE
+            type: string
+          - name: BUILDER_IMAGE
+            type: string
+          - name: SOURCE_SUBPATH
+            type: string
+        workspaces:
+          - name: source
+        results:
+          - name: APP_IMAGE_DIGEST
+            description: Digest of the built image.
+        volumes:
+          - name: build
+            emptyDir: {}
+          - name: layers
+            emptyDir: {}
+        steps:
+          - name: create
+            image: $(params.BUILDER_IMAGE)
+            imagePullPolicy: Always
+            # No runAsUser: the step runs as the user the builder image declares,
+            # whichever builder the function picks.
+            securityContext:
+              allowPrivilegeEscalation: false
+            env:
+              - name: CNB_PLATFORM_API
+                value: "0.9"
+              - name: APP_IMAGE
+                value: $(params.APP_IMAGE)
+              - name: SOURCE_DIR
+                value: $(workspaces.source.path)
+              - name: SOURCE_SUBPATH
+                value: $(params.SOURCE_SUBPATH)
+              - name: DIGEST_PATH
+                value: $(results.APP_IMAGE_DIGEST.path)
+            volumeMounts:
+              - name: build
+                mountPath: /build
+              - name: layers
+                mountPath: /layers
+            script: |
+              #!/bin/sh
+              set -eu
+              uid="$(id -u)"
+              if [ "$uid" = 0 ]; then
+                echo "the builder image runs as root, which is not supported" >&2
+                exit 1
+              fi
+              if [ "$uid" != "${CNB_USER_ID:-}" ]; then
+                echo "the builder image runs as user $uid but declares CNB_USER_ID=${CNB_USER_ID:-}" >&2
+                exit 1
+              fi
+              # The fetched source belongs to another user. Build from a copy
+              # rather than change its owner, which would take root.
+              mkdir /build/app
+              for entry in "$SOURCE_DIR"/* "$SOURCE_DIR"/.[!.]* "$SOURCE_DIR"/..?*; do
+                if [ ! -e "$entry" ] && [ ! -L "$entry" ]; then continue; fi
+                # Root-only directory at the top of an ext4 volume.
+                if [ "${entry##*/}" = "lost+found" ]; then continue; fi
+                cp -RP "$entry" /build/app/
+              done
+              /cnb/lifecycle/creator \
+                -app="/build/app/$SOURCE_SUBPATH" \
+                -layers=/layers \
+                -report=/layers/report.toml \
+                -process-type=web \
+                "$APP_IMAGE"
+              digest="$(sed -n 's/^[[:space:]]*digest = "\(sha256:[0-9a-f]*\)".*/\1/p' /layers/report.toml)"
+              if [ -z "$digest" ]; then
+                echo "the build reported no image digest" >&2
+                exit 1
+              fi
+              printf '%s' "$digest" > "$DIGEST_PATH"
 {{- end }}
