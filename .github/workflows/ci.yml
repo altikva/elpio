@@ -157,11 +157,11 @@ jobs:
       - name: Apply the Elpio CRDs + operator RBAC
         run: |
           kubectl apply -f deploy/crds
-          # rbac.yaml creates the elpio-system namespace; apply it before the
-          # rest, since `kubectl apply -f <dir>` orders files alphabetically and
-          # deployment.yaml (namespaced) would otherwise be applied first.
+          # The RBAC only, never the whole folder: deployment.yaml would start
+          # the published operator image in the cluster, next to the operator
+          # of this commit that the next step runs, and whichever saw a
+          # resource first would handle it.
           kubectl apply -f deploy/operator/rbac.yaml
-          kubectl apply -f deploy/operator
       - name: Run the operator locally (${{ matrix.engine }} engine) in the background
         env:
           ELPIO_ENGINE: ${{ matrix.engine }}
@@ -170,6 +170,11 @@ jobs:
             >operator.log 2>&1 &
           # Give the operator a moment to start watching before the tests apply CRs.
           sleep 10
+          # The operator of this commit must be the only one in the cluster.
+          others=$(kubectl get deploy -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}={.spec.template.spec.containers[*].image}{"\n"}{end}' | grep -E '=.*altikva/elpio' || true)
+          if [ -n "$others" ]; then
+            echo "::error::another Elpio operator runs in the cluster: $others"; exit 1
+          fi
       - name: Run e2e tests
         env:
           ELPIO_E2E: "1"
