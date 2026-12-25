@@ -31,6 +31,9 @@ _DIGEST_RESULT = "IMAGE_DIGEST"
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 # Earlier versions called every build <name>-build; those sort as generation 0.
 _RUN_GENERATION = re.compile(r"-build(?:-(\d+))?$")
+# Group of the catalog git-clone task, which runs as 65532:65532. Many volumes
+# belong to root, and the clone can only write to them through their group.
+_WORKSPACE_GROUP = 65532
 # Older runs kept next to the current one, each with its 1Gi workspace volume.
 KEPT_OLD_BUILDS = 2
 # Set on a run the operator cancels, so that its end is not read as a failed build.
@@ -73,6 +76,9 @@ def _pipeline_run(
         "metadata": {"name": run_name, "namespace": namespace, "labels": labels},
         "spec": {
             "pipelineRef": {"name": _PIPELINE},
+            "taskRunTemplate": {
+                "podTemplate": {"securityContext": {"fsGroup": _WORKSPACE_GROUP}}
+            },
             "params": params,
             "workspaces": [
                 {

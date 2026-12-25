@@ -6,6 +6,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `ElpioFunction`: the build pods set `fsGroup: 65532`, the group of the git clone,
+  so it can write to a volume that belongs to root, as cloud disks usually do.
 - `ElpioFunction`: old build runs no longer pile up. The run of the current
   generation and the two newest older ones are kept; the rest are deleted with
   their workspace volumes, `<name>-build` runs of earlier versions included. This

@@ -167,3 +167,15 @@ def test_next_action_gating():
     assert next_action("Succeeded", False) == "apply"
     assert next_action("Succeeded", True) == "noop"
     assert next_action("Failed", False) == "fail"
+
+
+def test_only_the_build_pods_get_a_volume_group():
+    spec = FunctionSpec.from_cr(
+        {"source": {"git": {"url": "u"}}, "runtime": "python", "image": "img:1"}
+    )
+    by = {o["kind"]: o for o in render_function("fn", "demo", spec)}
+    # The group git-clone runs with, and no other pod security setting.
+    assert by["PipelineRun"]["spec"]["taskRunTemplate"] == {
+        "podTemplate": {"securityContext": {"fsGroup": 65532}}
+    }
+    assert "securityContext" not in str(by["ElpioService"])
