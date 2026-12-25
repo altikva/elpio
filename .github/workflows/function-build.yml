@@ -141,22 +141,25 @@ jobs:
             # expect <step> <build> <health status>
             local step=$1 build=$2 health=$3 image
             builds
-            [ "$(reason "$build")" = "Succeeded" ] || { echo "step $step: $build did not succeed"; exit 1; }
+            # The condition, not its reason: a run with a skipped task succeeds
+            # with the reason Completed.
+            [ "$(kubectl get pipelinerun "$build" -o jsonpath='{.status.conditions[?(@.type=="Succeeded")].status}')" = "True" ] \
+              || { echo "::error::step $step: $build did not succeed ($(reason "$build"))"; exit 1; }
             want=$(digest "$build")
-            [ -n "$want" ] || { echo "step $step: $build reports no image digest"; exit 1; }
+            [ -n "$want" ] || { echo "::error::step $step: $build reports no image digest"; exit 1; }
             image=$(kubectl get esvc build-check -o jsonpath='{.spec.image.repository}')
             echo "service image: $image"
-            case "$image" in *"$want") ;; *) echo "step $step: the service is not pinned to $want"; exit 1 ;; esac
+            case "$image" in *"$want") ;; *) echo "::error::step $step: the service is not pinned to $want"; exit 1 ;; esac
             kubectl wait ksvc/build-check --for=condition=Ready --timeout=5m
             call /
-            [ "$code" = "200" ] || { echo "step $step: / answered ${code:-nothing}"; exit 1; }
-            grep -q 'Powered By Paketo Buildpacks' answer.txt || { echo "step $step: / is not the sample page"; exit 1; }
+            [ "$code" = "200" ] || { echo "::error::step $step: / answered ${code:-nothing}"; exit 1; }
+            grep -q 'Powered By Paketo Buildpacks' answer.txt || { echo "::error::step $step: / is not the sample page"; exit 1; }
             call /actuator/health
-            [ "$code" = "$health" ] || { echo "step $step: the health path answered ${code:-nothing}, expected $health"; exit 1; }
+            [ "$code" = "$health" ] || { echo "::error::step $step: the health path answered ${code:-nothing}, expected $health"; exit 1; }
             if [ "$health" = "200" ]; then
-              grep -q '"status":"UP"' answer.txt || { echo "step $step: the health path does not say UP"; exit 1; }
+              grep -q '"status":"UP"' answer.txt || { echo "::error::step $step: the health path does not say UP"; exit 1; }
             fi
-            echo "step $step: as expected (digest $want)"
+            echo "::error::step $step: as expected (digest $want)"
           }
 
           echo "::group::1. First build"
@@ -182,16 +185,16 @@ jobs:
           groups=$(kubectl get pods -l tekton.dev/pipelineRun=build-check-build-1 \
             -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.fsGroup}{"\n"}{end}')
           echo "$groups"
-          [ -n "$groups" ] || { echo "step 1: no build pod left to read"; exit 1; }
+          [ -n "$groups" ] || { echo "::error::step 1: no build pod left to read"; exit 1; }
           if printf '%s\n' "$groups" | grep -qv '=65532$'; then
-            echo "step 1: a build pod does not carry fsGroup 65532"; exit 1
+            echo "::error::step 1: a build pod does not carry fsGroup 65532"; exit 1
           fi
           served=$(kubectl get pods -l serving.knative.dev/service=build-check \
             -o jsonpath='{range .items[*]}{.metadata.name}={.spec.securityContext.fsGroup}{"\n"}{end}')
           echo "$served"
-          [ -n "$served" ] || { echo "step 1: no pod of the function to read"; exit 1; }
+          [ -n "$served" ] || { echo "::error::step 1: no pod of the function to read"; exit 1; }
           if printf '%s\n' "$served" | grep -qv '=$'; then
-            echo "step 1: the function's pod carries an fsGroup"; exit 1
+            echo "::error::step 1: the function's pod carries an fsGroup"; exit 1
           fi
           echo "::endgroup::"
 
@@ -199,7 +202,7 @@ jobs:
           kubectl patch efn build-check --type merge -p '{"spec":{"source":{"git":{"subPath":"nodejs/npm"}}}}'
           published 2 build-check-build-2
           expect 2 build-check-build-2 200
-          [ "$want" != "$first" ] || { echo "step 2: the digest did not change"; exit 1; }
+          [ "$want" != "$first" ] || { echo "::error::step 2: the digest did not change"; exit 1; }
           echo "::endgroup::"
 
           echo "::group::3. Update replaced while it is still building"
@@ -211,10 +214,10 @@ jobs:
           third=$(reason build-check-build-3 2>/dev/null || echo gone)
           case "$third" in
             Cancelled|CancelledRunningFinally|gone) echo "build 3: $third" ;;
-            *) echo "step 3: build 3 was not cancelled ($third)"; exit 1 ;;
+            *) echo "::error::step 3: build 3 was not cancelled ($third)"; exit 1 ;;
           esac
           if kubectl get pipelinerun build-check-build-1 >/dev/null 2>&1; then
-            echo "step 3: build 1 was not cleaned up"; exit 1
+            echo "::error::step 3: build 1 was not cleaned up"; exit 1
           fi
           echo "::endgroup::"
 
