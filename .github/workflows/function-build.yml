@@ -93,16 +93,25 @@ jobs:
           # The answer goes to the file answer.txt and its status to $code,
           # both set in this shell: call is never run inside $( ). A routing
           # error answers 404 too, so the caller also looks at the page.
-          # kubectl run sometimes loses the output of a very short container,
-          # so an answer with no status is asked again.
+          # An answer with no status, or that never reached the function, is
+          # asked again.
           call() {
-            local try
+            local try pod
             code=""
             for try in 1 2 3; do
-              kubectl run "curl-$RANDOM" --rm -i --restart=Never --image=curlimages/curl -- \
-                -s -w '\n%{http_code}\n' "http://build-check.elpio-system.svc.cluster.local$1" >answer.txt 2>&1 || true
+              pod="curl-$RANDOM"
+              # Not attached: the pod runs to its end and its output is read
+              # from its log, which an attached run of a short container loses.
+              kubectl run "$pod" --restart=Never --image=curlimages/curl -- \
+                -s -m 60 -w '\n%{http_code}\n' "http://build-check.elpio-system.svc.cluster.local$1" >/dev/null
+              for _ in $(seq 1 60); do
+                case "$(kubectl get pod "$pod" -o jsonpath='{.status.phase}' 2>/dev/null)" in Succeeded|Failed) break ;; esac
+                sleep 2
+              done
+              kubectl logs "$pod" >answer.txt 2>&1 || true
+              kubectl delete pod "$pod" --wait=false >/dev/null 2>&1 || true
               code=$(grep -E '^[0-9]{3}$' answer.txt | tail -1 || true)
-              [ -z "$code" ] || break
+              [ -z "$code" ] || [ "$code" = "000" ] || break
               sleep 5
             done
             cat answer.txt
