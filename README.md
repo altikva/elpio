@@ -22,6 +22,9 @@ family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 > [Spero](https://github.com/altikva/spero) can supervise and heal them. Released images are signed
 > (keyless cosign) and ship an SBOM. The kind-based e2e harness runs per engine in CI behind
 > `ELPIO_E2E=1`.
+>
+> **Known issue in 0.1.0:** `ElpioFunction` builds fail with the default builder. The fix is
+> planned for 0.2.0.
 
 ## Why
 
