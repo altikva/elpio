@@ -58,7 +58,9 @@ and start them again. Leave the new CRDs in place.
   IPv6 one. Write `host:port`, with a name or an IPv4 address. For NATS, the port can be
   left out, and a scheme, a user and a path are still accepted.
 - The dispatcher of a task refused in this way is not removed: it still reads the queue at
-  its previous address, and the state of the task says so.
+  its previous address, and the state of the task says so. No change to the task is
+  applied meanwhile, a new `dispatcherImage` included. So write the port before you
+  upgrade: 0.1.0 accepts it too.
 - Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
   made: it is deleted with its resource. Save what you need before you delete it.
 
