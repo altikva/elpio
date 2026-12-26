@@ -25,6 +25,8 @@ GROUP = "elpio.io"
 VERSION = "v1alpha1"
 KIND = "ElpioTask"
 PLURAL = "elpiotasks"
+HOST_PORT = r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?"
+MONITORING_ADDRESS = rf"^(https?://)?{HOST_PORT}$"
 
 
 class RetryConfig(BaseModel):
@@ -73,7 +75,8 @@ class BrokerConfig(BaseModel):
     # NATS only: what KEDA reads to see waiting messages. By default, port 8222 of
     # the host in ``address``, the account of a server without accounts, and a
     # stream named like the queue.
-    monitoringAddress: Optional[str] = None
+    # Only a host and a port: KEDA, not the author of the task, sends the request.
+    monitoringAddress: Optional[str] = Field(default=None, pattern=MONITORING_ADDRESS)
     account: str = "$G"
     stream: Optional[str] = None
 

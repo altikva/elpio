@@ -7,8 +7,9 @@
 # Description: Unit tests for the task render.
 
 import pytest
+from pydantic import ValidationError
 
-from elpio.models.task import TaskSpec
+from elpio.models.task import BrokerConfig, TaskSpec
 from elpio.task import render_task, secret_keys
 
 REDIS = TaskSpec.from_cr(
@@ -132,7 +133,7 @@ def _rendered(broker, **spec):
         ({"address": "nats.infra:4222"}, {"natsServerMonitoringEndpoint": "nats.infra:8222"}),
         ({"address": "nats:4222"}, {"natsServerMonitoringEndpoint": "nats.demo:8222"}),
         (
-            {"address": "tls://user@a.infra:4222,tls://b.infra:4222"},
+            {"address": "tls://user:p,w@a.infra:4222/x?y=1"},
             {"natsServerMonitoringEndpoint": "a.infra:8222"},
         ),
         (
@@ -259,3 +260,23 @@ def test_secret_keys_lists_what_the_task_reads():
     )
     assert secret_keys(spec) == {"mq": ["USER", "PASS", "ca.crt"]}
     assert secret_keys(REDIS) == {}
+
+
+@pytest.mark.parametrize(
+    "address, valid",
+    [
+        ("nats.infra:8222", True),
+        ("https://nats.infra", True),
+        ("[fd00::1]:8222", True),
+        ("nats.infra:8222/other?x=", False),
+        ("user@nats.infra:8222", False),
+        ("nats.infra:8222\n", False),
+    ],
+)
+def test_the_monitoring_address_is_a_host_and_a_port(address, valid):
+    broker = {"type": "nats", "address": "nats:4222", "monitoringAddress": address}
+    if valid:
+        assert BrokerConfig.model_validate(broker).monitoringAddress == address
+        return
+    with pytest.raises(ValidationError):
+        BrokerConfig.model_validate(broker)
