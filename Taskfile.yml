@@ -76,6 +76,7 @@ tasks:
       - helm repo add kedacore https://kedacore.github.io/charts
       - helm repo update kedacore
       - helm upgrade --install keda-add-ons-http kedacore/keda-add-ons-http
+          --version ${KEDA_HTTP_VERSION:-0.16.1}
           --namespace keda --create-namespace --wait
 
   e2e-up:
