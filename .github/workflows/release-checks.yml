@@ -1,8 +1,9 @@
 name: release-checks
 
-# Three trials a release wants before it is tagged and that CI does not play:
+# Trials a release wants before it is tagged and that CI does not play:
 # the upgrade from the published 0.1.0, the certificate and secret add-ons with
-# their real controllers, and a volume that root owns on a multi-node cluster.
+# their real controllers, a volume that root owns on a multi-node cluster, and
+# the same suites on the current versions of the tools.
 # Each one lives in a script under hack/checks/ that brings up its own kind
 # cluster and prints its own diagnosis.
 #
@@ -18,6 +19,11 @@ on:
         required: false
         default: "release/0.2.0"
         type: string
+      checks:
+        description: "Trials to run, space separated."
+        required: false
+        default: "upgrade addons root-volume current-e2e current-addons"
+        type: string
 
 permissions:
   contents: read
@@ -30,13 +36,38 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
 
 jobs:
+  # The names asked for become the matrix. Only the known ones pass: the value
+  # is read from the environment, never pasted into a command.
+  pick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      checks: ${{ steps.pick.outputs.checks }}
+    steps:
+      - id: pick
+        env:
+          ASKED: ${{ inputs.checks }}
+        run: |
+          set -f
+          known=" upgrade addons root-volume current-e2e current-addons "
+          list=""
+          for name in $ASKED; do
+            case "$known" in
+              *" $name "*) list="$list\"$name\"," ;;
+              *) echo "::error::unknown trial: only upgrade, addons, root-volume, current-e2e, current-addons"; exit 1 ;;
+            esac
+          done
+          if [ -z "$list" ]; then echo "::error::no trial asked for"; exit 1; fi
+          echo "checks=[${list%,}]" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: pick
     runs-on: ubuntu-latest
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        check: [upgrade, addons, root-volume]
+        check: ${{ fromJSON(needs.pick.outputs.checks) }}
     steps:
       - name: Scripts, from the branch of this run
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -55,6 +86,7 @@ jobs:
         with:
           install_only: true
       - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
 
       - name: Tool versions
         run: |
