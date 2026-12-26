@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.1.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.2.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -22,6 +22,9 @@ family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 > [Spero](https://github.com/altikva/spero) can supervise and heal them. Released images are signed
 > (keyless cosign) and ship an SBOM. The kind-based e2e harness runs per engine in CI behind
 > `ELPIO_E2E=1`.
+>
+> **Known issue in 0.1.0:** `ElpioFunction` builds fail with the default builder. Use
+> 0.2.0 or later for functions.
 
 ## Why
 
@@ -42,7 +45,7 @@ kind: ElpioService
 metadata:
   name: hello
 spec:
-  image: ghcr.io/knative/helloworld-go:latest
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
   scaling: { minScale: 0, maxScale: 10, target: 100, metric: concurrency }
 ```
 
@@ -65,15 +68,19 @@ Knative for the highest Cloud Run parity, KEDA for a lighter footprint.
 Each `ElpioService` also supports:
 
 - **Env from secrets** — `env[].valueFrom` (Secret / ConfigMap keys), bulk `envFrom`, and
-  `externalSecrets` synced from an external store via the External Secrets Operator, so nothing
-  sensitive lives inline in the spec.
+  `externalSecrets` synced from an external store via the External Secrets Operator (0.16 or
+  later), so nothing sensitive lives inline in the spec. A running pod keeps the value it started
+  with: a changed secret is read by the next pod.
 - **Custom domains + automatic TLS** — set `ingress.host` (and `ingress.tls: true`) to get a
-  Knative `DomainMapping` plus a cert-manager `Certificate` for the host.
+  Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
+  `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
+  `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
+  `ClusterDomainClaim` for each host.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml
 spec:
-  image: ghcr.io/acme/api:1.4.0
+  image: { repository: ghcr.io/acme/api, tag: 1.4.0 }
   env:
     - name: DB_PASSWORD
       valueFrom: { secretKeyRef: { name: db-creds, key: password } }
@@ -82,6 +89,20 @@ spec:
     - { revisionName: api-00002, percent: 80 }
     - { latestRevision: true, percent: 20 }
 ```
+
+## Versions
+
+Elpio drives tools that you install in the cluster. These are the versions its checks ran with;
+others may work and have not been tried.
+
+| Tool | Checked with | Known limit |
+|------|--------------|-------------|
+| Knative Serving | 1.15, 1.24 | |
+| KEDA | 2.15, 2.21 | |
+| KEDA HTTP add-on (`keda` engine) | 0.16.0 | older than 1.0, which is to remove `HTTPScaledObject` |
+| Tekton Pipelines | 1.18 | |
+| cert-manager | 1.22 | |
+| External Secrets Operator | 2.14, 3.0 | 0.16 or later |
 
 ## Observability
 
@@ -126,7 +147,8 @@ elpio install                      # applies the CRDs + operator
 elpio deploy -f hello.yaml         # the ElpioService shown above
 elpio services                     # list ElpioServices
 elpio status hello                 # readiness, conditions, URL
-elpio logs hello                   # stream the service's logs
+elpio logs hello                   # logs of its running pods: none before it is
+                                   # reconciled, or once scaled to zero
 elpio delete hello
 ```
 
@@ -136,6 +158,20 @@ elpio delete hello
 
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
+
+## NATS dead-letter subject
+
+An `ElpioTask` with a `nats` broker consumes the JetStream subject named by
+`queue` and publishes messages that exhaust their retries to `<queue>.dead`. A
+stream must cover both subjects, and Elpio does not create it. For `queue: jobs`:
+
+```bash
+nats stream add JOBS --subjects "jobs,jobs.dead" --defaults
+```
+
+Without a stream on `<queue>.dead` the dead-letter publish fails. The message is
+not acked: NATS redelivers it every 30 seconds, the handler is called again, and
+the dispatcher logs an error until the publish succeeds.
 
 ## Development
 

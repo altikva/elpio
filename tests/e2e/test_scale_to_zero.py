@@ -9,8 +9,8 @@
 """End-to-end scale-to-zero test (Phase 0 exit criteria).
 
 Skipped unless ``ELPIO_E2E=1`` and a cluster with Knative + the Elpio operator is
-up (``task e2e-up`` provisions kind + Knative/KEDA; run the operator in-cluster
-or via ``task operator-run``). The flow this asserts end-to-end:
+up (``task e2e-up`` provisions kind + Knative/KEDA; run the operator with
+``task operator-run``, and no other one in the cluster). The flow this asserts end-to-end:
 
     deploy examples/hello.yaml
         -> ElpioService becomes Ready and a KnativeService exists

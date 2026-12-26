@@ -120,7 +120,7 @@ def external_secret(
             for d in es.data
         ]
     return {
-        "apiVersion": "external-secrets.io/v1beta1",
+        "apiVersion": "external-secrets.io/v1",
         "kind": "ExternalSecret",
         "metadata": {"name": es.name, "namespace": namespace, "labels": labels},
         "spec": spec,

@@ -1,4 +1,4 @@
-{{- if .Values.spero.enabled }}
+{{- if (.Values.spero).enabled }}
 {{- $speroNs := .Values.spero.namespace | default .Release.Namespace }}
 apiVersion: v1
 kind: ServiceAccount

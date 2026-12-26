@@ -28,7 +28,11 @@ PLURAL = "elpioservices"
 
 
 class ImageRef(BaseModel):
-    """A container image. Accepts a plain ``"repo:tag"`` string or an object."""
+    """A container image. Accepts a plain ``"repo:tag"`` string or an object.
+
+    The CRD only takes the object, so anything written to a cluster must use it.
+    An image pinned by digest is a ``repository`` holding ``name@sha256:...``.
+    """
 
     repository: str
     tag: Optional[str] = None
@@ -38,8 +42,12 @@ class ImageRef(BaseModel):
         if isinstance(value, ImageRef):
             return value
         if isinstance(value, str):
-            repo, _, tag = value.partition(":")
-            return cls(repository=repo, tag=tag or None)
+            if "@" in value:
+                return cls(repository=value)
+            path, slash, last = value.rpartition("/")
+            # Only the last segment can hold a tag; a colon before it is a port.
+            name, _, tag = last.partition(":")
+            return cls(repository=f"{path}{slash}{name}", tag=tag or None)
         return cls.model_validate(value)
 
     def __str__(self) -> str:
@@ -117,7 +125,7 @@ class ExternalSecretData(BaseModel):
 class ExternalSecret(BaseModel):
     """Sync a Secret from an external store (External Secrets Operator).
 
-    Renders an ``external-secrets.io/v1beta1`` ExternalSecret that the operator
+    Renders an ``external-secrets.io/v1`` ExternalSecret that the operator
     materializes into a Kubernetes Secret of name ``secretName`` (default: the
     ExternalSecret name), which env entries can then reference via ``valueFrom``
     / ``envFrom``.

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "elpio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turn any Kubernetes cluster into a private serverless platform (Cloud Run / Functions / Tasks)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,8 +30,10 @@ dependencies = [
 # The control-plane HTTP tiers (admission webhook + management API) and OIDC
 # auth. Kept out of the core so the operator image stays lean.
 server = ["fastapi>=0.110", "uvicorn>=0.27", "pyjwt>=2.8"]
-# The ElpioTask dispatcher worker image.
-dispatcher = ["redis>=5", "httpx>=0.27", "pika>=1.3", "nats-py>=2.6"]
+# The ElpioTask dispatcher worker image. pika is capped below 2.0 because 2.0
+# removes BlockingConnection, which the RabbitMQ adapter uses; the dispatcher
+# would fail at startup on a fresh install. Lift the cap only with that adapter.
+dispatcher = ["redis>=5", "httpx>=0.27", "pika>=1.3,<2", "nats-py>=2.6"]
 dev = [
   "pytest>=7.4",
   "ruff>=0.4,<0.16",
@@ -51,6 +53,11 @@ elpio = "elpio.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/elpio"]
+
+# What `elpio install` applies: the package is installed without the repository.
+[tool.hatch.build.targets.wheel.force-include]
+"deploy/crds" = "elpio/manifests/crds"
+"deploy/operator" = "elpio/manifests/operator"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
