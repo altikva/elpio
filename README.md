@@ -68,10 +68,14 @@ Knative for the highest Cloud Run parity, KEDA for a lighter footprint.
 Each `ElpioService` also supports:
 
 - **Env from secrets** — `env[].valueFrom` (Secret / ConfigMap keys), bulk `envFrom`, and
-  `externalSecrets` synced from an external store via the External Secrets Operator, so nothing
-  sensitive lives inline in the spec.
+  `externalSecrets` synced from an external store via the External Secrets Operator (0.16 or
+  later), so nothing sensitive lives inline in the spec. A running pod keeps the value it started
+  with: a changed secret is read by the next pod.
 - **Custom domains + automatic TLS** — set `ingress.host` (and `ingress.tls: true`) to get a
-  Knative `DomainMapping` plus a cert-manager `Certificate` for the host.
+  Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
+  `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
+  `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
+  `ClusterDomainClaim` for each host.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml
@@ -85,6 +89,20 @@ spec:
     - { revisionName: api-00002, percent: 80 }
     - { latestRevision: true, percent: 20 }
 ```
+
+## Versions
+
+Elpio drives tools that you install in the cluster. These are the versions its checks ran with;
+others may work and have not been tried.
+
+| Tool | Checked with | Known limit |
+|------|--------------|-------------|
+| Knative Serving | 1.15, 1.24 | |
+| KEDA | 2.15, 2.21 | |
+| KEDA HTTP add-on (`keda` engine) | 0.16.0 | older than 1.0, which is to remove `HTTPScaledObject` |
+| Tekton Pipelines | 1.18 | |
+| cert-manager | 1.22 | |
+| External Secrets Operator | 2.14, 3.0 | 0.16 or later |
 
 ## Observability
 
@@ -129,7 +147,8 @@ elpio install                      # applies the CRDs + operator
 elpio deploy -f hello.yaml         # the ElpioService shown above
 elpio services                     # list ElpioServices
 elpio status hello                 # readiness, conditions, URL
-elpio logs hello                   # stream the service's logs
+elpio logs hello                   # logs of its running pods: none before it is
+                                   # reconciled, or once scaled to zero
 elpio delete hello
 ```
 

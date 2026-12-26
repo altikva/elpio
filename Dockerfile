@@ -7,6 +7,7 @@ WORKDIR /app
 # Install deps first for layer caching.
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY deploy ./deploy
 RUN pip install --no-cache-dir '.[server]'
 
 # Non-root.

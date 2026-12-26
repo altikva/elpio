@@ -10,20 +10,36 @@ All notable changes to Elpio are documented here. Format loosely follows
 First release under the Apache License 2.0.
 
 ### Upgrading from 0.1.0
-- Apply the CRDs by hand: `kubectl apply -f deploy/crds`. Helm does not upgrade
-  the CRDs of an installed chart, and `ElpioService` and `ElpioTask` have new fields.
-- Upgrade the build pipeline with the operator (`kubectl apply -f deploy/tekton`,
-  or the Helm chart).
-- Scale the Redis dispatcher to zero while switching versions (see Fixed).
-- `ElpioFunction` did not work in 0.1.0: builds fail with the default builder, and
-  the service of a built function is refused. Use 0.2.0 for functions.
+Tried from the published 0.1.0 with a service, a Redis task, a tenant and a function,
+with the Helm chart, there and back: nothing was lost or recreated, and the service kept
+answering. The upgrade with `elpio install` was tried with a service.
+
+1. Stop the dispatcher of each Redis task, and wait for its pod to go. Messages wait in
+   the queue: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas=0`.
+2. Apply the CRDs by hand, from a clone: `kubectl apply -f deploy/crds`. Helm does not
+   upgrade the CRDs of an installed chart. `elpio install` applies them.
+3. Upgrade the operator: `helm upgrade`, or `elpio install` from the 0.2.0 package.
+4. If you applied the build pipeline yourself, apply it again in each namespace that has
+   it: `kubectl apply -f deploy/tekton`.
+5. In the tasks that set `dispatcherImage`, set it to the 0.2.0 image. The others use
+   `latest`: their next pod runs the new version, even before you upgrade the operator.
+6. Start the dispatchers: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas-`.
+
+`ElpioFunction` did not work in 0.1.0: builds fail with the default builder, and the
+service of a built function is refused. A function left in `BuildFailed` is built again
+when its spec changes. `elpio install` from the 0.1.0 package did not work either.
+
+To go back, stop the dispatchers, run `helm rollback`, set the 0.1.0 dispatcher image,
+and start them again. Leave the new CRDs in place.
 
 ### Known limits
-- Function builds are checked end to end on a kind cluster, with the Knative
-  engine. The git clone writing to a cloud provider's disk has not been tested.
-- The `Certificate` and `ExternalSecret` objects Elpio renders have not been tested
-  against cert-manager or the External Secrets Operator.
-- Upgrading an existing 0.1.0 installation to 0.2.0 has not been tested.
+- Function builds are checked end to end on kind clusters, with the Knative engine and
+  on volumes that belong to root. The disk of a cloud provider has not been tested.
+- The upgrade has not been tested with RabbitMQ or NATS tasks, nor with the KEDA engine.
+- A custom domain needs a right that Knative does not give by default, see the README.
+  Without it the domain does not answer, and the `ElpioService` is `Ready` all the same.
+- The KEDA engine uses `HTTPScaledObject`, which the KEDA HTTP add-on plans to remove in
+  its 1.0. Stay on an earlier version of the add-on.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and
@@ -38,7 +54,7 @@ First release under the Apache License 2.0.
   contributors sign through CLA Assistant on their first pull request.
 - `ElpioService`: custom domains with automatic TLS (Knative engine), traffic
   splitting across revisions, and environment from Secrets, ConfigMaps, `envFrom`
-  and External Secrets.
+  and External Secrets (External Secrets Operator 0.16 or later).
 - Operator observability: Prometheus metrics, Kubernetes Events, richer
   `status.conditions`.
 - `ElpioTask` dispatcher: broker credentials and TLS.
@@ -51,6 +67,12 @@ First release under the Apache License 2.0.
 - CI: e2e suite on a kind cluster, one cluster per serving engine.
 
 ### Fixed
+- `elpio install` works from the published package. The manifests were not in it,
+  so the command only worked from a clone. The operator it installs now has the
+  version of the package, where it was `latest`: running `elpio install` again
+  with a newer version upgrades the operator.
+- Helm chart: `helm upgrade --reuse-values` from 0.1.0 no longer fails on the
+  missing `spero` values.
 - `ElpioFunction`: the service of a built function is published. Its image was
   written as a string, which the `ElpioService` CRD refuses, so no function was
   ever served. If publishing fails for another reason, the function now says so in
