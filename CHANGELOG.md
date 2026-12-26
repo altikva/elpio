@@ -5,7 +5,7 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-25
+## [0.2.0] - 2026-12-26
 
 First release under the Apache License 2.0.
 
@@ -23,6 +23,7 @@ First release under the Apache License 2.0.
   engine. The git clone writing to a cloud provider's disk has not been tested.
 - The `Certificate` and `ExternalSecret` objects Elpio renders have not been tested
   against cert-manager or the External Secrets Operator.
+- Upgrading an existing 0.1.0 installation to 0.2.0 has not been tested.
 
 ### Changed
 - Relicensed under the Apache License 2.0 (`Apache-2.0`), replacing MIT for code and
