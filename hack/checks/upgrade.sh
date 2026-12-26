@@ -48,7 +48,7 @@ portless_received() { [ "$(redis GET received-portless | tr -dc '0-9')" = "$1" ]
 one_portless() { [ "$(kubectl get pods -n "$NS" -l app=portless -o jsonpath='{.items[*].spec.containers[0].image}')" = "ghcr.io/altikva/elpio-dispatcher:$VERSION" ]; }
 portless_state() { field elpiotask/portless "{.status.conditions[?(@.type==\"Ready\")].$1}"; }
 portless_is() { [ "$(portless_state reason)" = "$1" ]; }
-portless_told() { [[ "$(portless_state message)" == *"host:port"*"still reads the queue at its previous address"* ]]; }
+portless_told() { [[ "$(portless_state message)" == *"host:port"*"no change to this task is applied"*"still reads the queue at its previous address"* ]]; }
 UIDS='{range .items[*]}{.metadata.namespace}/{.kind}/{.metadata.name} {.metadata.uid}{"\n"}{end}'
 identities() {
   kubectl get elpiotenants -o jsonpath="$UIDS"
@@ -248,7 +248,7 @@ until_ok 180 "a change to the service goes through" answers hello / "Hello $VERS
 
 step "The task without a port, after the upgrade"
 until_ok 60 "it is refused" portless_is InvalidAddress
-until_ok 30 "its state says what to write, and that its dispatcher goes on" portless_told
+until_ok 30 "its state says what to write, that changes wait, and that its dispatcher goes on" portless_told
 redis RPUSH portless '{"portless": 2}' >/dev/null
 until_ok 180 "its dispatcher still handles a message" portless_received 2
 image='{.spec.template.spec.containers[0].image}'

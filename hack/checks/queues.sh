@@ -286,7 +286,7 @@ readdress() {
   kubectl patch elpiotask "$1" -n "$NS" --type merge -p "{\"spec\":{\"broker\":{\"address\":\"$2-open.$NS$3\"}}}"
 }
 runs_on() { is "deploy/$1" '{.spec.template.spec.containers[0].env[?(@.name=="ELPIO_BROKER_ADDRESS")].value}' "$2"; }
-told_kept() { [[ "$(field "elpiotask/$1" '{.status.conditions[?(@.type=="Ready")].message}')" == *"still reads the queue at its previous address"* ]]; }
+told_kept() { [[ "$(field "elpiotask/$1" '{.status.conditions[?(@.type=="Ready")].message}')" == *"no change to this task is applied"*"still reads the queue at its previous address"* ]]; }
 for kind in $KINDS; do
   readdress "path-$kind" "$kind" ":$(port "$kind" open)/other"
   readdress "portless-$kind" "$kind" ""
