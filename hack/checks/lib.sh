@@ -169,8 +169,8 @@ diagnose() {
   trap - ERR
   echo "::group::objects"
   kubectl get nodes,elpiotenants -o wide
-  kubectl get esvc,efn,elpiotasks,pvc,pods -n "$NS" -o wide
-  for pod in ksvc domainmapping certificate externalsecret scaledobject pipelinerun; do
+  kubectl get esvc,efn,elpiotasks,pvc,deploy,hpa,pods -n "$NS" -o wide
+  for pod in ksvc domainmapping certificate externalsecret scaledobject httpscaledobject pipelinerun; do
     kubectl get "$pod" -n "$NS" -o wide
     kubectl describe "$pod" -n "$NS"
   done
@@ -181,6 +181,11 @@ diagnose() {
   kubectl get pods -n elpio-system -o wide
   kubectl logs -n elpio-system deploy/elpio-operator --tail=300
   kubectl logs -n elpio-system deploy/elpio-webhook --tail=50
+  echo "::endgroup::"
+  echo "::group::KEDA"
+  kubectl get pods -n keda -o wide
+  kubectl logs -n keda deploy/keda-operator --tail=80
+  kubectl logs -n keda -l app.kubernetes.io/component=interceptor --all-containers --tail=80
   echo "::endgroup::"
   echo "::group::dispatchers"
   kubectl logs -n "$NS" -l elpio.io/task --all-containers --prefix --tail=40
