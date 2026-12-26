@@ -40,7 +40,7 @@ and start them again. Leave the new CRDs in place.
 ### Breaking changes
 - A resource whose object already exists, and was made by someone else, is refused with
   the reason `NameTaken`. 0.1.0 replaced that object. Give the resource another name, or
-  remove or rename the object yourself.
+  remove the object yourself.
 - An `ElpioTenant` is refused in the same way when its namespace already exists. Choose
   another namespace, free that one yourself, or hand it over with two labels, see
   "Tenants and existing namespaces" in the README.
