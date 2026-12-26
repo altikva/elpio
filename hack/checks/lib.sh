@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
+# __creation__ = 2026-12-26
+# __author__ = "jndjama (Joy Ndjama)"
+# __copyright__ = "Copyright 2026 ALTIKVA."
+# __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
+# -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
+# Description: Shared by the release checks: throwaway kind cluster, add-ons,
+#              Elpio images of the checked-out product, requests from a pod.
+# shellcheck shell=bash
+set -euo pipefail
+
+: "${PRODUCT_DIR:?set PRODUCT_DIR to the checkout of the code under test}"
+PRODUCT_DIR=$(cd "$PRODUCT_DIR" && pwd)
+CLUSTER="${CLUSTER:-elpio-checks}"
+TEKTON_VERSION="${TEKTON_VERSION:-v1.18.2}"
+CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"
+NS=demo
+WORK=$(mktemp -d)
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$PRODUCT_DIR/pyproject.toml" | head -1)
+
+step() { echo; echo "=== $*"; }
+note() { echo "::notice::$*"; }
+fail() { echo "::error::$*"; exit 1; }
+
+# until_ok <seconds> <what> <command...>
+until_ok() {
+  local limit=$1 what=$2 end
+  shift 2
+  end=$((SECONDS + limit))
+  until "$@" >/dev/null 2>&1; do
+    [ "$SECONDS" -lt "$end" ] || fail "$what: not within ${limit}s"
+    sleep 3
+  done
+  echo "ok: $what"
+}
+
+# field <kind/name> <jsonpath> [namespace]
+field() { kubectl get "$1" -n "${3:-$NS}" -o jsonpath="$2" 2>/dev/null || true; }
+is() { [ "$(field "$1" "$2")" = "$3" ]; }
+
+create_cluster() {
+  local config=$1 try
+  for try in 1 2 3; do
+    kind delete cluster --name "$CLUSTER" >/dev/null 2>&1 || true
+    if kind create cluster --name "$CLUSTER" --config "$config" --wait 180s; then
+      kubectl create namespace "$NS"
+      return 0
+    fi
+    echo "cluster attempt $try failed"
+    sleep 20
+  done
+  fail "the kind cluster did not come up"
+}
+
+# A registry over plain HTTP that both the pods and the nodes reach.
+local_registry() {
+  docker rm -f checks-registry >/dev/null 2>&1 || true
+  docker run -d --name checks-registry --network kind registry:3 >/dev/null
+  REG="$(docker inspect -f '{{.NetworkSettings.Networks.kind.IPAddress}}' checks-registry):5000"
+  local node
+  for node in $(kind get nodes --name "$CLUSTER"); do
+    docker exec "$node" mkdir -p "/etc/containerd/certs.d/$REG"
+    echo "[host.\"http://$REG\"]" | docker exec -i "$node" cp /dev/stdin "/etc/containerd/certs.d/$REG/hosts.toml"
+  done
+}
+
+install_serving() {
+  bash "$PRODUCT_DIR/hack/install-knative.sh"
+  kubectl wait --for=condition=Available deployment --all -n keda --timeout=5m
+}
+
+install_tekton() {
+  kubectl apply -f "https://github.com/tektoncd/pipeline/releases/download/$TEKTON_VERSION/release.yaml" >/dev/null
+  kubectl wait --for=condition=Available deployment --all -n tekton-pipelines --timeout=5m
+  kubectl wait --for=condition=Available deployment --all -n tekton-pipelines-resolvers --timeout=5m
+}
+
+install_cert_manager() {
+  helm upgrade --install cert-manager cert-manager --repo https://charts.jetstack.io \
+    --version "$CERT_MANAGER_VERSION" -n cert-manager --create-namespace \
+    --set crds.enabled=true --wait --timeout 5m >/dev/null
+}
+
+# The images carry the name and tag of the release, so the chart under test
+# runs with its own defaults and nothing is pulled in their place.
+load_product_images() {
+  local suffix file
+  for suffix in "" "-dispatcher"; do
+    file="$PRODUCT_DIR/Dockerfile${suffix/-/.}"
+    docker build -q -t "ghcr.io/altikva/elpio$suffix:$VERSION" -f "$file" "$PRODUCT_DIR"
+    kind load docker-image "ghcr.io/altikva/elpio$suffix:$VERSION" --name "$CLUSTER"
+  done
+}
+
+start_client() {
+  kubectl run client -n "$NS" --image=curlimages/curl:8.11.1 --restart=Never --command -- sleep infinity
+  kubectl wait pod/client -n "$NS" --for=condition=Ready --timeout=3m
+}
+ask() { kubectl exec -n "$NS" client -- curl -sS -m 90 "$@"; }
+answers() { ask "http://$1.$NS.svc.cluster.local$2" | grep -q "$3"; }
+
+diagnose() {
+  local code=$? pod
+  [ "$code" -ne 0 ] || return 0
+  set +e
+  echo "::group::objects"
+  kubectl get nodes,elpiotenants -o wide
+  kubectl get esvc,efn,elpiotasks,pvc,pods -n "$NS" -o wide
+  for pod in ksvc domainmapping certificate externalsecret scaledobject pipelinerun; do
+    kubectl get "$pod" -n "$NS" -o wide
+    kubectl describe "$pod" -n "$NS"
+  done
+  kubectl describe esvc,efn,elpiotasks -n "$NS"
+  kubectl get events -n "$NS" --sort-by=.lastTimestamp | tail -60
+  echo "::endgroup::"
+  echo "::group::Elpio"
+  kubectl get pods -n elpio-system -o wide
+  kubectl logs -n elpio-system deploy/elpio-operator --tail=300
+  kubectl logs -n elpio-system deploy/elpio-webhook --tail=50
+  echo "::endgroup::"
+  echo "::group::build pods"
+  for pod in $(kubectl get pods -n "$NS" -l tekton.dev/pipelineRun -o name); do
+    echo "--- $pod"
+    kubectl logs -n "$NS" "$pod" --all-containers --tail=80
+  done
+  echo "::endgroup::"
+  return "$code"
+}
+trap diagnose EXIT
