@@ -32,7 +32,15 @@ from elpio.engines.base import ServingEngine, get_engine
 from elpio.k8s import get_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
-from elpio.operator.common import apply_all, child_ready, owner_reference
+from elpio.operator.common import (
+    NAME_TAKEN,
+    NameTaken,
+    apply_all,
+    child_ready,
+    owner_reference,
+    ready_reason,
+    refuse,
+)
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -93,6 +101,9 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
         patch.status["conditions"] = _readiness_conditions(status, ready, engine.name)
+    except NameTaken as exc:
+        metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
+        raise refuse(exc, status, patch, body) from exc
     except Exception as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
         kopf.warn(body, reason="ReconcileFailed", message=f"reconcile failed: {exc}")
@@ -111,6 +122,9 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
 def settle_service(spec, status, name, namespace, patch, logger, body, **_):
     """Re-check the rendered child and converge ``Ready`` as it comes up."""
+    if ready_reason(status) == NAME_TAKEN:
+        # The child of that name is not ours: only reconcile can lift this.
+        return
     parsed = ElpioServiceSpec.from_cr(dict(spec))
     engine = get_engine()
     api_version, kind = _primary_child_ref(engine, parsed)

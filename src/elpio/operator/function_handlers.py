@@ -28,7 +28,6 @@ from elpio.function import (
     superseded_builds,
 )
 from elpio.k8s import (
-    apply_object,
     delete_object,
     error_message,
     get_object,
@@ -36,7 +35,7 @@ from elpio.k8s import (
     merge_object,
 )
 from elpio.models.function import GROUP, PLURAL, VERSION, FunctionSpec
-from elpio.operator.common import owner_reference
+from elpio.operator.common import apply_owned, owner_reference
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -151,7 +150,7 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
     run = render_pipeline_run(name, namespace, parsed, owner=owner, generation=generation)
     run_name = run["metadata"]["name"]
 
-    apply_object(run)
+    apply_owned(run)
     logger.info("started build %s for function %s/%s", run_name, namespace, name)
     kopf.event(body, type="Normal", reason="BuildStarted", message=f"building image {parsed.image}")
     _tidy_builds(name, namespace, meta["uid"], run_name, generation, logger)
@@ -203,7 +202,7 @@ def settle_function(spec, status, meta, name, namespace, patch, logger, body, **
                 parsed.image,
             )
         try:
-            apply_object(render_service(name, namespace, parsed, owner=owner, digest=digest))
+            apply_owned(render_service(name, namespace, parsed, owner=owner, digest=digest))
         except Exception as exc:
             _publish_failed(status, patch, body, logger, f"{namespace}/{name}", exc)
             return

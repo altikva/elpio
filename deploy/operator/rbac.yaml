@@ -59,10 +59,10 @@ rules:
   - apiGroups: ["keda.sh"]
     resources: ["scaledobjects"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Applied for a task whose broker has its own CA, never read back
+  # Applied for a task whose broker has its own CA
   - apiGroups: ["keda.sh"]
     resources: ["triggerauthentications"]
-    verbs: ["create", "patch"]
+    verbs: ["get", "create", "patch"]
   - apiGroups: ["http.keda.sh"]
     resources: ["httpscaledobjects"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

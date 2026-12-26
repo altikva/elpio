@@ -110,7 +110,9 @@ The operator emits Kubernetes **Events** on reconcile transitions and, when `ELP
 exposes **Prometheus** metrics on `:9095` (`ELPIO_METRICS_PORT` to change it):
 `elpio_reconcile_total{kind,result}`, `elpio_reconcile_duration_seconds`, and
 `elpio_services_ready`. An `ElpioService` only reports `Ready` once its rendered child (Knative
-Service or KEDA `ScaledObject`) is itself Ready. Because every CR exposes `status.conditions`, you
+Service or KEDA `ScaledObject`) is itself Ready. An object that already
+exists under the name a CR needs, and that the CR did not make, is left as it is: the CR reports
+`NameTaken` with the name of the object. Because every CR exposes `status.conditions`, you
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
