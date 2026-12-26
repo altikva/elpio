@@ -104,6 +104,7 @@ diagnose() {
   local code=$? pod
   [ "$code" -ne 0 ] || return 0
   set +e
+  trap - ERR
   echo "::group::objects"
   kubectl get nodes,elpiotenants -o wide
   kubectl get esvc,efn,elpiotasks,pvc,pods -n "$NS" -o wide
@@ -129,5 +130,6 @@ diagnose() {
 }
 trap diagnose EXIT
 # A command that stops the script without a word of its own is named.
+stopped() { echo "::error::$(basename "${BASH_SOURCE[1]}") line $1: ${2%%$'\n'*}"; }
 set -E
-trap 'echo "::error::$(basename "${BASH_SOURCE[0]}") line $LINENO: ${BASH_COMMAND%%$'"'\\n'"'*}"' ERR
+trap 'stopped "$LINENO" "$BASH_COMMAND"' ERR
