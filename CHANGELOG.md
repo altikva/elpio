@@ -6,6 +6,18 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `ElpioTask`: a task on RabbitMQ or NATS that rests at zero, the default, starts when
+  a message waits. KEDA was given the address of the dispatcher, where it needs a URL
+  for RabbitMQ and the HTTP monitoring endpoint for NATS, so no dispatcher ever
+  started. New optional fields for NATS: `broker.monitoringAddress`, `broker.stream`
+  and `broker.account`.
+- `ElpioTask`: broker credentials and TLS reach the dispatcher and KEDA.
+  `broker.auth.secretName` and `broker.tls.caSecretName` name the Secrets, in the
+  namespace of the task. The `*Env` fields named variables that nothing set.
+- `ElpioTask` is `Ready` when its Secrets are complete, KEDA can watch the queue of a
+  task that rests at zero, and the dispatcher stays up. It used to be `Ready` as soon
+  as its objects were applied. The condition says what is missing.
+- `ElpioTask`: the operator has a new right, on the `triggerauthentications` of KEDA.
 - `elpio install` works from the published package. The manifests were not in it,
   so the command only worked from a clone. The operator it installs now has the
   version of the package, where it was `latest`: running `elpio install` again

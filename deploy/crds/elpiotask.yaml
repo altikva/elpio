@@ -47,17 +47,42 @@ spec:
                       type: string
                       enum: [nats, redis, rabbitmq]
                       default: nats
-                    address: { type: string }
+                    address:
+                      type: string
+                      description: >-
+                        host:port of the broker, as clients reach it. No scheme
+                        for RabbitMQ and Redis.
+                    monitoringAddress:
+                      type: string
+                      description: >-
+                        NATS only: host:port of the HTTP monitoring endpoint, that
+                        KEDA reads. Defaults to port 8222 of the host in address.
+                    account:
+                      type: string
+                      description: >-
+                        NATS only: the account of the stream. Defaults to $G, the
+                        account of a server that does not configure any.
+                    stream:
+                      type: string
+                      description: >-
+                        NATS only: the stream that covers the queue. Defaults to
+                        the name of the queue.
                     tls:
                       type: object
                       description: TLS settings for the broker connection.
                       properties:
                         enabled: { type: boolean, default: false }
+                        caSecretName:
+                          type: string
+                          description: >-
+                            Secret of the task's namespace whose ca.crt key holds
+                            the PEM CA bundle to trust. Without it, the public CAs
+                            are.
                         caCert:
                           type: string
                           description: >-
-                            Path to a PEM CA bundle mounted into the dispatcher
-                            pod (for example from a Secret).
+                            Path of a PEM CA bundle already in the dispatcher
+                            image. Ignored when caSecretName is set.
                         insecureSkipVerify:
                           type: boolean
                           default: false
@@ -67,22 +92,25 @@ spec:
                     auth:
                       type: object
                       description: >-
-                        Broker credentials. Sourced from the environment, never
-                        inline plaintext. The *Env fields name an env var the
-                        dispatcher pod gets from a Secret; passwords are env-only.
+                        Broker credentials, read from a Secret. Each *Env field
+                        names a key of that Secret, and the env var of the same
+                        name the dispatcher gets it in. There is no field for a
+                        password in clear.
                       properties:
+                        secretName:
+                          type: string
+                          description: Secret of the task's namespace that holds the keys below.
                         username: { type: string }
                         usernameEnv:
                           type: string
-                          description: Env var name holding the username.
+                          description: Key of the Secret that holds the username.
                         passwordEnv:
                           type: string
-                          description: >-
-                            Env var name holding the password (fed from a Secret).
+                          description: Key of the Secret that holds the password.
                         token: { type: string }
                         tokenEnv:
                           type: string
-                          description: Env var name holding an auth token (NATS).
+                          description: Key of the Secret that holds an auth token (NATS).
                 queue:
                   type: string
                   description: >-

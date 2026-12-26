@@ -57,7 +57,7 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   # KEDA (alternative engine)
   - apiGroups: ["keda.sh"]
-    resources: ["scaledobjects"]
+    resources: ["scaledobjects", "triggerauthentications"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["http.keda.sh"]
     resources: ["httpscaledobjects"]

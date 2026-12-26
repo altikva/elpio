@@ -6,8 +6,10 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the task render.
 
+import pytest
+
 from elpio.models.task import TaskSpec
-from elpio.task import render_task
+from elpio.task import render_task, secret_keys
 
 REDIS = TaskSpec.from_cr(
     {
@@ -50,7 +52,7 @@ def test_redis_trigger_shape():
 
 def test_nats_is_the_default_trigger():
     spec = TaskSpec.from_cr(
-        {"broker": {"type": "nats", "address": "nats.infra:8222"}, "queue": "jobs", "handlerService": "worker"}
+        {"broker": {"type": "nats", "address": "nats.infra:4222"}, "queue": "jobs", "handlerService": "worker"}
     )
     trig = _by_kind(render_task("jobs", "demo", spec))["ScaledObject"][0]["spec"]["triggers"][0]
     assert trig["type"] == "nats-jetstream"
@@ -111,3 +113,149 @@ def test_no_broker_auth_emits_no_auth_env():
     names = {e["name"] for e in dep["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert not any(n.startswith("ELPIO_BROKER_USERNAME") for n in names)
     assert "ELPIO_BROKER_TLS" not in names
+
+
+def _task(broker, **spec):
+    return TaskSpec.from_cr({"broker": broker, "queue": "jobs", "handlerService": "worker", **spec})
+
+
+def _rendered(broker, **spec):
+    by = _by_kind(render_task("jobs", "demo", _task(broker, **spec)))
+    pod = by["Deployment"][0]["spec"]["template"]["spec"]
+    env = {e["name"]: e.get("value", e.get("valueFrom")) for e in pod["containers"][0]["env"]}
+    return by, pod, env, by["ScaledObject"][0]["spec"]["triggers"][0]
+
+
+@pytest.mark.parametrize(
+    "broker, expected",
+    [
+        ({"address": "nats.infra:4222"}, {"natsServerMonitoringEndpoint": "nats.infra:8222"}),
+        ({"address": "nats:4222"}, {"natsServerMonitoringEndpoint": "nats.demo:8222"}),
+        (
+            {"address": "tls://user@a.infra:4222,tls://b.infra:4222"},
+            {"natsServerMonitoringEndpoint": "a.infra:8222"},
+        ),
+        (
+            {"address": "nats.infra:4222", "monitoringAddress": "https://mon.infra:443"},
+            {"natsServerMonitoringEndpoint": "mon.infra:443", "useHttps": "true"},
+        ),
+        (
+            {"address": "nats.infra:4222", "stream": "JOBS", "account": "APP"},
+            {"natsServerMonitoringEndpoint": "nats.infra:8222", "stream": "JOBS", "account": "APP"},
+        ),
+    ],
+)
+def test_nats_trigger_reads_the_monitoring_port(broker, expected):
+    trigger = _rendered({"type": "nats", **broker})[3]
+    assert trigger["metadata"] == {
+        "account": "$G",
+        "stream": "jobs",
+        "consumer": "jobs-workers",
+        "lagThreshold": "5",
+        **expected,
+    }
+    assert "authenticationRef" not in trigger
+
+
+@pytest.mark.parametrize(
+    "broker, host",
+    [
+        ({}, "amqp://guest:guest@rabbitmq.demo:5672"),
+        ({"auth": {"username": "a/b"}}, "amqp://a%2Fb:@rabbitmq.demo:5672"),
+        (
+            {"auth": {"secretName": "mq", "usernameEnv": "USER", "passwordEnv": "PASS"}},
+            "amqp://$(USER):$(PASS)@rabbitmq.demo:5672",
+        ),
+        ({"tls": {"enabled": True}}, "amqps://guest:guest@rabbitmq.demo:5672"),
+    ],
+)
+def test_rabbitmq_trigger_gets_a_connection_string(broker, host):
+    _, pod, env, trigger = _rendered({"type": "rabbitmq", "address": "rabbitmq:5672", **broker})
+    assert trigger["metadata"] == {
+        "hostFromEnv": "ELPIO_KEDA_RABBITMQ_HOST",
+        "queueName": "jobs",
+        "mode": "QueueLength",
+        "value": "5",
+    }
+    assert env["ELPIO_KEDA_RABBITMQ_HOST"] == host
+    # The dispatcher itself keeps the address as written.
+    assert env["ELPIO_BROKER_ADDRESS"] == "rabbitmq:5672"
+    names = [e["name"] for e in pod["containers"][0]["env"]]
+    for referenced in {"USER", "PASS"} & set(names):
+        assert names.index(referenced) < names.index("ELPIO_KEDA_RABBITMQ_HOST")
+
+
+@pytest.mark.parametrize("kind", ["redis", "rabbitmq", "nats"])
+def test_credentials_reach_the_dispatcher_by_reference(kind):
+    auth = {"secretName": "mq", "usernameEnv": "USER", "passwordEnv": "PASS"}
+    _, _, env, trigger = _rendered({"type": kind, "address": "broker.infra:1", "auth": auth})
+    assert env["USER"] == {"secretKeyRef": {"name": "mq", "key": "USER"}}
+    assert env["PASS"] == {"secretKeyRef": {"name": "mq", "key": "PASS"}}
+    assert env["ELPIO_BROKER_USERNAME_ENV"] == "USER"
+    assert env["ELPIO_BROKER_PASSWORD_ENV"] == "PASS"
+    if kind == "redis":
+        assert trigger["metadata"]["usernameFromEnv"] == "USER"
+        assert trigger["metadata"]["passwordFromEnv"] == "PASS"
+
+
+def test_redis_inline_username_reaches_keda():
+    trigger = _rendered({"type": "redis", "address": "r.infra:1", "auth": {"username": "app"}})[3]
+    assert trigger["metadata"]["usernameFromEnv"] == "ELPIO_BROKER_USERNAME"
+
+
+@pytest.mark.parametrize("kind", ["redis", "rabbitmq"])
+def test_ca_secret_is_mounted_and_given_to_keda(kind):
+    tls = {"enabled": True, "caSecretName": "mq-ca", "caCert": "/ignored.pem"}
+    by, pod, env, trigger = _rendered({"type": kind, "address": "broker.infra:1", "tls": tls})
+    assert env["ELPIO_BROKER_TLS_CA"] == "/etc/elpio/broker-ca/ca.crt"
+    assert "ELPIO_BROKER_TLS_INSECURE" not in env
+    assert pod["volumes"][0]["secret"] == {
+        "secretName": "mq-ca",
+        "items": [{"key": "ca.crt", "path": "ca.crt"}],
+    }
+    assert pod["containers"][0]["volumeMounts"][0]["mountPath"] == "/etc/elpio/broker-ca"
+    assert trigger["authenticationRef"] == {"name": "jobs"}
+    assert "enableTLS" not in trigger["metadata"]
+    assert "unsafeSsl" not in trigger["metadata"]
+    assert env["ELPIO_KEDA_TLS"] == "enable"
+    assert by["TriggerAuthentication"][0]["spec"] == {
+        "env": [{"parameter": "tls", "name": "ELPIO_KEDA_TLS"}],
+        "secretTargetRef": [{"parameter": "ca", "name": "mq-ca", "key": "ca.crt"}],
+    }
+
+
+def test_redis_tls_with_public_cas_needs_no_trigger_authentication():
+    by, _, _, trigger = _rendered({"type": "redis", "address": "r.infra:1", "tls": {"enabled": True}})
+    assert trigger["metadata"]["enableTLS"] == "true"
+    assert "unsafeSsl" not in trigger["metadata"]
+    assert "TriggerAuthentication" not in by
+
+
+@pytest.mark.parametrize("kind", ["redis", "rabbitmq"])
+def test_insecure_tls_is_only_on_when_asked(kind):
+    tls = {"enabled": True, "insecureSkipVerify": True}
+    by, _, env, trigger = _rendered({"type": kind, "address": "broker.infra:1", "tls": tls})
+    assert env["ELPIO_BROKER_TLS_INSECURE"] == "true"
+    assert trigger["metadata"]["unsafeSsl"] == "true"
+    assert ("TriggerAuthentication" in by) is (kind == "rabbitmq")
+
+
+def test_a_ca_secret_without_tls_is_not_mounted():
+    by, pod, _, _ = _rendered(
+        {"type": "redis", "address": "r.infra:1", "tls": {"caSecretName": "mq-ca"}}
+    )
+    assert "volumes" not in pod
+    assert "TriggerAuthentication" not in by
+
+
+def test_secret_keys_lists_what_the_task_reads():
+    spec = _task(
+        {
+            "type": "rabbitmq",
+            "address": "r:1",
+            "auth": {"secretName": "mq", "usernameEnv": "USER", "passwordEnv": "PASS"},
+            "tls": {"enabled": True, "caSecretName": "mq"},
+        }
+    )
+    assert secret_keys(spec) == {"mq": ["USER", "PASS", "ca.crt"]}
+    assert secret_keys(REDIS) == {}
