@@ -9,7 +9,7 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 export KNATIVE_VERSION="${KNATIVE_VERSION:-v1.24.0}" KEDA_VERSION="${KEDA_VERSION:-2.21.2}"
-KEDA_HTTP_VERSION="${KEDA_HTTP_VERSION:-0.16.1}"
+KEDA_HTTP_VERSION="${KEDA_HTTP_VERSION:-0.16.0}"
 
 step "Cluster, Knative $KNATIVE_VERSION, KEDA $KEDA_VERSION, HTTP add-on $KEDA_HTTP_VERSION"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
