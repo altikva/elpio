@@ -19,7 +19,9 @@ spec:
       serviceAccountName: elpio-operator
       containers:
         - name: operator
-          image: ghcr.io/altikva/elpio:latest
+          # The version of this checkout, never "latest": applying the manifests of
+          # another version must change the Deployment, or the old operator stays.
+          image: ghcr.io/altikva/elpio:0.1.0
           imagePullPolicy: IfNotPresent
           command: ["elpio", "operator"]
           env:
