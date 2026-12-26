@@ -26,9 +26,11 @@ from elpio.banner import render_banner, render_landing
 from elpio.version import __version__
 
 
-def _repo_deploy_dir() -> Path:
-    """Locate the bundled ``deploy/`` dir when running from a source checkout."""
-    return Path(__file__).resolve().parents[2] / "deploy"
+def _deploy_dir() -> Path:
+    """The manifests shipped in the package, or ``deploy/`` in a source checkout."""
+    package = Path(__file__).resolve().parent
+    bundled = package / "manifests"
+    return bundled if bundled.is_dir() else package.parents[1] / "deploy"
 
 
 def _kubectl(*args: str) -> None:
@@ -71,11 +73,11 @@ def version() -> None:
     "--manifests",
     type=click.Path(exists=True, file_okay=False),
     default=None,
-    help="Path to the deploy/ dir (defaults to the source checkout).",
+    help="Path to the deploy/ dir (defaults to the manifests of this version).",
 )
 def install(manifests: str | None) -> None:
     """Install Elpio CRDs + operator into the current kube-context."""
-    deploy = Path(manifests) if manifests else _repo_deploy_dir()
+    deploy = Path(manifests) if manifests else _deploy_dir()
     _kubectl("apply", "-f", str(deploy / "crds"))
     # The operator Deployment is namespaced in elpio-system, which rbac.yaml
     # creates. `kubectl apply -f <dir>` orders files alphabetically, so the

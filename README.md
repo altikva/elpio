@@ -90,6 +90,20 @@ spec:
     - { latestRevision: true, percent: 20 }
 ```
 
+## Versions
+
+Elpio drives tools that you install in the cluster. These are the versions its checks ran with;
+others may work and have not been tried.
+
+| Tool | Checked with | Known limit |
+|------|--------------|-------------|
+| Knative Serving | 1.15, 1.24 | |
+| KEDA | 2.15, 2.21 | |
+| KEDA HTTP add-on (`keda` engine) | 0.16.0 | older than 1.0, which is to remove `HTTPScaledObject` |
+| Tekton Pipelines | 1.18 | |
+| cert-manager | 1.22 | |
+| External Secrets Operator | 2.14, 3.0 | 0.16 or later |
+
 ## Observability
 
 The operator emits Kubernetes **Events** on reconcile transitions and, when `ELPIO_METRICS=1`,

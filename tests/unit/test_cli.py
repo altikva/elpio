@@ -6,6 +6,9 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the cli.
 
+from pathlib import Path
+
+import yaml
 from click.testing import CliRunner
 
 from elpio.banner import render_banner, render_landing
@@ -91,6 +94,21 @@ def test_install_applies_namespace_rbac_before_the_operator(monkeypatch):
     targets = [os.path.basename(a[a.index("-f") + 1].rstrip("/")) for a in calls if "-f" in a]
     # CRDs, then the namespace+RBAC, then the operator Deployment dir.
     assert targets == ["crds", "rbac.yaml", "operator"]
+
+
+def test_the_package_ships_what_install_applies():
+    root = Path(__file__).resolve().parents[2]
+    build = (root / "pyproject.toml").read_text()
+    for folder in ("crds", "operator"):
+        assert f'"deploy/{folder}" = "elpio/manifests/{folder}"' in build
+        assert list((root / "deploy" / folder).glob("*.yaml"))
+
+
+def test_the_manifests_run_the_operator_of_this_version():
+    root = Path(__file__).resolve().parents[2]
+    deployment = yaml.safe_load((root / "deploy/operator/deployment.yaml").read_text())
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert container["image"] == f"ghcr.io/altikva/elpio:{__version__}"
 
 
 def _record_kubectl(monkeypatch):

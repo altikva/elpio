@@ -6,6 +6,12 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `elpio install` works from the published package. The manifests were not in it,
+  so the command only worked from a clone. The operator it installs now has the
+  version of the package, where it was `latest`: running `elpio install` again
+  with a newer version upgrades the operator.
+- Helm chart: `helm upgrade --reuse-values` from 0.1.0 no longer fails on the
+  missing `spero` values.
 - `ElpioService`: `externalSecrets` is written as `external-secrets.io/v1`. The
   `v1beta1` it used is no longer served since External Secrets Operator 0.17, so
   the secret was never created there. External Secrets Operator 0.16 or later is

@@ -54,6 +54,11 @@ elpio = "elpio.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/elpio"]
 
+# What `elpio install` applies: the package is installed without the repository.
+[tool.hatch.build.targets.wheel.force-include]
+"deploy/crds" = "elpio/manifests/crds"
+"deploy/operator" = "elpio/manifests/operator"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = [
