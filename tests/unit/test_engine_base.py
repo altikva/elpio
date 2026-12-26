@@ -182,7 +182,7 @@ def test_container_env_from_config_map():
 def test_external_secret_minimal_defaults_target_to_its_name():
     es = ExternalSecret(name="db", storeRef="gcp")
     out = base.external_secret(es, "team-a", {"app": "web"})
-    assert out["apiVersion"] == "external-secrets.io/v1beta1"
+    assert out["apiVersion"] == "external-secrets.io/v1"
     assert out["kind"] == "ExternalSecret"
     assert out["metadata"] == {"name": "db", "namespace": "team-a", "labels": {"app": "web"}}
     assert out["spec"]["secretStoreRef"] == {"name": "gcp", "kind": "SecretStore"}

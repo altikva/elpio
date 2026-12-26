@@ -68,10 +68,14 @@ Knative for the highest Cloud Run parity, KEDA for a lighter footprint.
 Each `ElpioService` also supports:
 
 - **Env from secrets** — `env[].valueFrom` (Secret / ConfigMap keys), bulk `envFrom`, and
-  `externalSecrets` synced from an external store via the External Secrets Operator, so nothing
-  sensitive lives inline in the spec.
+  `externalSecrets` synced from an external store via the External Secrets Operator (0.16 or
+  later), so nothing sensitive lives inline in the spec. A running pod keeps the value it started
+  with: a changed secret is read by the next pod.
 - **Custom domains + automatic TLS** — set `ingress.host` (and `ingress.tls: true`) to get a
-  Knative `DomainMapping` plus a cert-manager `Certificate` for the host.
+  Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
+  `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
+  `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
+  `ClusterDomainClaim` for each host.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml

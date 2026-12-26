@@ -6,6 +6,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `ElpioService`: `externalSecrets` is written as `external-secrets.io/v1`. The
+  `v1beta1` it used is no longer served since External Secrets Operator 0.17, so
+  the secret was never created there. External Secrets Operator 0.16 or later is
+  now required.
 - `ElpioFunction`: the service of a built function is published. Its image was
   written as a string, which the `ElpioService` CRD refuses, so no function was
   ever served. If publishing fails for another reason, the function now says so in

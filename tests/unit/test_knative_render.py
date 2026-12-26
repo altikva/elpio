@@ -291,7 +291,7 @@ def test_external_secret_rendered_as_sibling_object():
     es = [o for o in objs if o["kind"] == "ExternalSecret"]
     assert len(es) == 1
     es = es[0]
-    assert es["apiVersion"] == "external-secrets.io/v1beta1"
+    assert es["apiVersion"] == "external-secrets.io/v1"
     assert es["spec"]["secretStoreRef"] == {"name": "vault", "kind": "ClusterSecretStore"}
     assert es["spec"]["target"]["name"] == "db-creds"  # defaults to ExternalSecret name
     assert es["spec"]["data"][0] == {

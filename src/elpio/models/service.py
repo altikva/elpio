@@ -125,7 +125,7 @@ class ExternalSecretData(BaseModel):
 class ExternalSecret(BaseModel):
     """Sync a Secret from an external store (External Secrets Operator).
 
-    Renders an ``external-secrets.io/v1beta1`` ExternalSecret that the operator
+    Renders an ``external-secrets.io/v1`` ExternalSecret that the operator
     materializes into a Kubernetes Secret of name ``secretName`` (default: the
     ExternalSecret name), which env entries can then reference via ``valueFrom``
     / ``envFrom``.
