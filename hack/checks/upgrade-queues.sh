@@ -15,7 +15,7 @@ KEDA_HTTP_VERSION="${KEDA_HTTP_VERSION:-0.16.0}"
 PROXY=http://keda-add-ons-http-interceptor-proxy.keda:8080
 
 # queues <publish|dead|setup> <rabbit|nats> <queue> [id...]
-queues() { kubectl exec -i -n "$NS" tools -- python - "$@" <"$WORK/queues.py"; }
+queues() { from_tools "$WORK/queues.py" "$@"; }
 # What the handler received under a prefix: "<distinct> <total>".
 received() { ask "http://counter.$NS.svc.cluster.local/$1"; }
 got() { [ "$(received "$1" | cut -d' ' -f1)" = "$2" ]; }
