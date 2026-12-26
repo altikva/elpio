@@ -19,7 +19,7 @@ All notable changes to Elpio are documented here. Format loosely follows
   as its objects were applied. The condition says what is missing.
 - NATS dispatcher: it exits after five seconds without a first connection, where it
   tried for two minutes a server that refuses its password.
-- `ElpioTask`: the operator has a new right, on the `triggerauthentications` of KEDA.
+- Operator RBAC: one more right, to create and patch the `triggerauthentications` of KEDA.
 - `elpio install` works from the published package. The manifests were not in it,
   so the command only worked from a clone. The operator it installs now has the
   version of the package, where it was `latest`: running `elpio install` again
