@@ -43,7 +43,25 @@ from_zero() {
   done
   note "$1: tasks that rest at zero$told"
 }
-via_proxy() { ask -H "Host: hello.$NS" "$PROXY" | grep -q "$1"; }
+via_proxy() { ask -H "Host: ${2:-hello}.$NS" "$PROXY" | grep -q "$1"; }
+set_target() {
+  kubectl patch esvc "$1" -n "$NS" --type merge -p "{\"spec\":{\"env\":[{\"name\":\"TARGET\",\"value\":\"$2\"}]}}"
+}
+# Change a service woken by requests while it is asked, told and not judged.
+change_told() { # <version> <service> <value>
+  local start=$SECONDS after="not within 180s" sizes=""
+  start_probe "$2"
+  sleep 10
+  sizes=$(field "deploy/$2" '{.spec.replicas}')
+  set_target "$2" "$3"
+  for _ in $(seq 60); do
+    sizes="$sizes $(field "deploy/$2" '{.spec.replicas}')"
+    if via_proxy "Hello $3" "$2"; then after="after $((SECONDS - start - 10))s"; break; fi
+    [ $((SECONDS - start)) -lt 190 ] || break
+    sleep 3
+  done
+  stop_probe "$1, a change to $2: new value $after; pods asked for:$(echo " $sizes" | tr -s ' ' | cut -c1-60)"
+}
 UIDS='{range .items[*]}{.kind}/{.metadata.name} {.metadata.uid}{"\n"}{end}'
 identities() {
   kubectl get esvc,elpiotasks,scaledobject,httpscaledobject -n "$NS" -o jsonpath="$UIDS"
@@ -55,9 +73,9 @@ kept() {
   [ ! -s "$WORK/lost" ] || fail "$1: lost or recreated: $(tr '\n' ' ' <"$WORK/lost")"
   echo "ok: $1: nothing lost, nothing recreated"
 }
-start_probe() {
+start_probe() { # [service woken by requests]
   kubectl exec -n "$NS" client -- sh -c "rm -f /tmp/stop /tmp/codes-*
-    (while [ ! -f /tmp/stop ]; do curl -s -o /dev/null -m 60 -w '%{http_code}\n' -H 'Host: hello.$NS' $PROXY >>/tmp/codes-hello; sleep 1; done) >/dev/null 2>&1 &
+    (while [ ! -f /tmp/stop ]; do curl -s -o /dev/null -m 60 -w '%{http_code}\n' -H 'Host: ${1:-hello}.$NS' $PROXY >>/tmp/codes-hello; sleep 1; done) >/dev/null 2>&1 &
     (while [ ! -f /tmp/stop ]; do curl -s -o /dev/null -m 60 -w '%{http_code}\n' http://steady.$NS:8080 >>/tmp/codes-steady; sleep 1; done) >/dev/null 2>&1 &"
 }
 stop_probe() {
@@ -203,6 +221,13 @@ spec:
 ---
 apiVersion: elpio.io/v1alpha1
 kind: ElpioService
+metadata: { name: tuned }
+spec:
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
+  env: [{ name: TARGET, value: "$OLD" }]
+---
+apiVersion: elpio.io/v1alpha1
+kind: ElpioService
 metadata: { name: steady }
 spec:
   image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
@@ -217,6 +242,9 @@ EOF
 } | kubectl apply -n "$NS" -f -
 until_ok 240 "the service woken by a request answers on $OLD" via_proxy "Hello $OLD"
 until_ok 120 "the service scaled on CPU answers on $OLD" eval "ask http://steady.$NS:8080 | grep -q 'Hello $OLD'"
+until_ok 240 "the service to change answers on $OLD" via_proxy "Hello $OLD" tuned
+change_told "$OLD" tuned changed
+broken=""
 for kind in rabbit nats; do
   until_ok 120 "the $kind task is reconciled" kubectl get "scaledobject/$kind" "scaledobject/zero-$kind" -n "$NS"
   kubectl wait "deploy/$kind" -n "$NS" --for=condition=Available --timeout=4m
@@ -248,11 +276,11 @@ for kind in rabbit nats; do
   until_ok 120 "the refused $kind message is set aside" eval "[ \"\$(queues dead $kind jobs)\" = 1 ]"
 done
 from_zero "$VERSION"
-for name in hello steady; do
-  kubectl patch esvc "$name" -n "$NS" --type merge -p "{\"spec\":{\"env\":[{\"name\":\"TARGET\",\"value\":\"$VERSION\"}]}}"
-done
-until_ok 180 "a change to the service woken by requests goes through" via_proxy "Hello $VERSION"
+change_told "$VERSION" hello "$VERSION"
+until_ok 60 "a change to the service woken by requests went through" via_proxy "Hello $VERSION"
+set_target steady "$VERSION"
 until_ok 180 "a change to the service scaled on CPU goes through" eval "ask http://steady.$NS:8080 | grep -q 'Hello $VERSION'"
+[ -z "${broken:-}" ] || fail "requests without a 200:$broken"
 
 step "Back to $OLD"
 start_probe
