@@ -50,11 +50,11 @@ spec:
                     address:
                       type: string
                       description: >-
-                        host:port of the broker, as clients reach it. No scheme
-                        for RabbitMQ and Redis.
+                        host:port of the broker, as clients reach it. Only NATS
+                        can go without the port, or have a scheme.
                     monitoringAddress:
                       type: string
-                      pattern: '^(https?://)?(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?$'
+                      pattern: '^(https?://)?[A-Za-z0-9._-]+(:[0-9]+)?$'
                       description: >-
                         NATS only: host:port of the HTTP monitoring endpoint, that
                         KEDA reads. Defaults to port 8222 of the host in address.

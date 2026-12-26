@@ -92,10 +92,15 @@ def _available(deployment: Optional[Dict[str, Any]], was_ready: bool) -> bool:
 
 def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> State:
     if malformed_address(spec):
-        return False, "InvalidAddress", (
-            "broker.address must be one server, as host:port; for NATS it can have a scheme and a user. "
-            "Nothing was applied"
+        message = (
+            "broker.address must be one server, as host:port; for NATS the port can be left out, "
+            "and a scheme and a user are accepted. Nothing was applied"
         )
+        # Not removed: its queue may still hold messages.
+        found = get_object("apps/v1", "Deployment", name, namespace) or {}
+        if ((found.get("metadata") or {}).get("labels") or {}).get("elpio.io/task") == name:
+            message += ": the dispatcher of this task still reads the queue at its previous address"
+        return False, "InvalidAddress", message
     missing = _secrets_state(namespace, spec)
     if missing:
         return missing

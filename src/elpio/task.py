@@ -21,7 +21,7 @@ import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
-from elpio.models.task import HOST_PORT, TaskSpec
+from elpio.models.task import HOST, HOST_PORT, TaskSpec
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 
@@ -44,14 +44,19 @@ def _server(spec: TaskSpec) -> str:
 
 
 def malformed_address(spec: TaskSpec) -> bool:
-    """Whether the address is more than a server: it would end up in a URL of KEDA."""
-    return not re.fullmatch(HOST_PORT, _server(spec))
+    """Whether the address is not one server: it would end up in a URL of KEDA.
+
+    Redis and RabbitMQ need their port. The dispatcher would guess one, but KEDA
+    guesses otherwise, or not at all.
+    """
+    wanted = HOST_PORT if spec.broker.type == "nats" else f"{HOST}:[0-9]+"
+    return not re.fullmatch(wanted, _server(spec))
 
 
 def _seen_from_keda(address: str, namespace: str) -> str:
     """KEDA runs in another namespace: a bare Service name needs its own."""
     host, colon, port = address.partition(":")
-    if "." not in host and "[" not in host:
+    if "." not in host:
         host = f"{host}.{namespace}"
     return f"{host}{colon}{port}"
 

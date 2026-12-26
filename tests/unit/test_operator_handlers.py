@@ -1115,17 +1115,21 @@ def test_function_leaves_a_service_of_the_same_name_alone(cluster, events):
     "kind, address, valid",
     [
         ("redis", "redis:6379", True),
-        ("redis", "redis", True),
+        ("redis", "redis", False),
+        ("rabbitmq", "mq.infra", False),
+        ("redis", "[fd00::1]:6379", False),
         ("redis", "redis:6379/0", False),
         ("redis", "redis://redis:6379", False),
         ("rabbitmq", "mq.infra:5672/other", False),
         ("rabbitmq", "user:secret@mq.infra:5672", False),
         # The dispatcher of 0.1.0 already ran with these.
         ("nats", "nats://user:p,w@a.infra:4222", True),
+        ("nats", "nats", True),
         ("nats", "nats:4222/path?x=y", True),
         ("nats", "ws://a.infra:80/nats", True),
         # And never with these.
         ("nats", "nats://a:4222,nats://b:4222", False),
+        ("nats", "nats://[fd00::1]:4222", False),
         ("nats", "", False),
     ],
 )
@@ -1135,6 +1139,18 @@ def test_task_with_an_address_that_is_more_than_a_server(cluster, kind, address,
     assert (_ready_reason(patch) != "InvalidAddress") is valid
     assert bool(cluster.applied) is valid
     assert "secret" not in _conditions(patch)["Ready"]["message"]
+
+
+@pytest.mark.parametrize("labels, told", [({"elpio.io/task": "hello"}, True), ({}, False), (None, False)])
+def test_task_with_a_wrong_address_says_that_its_dispatcher_goes_on(cluster, labels, told):
+    """It keeps the address it had, and the state must not hide it."""
+    if labels is not None:
+        cluster.seed("apps/v1", "Deployment", "hello", {"metadata": {"labels": labels}})
+    patch = kopf.Patch()
+    _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": "redis", "address": "redis:6379/1"}})
+    assert _ready_reason(patch) == "InvalidAddress"
+    assert ("previous address" in _conditions(patch)["Ready"]["message"]) is told
+    assert not cluster.applied and not cluster.deleted
 
 
 def test_task_says_that_rabbitmq_gets_its_default_account(cluster):

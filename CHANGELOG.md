@@ -52,9 +52,13 @@ and start them again. Leave the new CRDs in place.
   before you delete such a tenant: `kubectl get elpiotenant <tenant> -o yaml`. After a
   return to 0.1.0, deleting the tenant deletes the namespace again: save it first.
 - An `ElpioTask` whose `broker.address` is not one server with its port is refused, with
-  the reason `InvalidAddress`. No such task ran in 0.1.0: the dispatcher stopped on
-  `redis://`, a database number, a RabbitMQ virtual host or a list of NATS servers. Write
-  `host:port`. For NATS, a scheme, a user and a path are still accepted.
+  the reason `InvalidAddress`. The dispatcher of 0.1.0 already stopped on `redis://`, a
+  database number, a RabbitMQ virtual host or a list of NATS servers. But it took port
+  6379 or 5672 when a Redis or RabbitMQ address had none, and a NATS address could be an
+  IPv6 one. Write `host:port`, with a name or an IPv4 address. For NATS, the port can be
+  left out, and a scheme, a user and a path are still accepted.
+- The dispatcher of a task refused in this way is not removed: it still reads the queue at
+  its previous address, and the state of the task says so.
 - Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
   made: it is deleted with its resource. Save what you need before you delete it.
 

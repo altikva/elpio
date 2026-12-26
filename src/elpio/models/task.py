@@ -25,7 +25,8 @@ GROUP = "elpio.io"
 VERSION = "v1alpha1"
 KIND = "ElpioTask"
 PLURAL = "elpiotasks"
-HOST_PORT = r"(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?"
+HOST = r"[A-Za-z0-9._-]+"
+HOST_PORT = rf"{HOST}(:[0-9]+)?"
 MONITORING_ADDRESS = rf"^(https?://)?{HOST_PORT}$"
 
 

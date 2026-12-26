@@ -179,7 +179,8 @@ An `ElpioTask` reads its queue from Redis, RabbitMQ or NATS JetStream. By defaul
 KEDA watches the queue and starts a dispatcher when a message waits. The task is `Ready` once KEDA
 can watch the queue and its dispatcher stays up; otherwise its `Ready` condition says what to change.
 
-`broker.address` is `host:port`. **NATS** needs the HTTP monitoring endpoint of the server too, since
+`broker.address` is `host:port`; only NATS can go without the port, which is then 4222. An IPv6
+address is not accepted: use a host name. **NATS** needs the HTTP monitoring endpoint of the server too, since
 KEDA reads the stream there: port 8222 of the same host, unless `broker.monitoringAddress` says
 otherwise. Set `broker.stream` when the stream is not named like the queue, and `broker.account` when
 the server configures accounts.
@@ -220,7 +221,8 @@ What to know before you open tasks to several teams:
 - **RabbitMQ without `broker.auth`** gets `guest` with the password `guest`, the default account of
   RabbitMQ and of its clients. The `Ready` condition says so. Set `broker.auth` outside of a test.
 - **`insecureSkipVerify`** trusts any server. The task then shows the condition `BrokerVerified` as
-  `False`, and an event.
+  `False`, and an event. That condition only speaks of this setting: without `broker.tls`, nothing is
+  encrypted nor verified, passwords included, and the task does not show it.
 - **KEDA calls the address the task gives.** `address` and `monitoringAddress` only accept a server and
   its port, but any server: whoever can create a task can make KEDA and the dispatcher try to connect to
   a server they reach. The monitoring endpoint of NATS is read without credentials, over HTTP unless it

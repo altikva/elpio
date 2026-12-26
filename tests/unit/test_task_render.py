@@ -267,7 +267,7 @@ def test_secret_keys_lists_what_the_task_reads():
     [
         ("nats.infra:8222", True),
         ("https://nats.infra", True),
-        ("[fd00::1]:8222", True),
+        ("[fd00::1]:8222", False),
         ("nats.infra:8222/other?x=", False),
         ("user@nats.infra:8222", False),
         ("nats.infra:8222\n", False),
