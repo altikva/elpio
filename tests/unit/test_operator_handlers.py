@@ -1149,7 +1149,9 @@ def test_task_with_a_wrong_address_says_that_its_dispatcher_goes_on(cluster, lab
     patch = kopf.Patch()
     _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": "redis", "address": "redis:6379/1"}})
     assert _ready_reason(patch) == "InvalidAddress"
-    assert ("previous address" in _conditions(patch)["Ready"]["message"]) is told
+    message = _conditions(patch)["Ready"]["message"]
+    assert "no change to this task is applied" in message
+    assert ("previous address" in message) is told
     assert not cluster.applied and not cluster.deleted
 
 

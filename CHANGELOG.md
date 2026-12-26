@@ -16,18 +16,21 @@ answering. The same with the KEDA engine, two services, a RabbitMQ task and a NA
 these two with a dispatcher at rest. The upgrade with `elpio install` was tried with a
 service.
 
-1. Stop the dispatcher of each Redis task, and wait for its pod to go. Messages wait in
+1. Write the port in the `broker.address` of each Redis or RabbitMQ task that has none.
+   This restarts its dispatcher: on Redis, do it while the queue is empty, since 0.1.0 can
+   lose the message it has in hand when it stops.
+2. Stop the dispatcher of each Redis task, and wait for its pod to go. Messages wait in
    the queue: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas=0`.
    RabbitMQ and NATS tasks can keep running.
-2. Apply the CRDs by hand, from a clone: `kubectl apply -f deploy/crds`. Helm does not
+3. Apply the CRDs by hand, from a clone: `kubectl apply -f deploy/crds`. Helm does not
    upgrade the CRDs of an installed chart. `elpio install` applies them.
-3. Upgrade the operator: `helm upgrade`, or `elpio install` from the 0.2.0 package.
-4. If you applied the build pipeline yourself, apply it again in each namespace that has
+4. Upgrade the operator: `helm upgrade`, or `elpio install` from the 0.2.0 package.
+5. If you applied the build pipeline yourself, apply it again in each namespace that has
    it: `kubectl apply -f deploy/tekton`.
-5. In the tasks that set `dispatcherImage`, set it to the 0.2.0 image. The others use
+6. In the tasks that set `dispatcherImage`, set it to the 0.2.0 image. The others use
    `latest`: their next pod runs the new version, even before you upgrade the operator.
-6. Start the dispatchers: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas-`.
-7. A RabbitMQ or NATS task that rests at zero never ran in 0.1.0, and now does: expect the
+7. Start the dispatchers: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas-`.
+8. A RabbitMQ or NATS task that rests at zero never ran in 0.1.0, and now does: expect the
    messages that wait. If the NATS stream is not named like the queue, set `broker.stream`.
 
 `ElpioFunction` did not work in 0.1.0: builds fail with the default builder, and the
@@ -41,6 +44,17 @@ To go back, stop the dispatchers, run `helm rollback`, set the 0.1.0 dispatcher 
 and start them again. Leave the new CRDs in place.
 
 ### Breaking changes
+- **Write the port in `broker.address` before you upgrade to 0.2.0.** An `ElpioTask` whose
+  address is not one server with its port is refused, with the reason `InvalidAddress`.
+  0.1.0 took port 6379 or 5672 when a Redis or RabbitMQ address had none; it accepts the
+  port too, so you can write it now. For NATS, the port can be left out, and a scheme, a
+  user and a path are still accepted.
+- The dispatcher of a task refused in this way is not removed: it still reads the queue at
+  its previous address. No other change to the task is applied until the address is
+  corrected, a new `dispatcherImage` included. The state of the task says both.
+- An IPv6 address is refused too, where 0.1.0 could use one for NATS: write a name or an
+  IPv4 address. `redis://`, a database number, a RabbitMQ virtual host and a list of NATS
+  servers are refused: the dispatcher of 0.1.0 already stopped on them.
 - A resource whose object already exists, and was made by someone else, is refused with
   the reason `NameTaken`. 0.1.0 replaced that object. Give the resource another name, or
   remove the object yourself.
@@ -51,16 +65,6 @@ and start them again. Leave the new CRDs in place.
   deletes that namespace with the tenant, and the state of the tenant says so. Check it
   before you delete such a tenant: `kubectl get elpiotenant <tenant> -o yaml`. After a
   return to 0.1.0, deleting the tenant deletes the namespace again: save it first.
-- An `ElpioTask` whose `broker.address` is not one server with its port is refused, with
-  the reason `InvalidAddress`. The dispatcher of 0.1.0 already stopped on `redis://`, a
-  database number, a RabbitMQ virtual host or a list of NATS servers. But it took port
-  6379 or 5672 when a Redis or RabbitMQ address had none, and a NATS address could be an
-  IPv6 one. Write `host:port`, with a name or an IPv4 address. For NATS, the port can be
-  left out, and a scheme, a user and a path are still accepted.
-- The dispatcher of a task refused in this way is not removed: it still reads the queue at
-  its previous address, and the state of the task says so. No change to the task is
-  applied meanwhile, a new `dispatcherImage` included. So write the port before you
-  upgrade: 0.1.0 accepts it too.
 - Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
   made: it is deleted with its resource. Save what you need before you delete it.
 
