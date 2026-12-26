@@ -100,6 +100,22 @@ start_client() {
 ask() { kubectl exec -n "$NS" client -- curl -sS -m 90 "$@"; }
 answers() { ask "http://$1.$NS.svc.cluster.local$2" | grep -q "$3"; }
 
+# from_tools <script> <args...>: run a Python script in the tools pod. A server that
+# has just started may refuse the first connection, which sends nothing.
+from_tools() {
+  local script=$1 try
+  shift
+  for try in 1 2 3 4 5; do
+    if kubectl exec -i -n "$NS" tools -- python - "$@" <"$script" 2>"$WORK/tools.err"; then return 0; fi
+    echo "try $try: $*: $(grep -v '^ ' "$WORK/tools.err" | tail -3 | tr '\n' ' ')" >&2
+    grep -qiE "refused|timed? ?out|NoServers|ConnectionError|AMQPConnection|gaierror" "$WORK/tools.err" || break
+    sleep 3
+  done
+  tail -25 "$WORK/tools.err" >&2
+  echo "::error::$(basename "$script") $*: $(grep -v '^ ' "$WORK/tools.err" | tail -2 | tr '\n' ' ' | cut -c1-300)" >&2
+  return 1
+}
+
 # A handler for the tasks, at http://counter/<prefix> for what it received.
 start_counter() {
   kubectl apply -n "$NS" -f - <<'EOF'

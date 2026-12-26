@@ -19,7 +19,7 @@ ODD="odd/@#$(openssl rand -hex 12)"
 WRONG="wrong-$(openssl rand -hex 12)"
 
 port() { case "$1-$2" in redis-*) echo 6379 ;; rabbitmq-tls) echo 5671 ;; rabbitmq-*) echo 5672 ;; *) echo 4222 ;; esac; }
-queues() { kubectl exec -i -n "$NS" tools -- python - "$@" <"$WORK/queues.py"; }
+queues() { from_tools "$WORK/queues.py" "$@"; }
 delivered() { [ "$(ask "http://counter.$NS.svc.cluster.local/$1" | cut -d' ' -f1)" = 1 ]; }
 reason() { field "elpiotask/$1" '{.status.conditions[?(@.type=="Ready")].reason}'; }
 says() { [ "$(reason "$1")" = "$2" ]; }
