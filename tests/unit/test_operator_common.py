@@ -10,6 +10,8 @@
 
 import logging
 
+import pytest
+
 from elpio.models.service import GROUP, VERSION
 from elpio.operator import common
 
@@ -38,6 +40,7 @@ def test_owner_reference_shape_task():
 
 def test_apply_all_applies_each_object(monkeypatch):
     applied = []
+    monkeypatch.setattr(common, "read_object", lambda obj: None)
     monkeypatch.setattr(common, "apply_object", applied.append)
 
     objects = [
@@ -53,6 +56,50 @@ def test_apply_all_applies_each_object(monkeypatch):
 def test_apply_all_empty(monkeypatch):
     monkeypatch.setattr(common, "apply_object", lambda obj: None)
     assert common.apply_all([], logging.getLogger("test"), "child") == 0
+
+
+MARKS = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/task": "a"}
+
+
+@pytest.mark.parametrize(
+    "kind, live, ours",
+    [
+        ("Deployment", {"ownerReferences": [{"uid": "u1"}]}, True),
+        ("Deployment", {"ownerReferences": [{"uid": "u0"}], "labels": {**MARKS, "x": "y"}}, True),
+        ("Deployment", {}, False),
+        ("Deployment", {"ownerReferences": [{"uid": "u2"}], "labels": {"app": "a"}}, False),
+        ("Deployment", {"labels": {**MARKS, "elpio.io/task": "b"}}, False),
+        ("Deployment", {"labels": {"app.kubernetes.io/managed-by": "elpio"}}, False),
+        ("ServiceAccount", {}, False),
+    ],
+)
+def test_an_object_of_someone_else_stops_everything(monkeypatch, kind, live, ours):
+    applied = []
+    monkeypatch.setattr(common, "apply_object", applied.append)
+    monkeypatch.setattr(
+        common, "read_object", lambda obj: {"metadata": live} if obj["kind"] == kind else None
+    )
+    meta = {"name": "a", "namespace": "demo", "labels": MARKS, "ownerReferences": [{"uid": "u1"}]}
+    objects = [
+        {"kind": "ConfigMap", "metadata": meta},
+        {"kind": kind, "metadata": meta, "spec": {"replicas": 0}},
+    ]
+
+    if ours:
+        assert common.apply_all(objects, logging.getLogger("test"), "child") == 2
+        return
+    with pytest.raises(common.NameTaken, match=f"{kind} a already exists in the namespace demo"):
+        common.apply_all(objects, logging.getLogger("test"), "child")
+    assert applied == []
+
+
+def test_the_default_service_account_can_be_used(monkeypatch):
+    applied = []
+    monkeypatch.setattr(common, "apply_object", applied.append)
+    monkeypatch.setattr(common, "read_object", lambda obj: {"metadata": {"name": "default"}})
+    account = {"kind": "ServiceAccount", "metadata": {"name": "default", "namespace": "demo"}}
+    common.apply_owned(account)
+    assert applied == [account]
 
 
 def _with_conditions(conditions):

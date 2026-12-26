@@ -18,8 +18,14 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, Optional
 
-from elpio.k8s import apply_object, get_object
+import kopf
+
+from elpio.k8s import apply_object, read_object
 from elpio.models.service import GROUP, VERSION
+from elpio.status import condition, merge_conditions, now_rfc3339
+
+# Reason of a resource whose objects cannot be made under their name.
+NAME_TAKEN = "NameTaken"
 
 
 def owner_reference(kind: str, name: str, uid: str) -> Dict[str, Any]:
@@ -34,7 +40,48 @@ def owner_reference(kind: str, name: str, uid: str) -> Dict[str, Any]:
     }
 
 
-def _keep_replicas(obj: Dict[str, Any]) -> Dict[str, Any]:
+class NameTaken(Exception):
+    """An object to render exists already, and belongs to someone else."""
+
+    def __init__(self, obj: Dict[str, Any]) -> None:
+        meta = obj["metadata"]
+        where = f" in the namespace {meta['namespace']}" if meta.get("namespace") else ""
+        super().__init__(
+            f"{obj['kind']} {meta['name']} already exists{where} and was not made by this resource. "
+            "It is left as it is: use another name, or remove it"
+        )
+
+
+def _belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
+    """Whether ``live`` was rendered for the same resource as ``obj``.
+
+    The owner reference says so. The labels do too, for an object restored from a
+    backup, whose owner has a new uid; they are also the way to hand one over.
+    """
+    if obj["kind"] == "ServiceAccount" and obj["metadata"]["name"] == "default":
+        # Kubernetes makes this one in every namespace.
+        return True
+    meta, wanted = live.get("metadata") or {}, obj["metadata"]
+    uids = {ref.get("uid") for ref in meta.get("ownerReferences") or []}
+    if uids & {ref["uid"] for ref in wanted.get("ownerReferences") or []}:
+        return True
+    labels = meta.get("labels") or {}
+    marks = {
+        key: value
+        for key, value in (wanted.get("labels") or {}).items()
+        if key == "app.kubernetes.io/managed-by" or key.startswith("elpio.io/")
+    }
+    return bool(marks) and all(labels.get(key) == value for key, value in marks.items())
+
+
+def _live(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    live = read_object(obj)
+    if live and not _belongs(live, obj):
+        raise NameTaken(obj)
+    return live
+
+
+def _keep_replicas(obj: Dict[str, Any], live: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Leave a running Deployment at the size its autoscaler gave it.
 
     The rendered count is the floor, zero by default: applying it again on every
@@ -42,27 +89,53 @@ def _keep_replicas(obj: Dict[str, Any]) -> Dict[str, Any]:
     """
     if obj["kind"] != "Deployment":
         return obj
-    meta = obj["metadata"]
-    live = get_object(obj["apiVersion"], "Deployment", meta["name"], meta.get("namespace"))
     current = ((live or {}).get("spec") or {}).get("replicas") or 0
     if current <= obj["spec"]["replicas"]:
         return obj
     return {**obj, "spec": {**obj["spec"], "replicas": current}}
 
 
+def apply_owned(obj: Dict[str, Any]) -> None:
+    """Server-side apply an object, unless it exists and belongs to someone else."""
+    apply_object(_keep_replicas(obj, _live(obj)))
+
+
 def apply_all(objects: Iterable[Dict[str, Any]], logger: Any, label: str) -> int:
-    """Server-side apply each rendered object, log it, and return the count."""
-    count = 0
-    for obj in objects:
-        apply_object(_keep_replicas(obj))
+    """Server-side apply each rendered object, log it, and return the count.
+
+    Nothing is applied when one of them belongs to someone else.
+    """
+    pairs = [(obj, _live(obj)) for obj in objects]
+    for obj, live in pairs:
+        apply_object(_keep_replicas(obj, live))
         logger.info(
             "reconciled %s %s/%s",
             label,
             obj["kind"],
             obj["metadata"]["name"],
         )
-        count += 1
-    return count
+    return len(pairs)
+
+
+def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:
+    """Show the refusal on the resource, and give the error that tries again."""
+    if ready_reason(status) != NAME_TAKEN:
+        kopf.warn(body, reason=NAME_TAKEN, message=str(exc))
+    patch.status["ready"] = False
+    patch.status["conditions"] = merge_conditions(
+        status.get("conditions"),
+        [condition("Ready", False, reason=NAME_TAKEN, message=str(exc))],
+        now_rfc3339(),
+    )
+    return kopf.TemporaryError(str(exc), delay=30)
+
+
+def ready_reason(status: Any) -> Optional[str]:
+    """The reason of the ``Ready`` condition of a status, if it has one."""
+    for cond in status.get("conditions") or []:
+        if cond.get("type") == "Ready":
+            return cond.get("reason")
+    return None
 
 
 def child_ready(child: Optional[Dict[str, Any]]) -> bool:

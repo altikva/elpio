@@ -72,7 +72,9 @@ class FakeCluster:
         return _FakeResource(self, api_version, kind)
 
     def seed(self, api_version, kind, name, obj):
-        self.objects[(api_version, kind, name)] = obj
+        """An object made by the resource under test, unless it says otherwise."""
+        own = {"metadata": {"ownerReferences": [{"uid": META["uid"]}]}}
+        self.objects[(api_version, kind, name)] = {**own, **obj}
 
 
 class _FakeResource:
@@ -84,10 +86,11 @@ class _FakeResource:
         if name is None:
             return self._list(namespace, label_selector)
         self.cluster.reads.append((*self.key, name, namespace))
+        self._raise("get")
         try:
             return _Found(self.cluster.objects[(*self.key, name)])
         except KeyError:
-            raise LookupError("404") from None
+            raise ApiException(status=404) from None
 
     def _list(self, namespace, label_selector):
         self._raise("list")
@@ -304,7 +307,7 @@ def test_service_readiness_reads_the_engine_primary_child(
 
     result = _reconcile_service(kopf.Patch(), spec=spec)
 
-    assert cluster.reads == [(api_version, kind, "hello", "demo")]
+    assert cluster.reads[-1] == (api_version, kind, "hello", "demo")
     assert result["ready"] is True
 
 
@@ -851,7 +854,7 @@ def test_function_settle_ignores_a_cancelled_superseded_run(cluster, events):
 # -- ElpioTask ----------------------------------------------------------------
 
 
-def _reconcile_task(patch, spec=TASK_SPEC):
+def _reconcile_task(patch, spec=TASK_SPEC, status=None):
     return task_handlers.reconcile_task(
         spec=spec,
         meta=META,
@@ -859,7 +862,8 @@ def _reconcile_task(patch, spec=TASK_SPEC):
         namespace="demo",
         patch=patch,
         logger=LOG,
-        status={},
+        status=status or {},
+        body=BODY,
     )
 
 
@@ -1048,12 +1052,78 @@ def test_task_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     assert not patch.status
 
 
+FOREIGN = {"metadata": {"name": "hello", "labels": {"app": "hello"}}}
+
+
+def _assert_name_taken(cluster, events, reconcile, taken):
+    """Refused, told once, and tried again: ``reconcile`` takes a patch and a status."""
+    status = {"ready": True}
+    for _ in range(2):
+        patch = kopf.Patch()
+        with pytest.raises(kopf.TemporaryError, match=taken):
+            reconcile(patch, status)
+        assert _ready_reason(patch) == "NameTaken"
+        assert taken in _conditions(patch)["Ready"]["message"]
+        status = {**status, **patch.status}
+    assert cluster.applied == []
+    assert [e["reason"] for e in events] == ["NameTaken"]
+    return status
+
+
+def test_task_leaves_an_object_of_the_same_name_alone(cluster, events):
+    cluster.seed("apps/v1", "Deployment", "hello", FOREIGN)
+    status = _assert_name_taken(
+        cluster, events, lambda p, s: _reconcile_task(p, status=s), "Deployment hello"
+    )
+    # The other Deployment is up, and says nothing of the task.
+    patch = kopf.Patch()
+    _settle_task(patch, status=status)
+    assert not patch.status
+
+    cluster.objects.clear()
+    _reconcile_task(kopf.Patch(), status=status)
+    assert "Deployment" in [o["kind"] for o in cluster.applied]
+
+
+def test_service_leaves_an_object_of_the_same_name_alone(cluster, events):
+    child = {**_ready_child(), **FOREIGN}
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", child)
+    status = _assert_name_taken(cluster, events, _reconcile_service, "Service hello")
+    patch = kopf.Patch()
+    _settle_service(patch, status)
+    assert not patch.status
+
+
+def test_tenant_leaves_a_namespace_of_the_same_name_alone(cluster, events):
+    cluster.seed("v1", "Namespace", "acme", {"metadata": {"name": "acme"}})
+    _assert_name_taken(
+        cluster, events, lambda p, s: _reconcile_tenant(p, {}, s), "Namespace acme already exists and"
+    )
+
+
+def test_function_leaves_a_service_of_the_same_name_alone(cluster, events):
+    _seed_build(cluster, "True")
+    cluster.seed("elpio.io/v1alpha1", "ElpioService", "hello", FOREIGN)
+    patch = kopf.Patch()
+    _settle_function(patch, _built(phase="Building"))
+    assert _ready_reason(patch) == "PublishFailed"
+    assert "ElpioService hello already exists" in _conditions(patch)["Ready"]["message"]
+    assert not cluster.applied
+
+
+def test_nothing_is_applied_when_the_cluster_cannot_say_what_is_there(cluster, events):
+    cluster.errors["get"] = ApiException(status=500)
+    with pytest.raises(ApiException):
+        _reconcile_task(kopf.Patch())
+    assert not cluster.applied
+
+
 # -- ElpioTenant --------------------------------------------------------------
 
 
-def _reconcile_tenant(patch, spec):
+def _reconcile_tenant(patch, spec, status=None):
     return tenant_handlers.reconcile_tenant(
-        spec=spec, meta=META, name="acme", patch=patch, logger=LOG, status={}
+        spec=spec, meta=META, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY
     )
 
 

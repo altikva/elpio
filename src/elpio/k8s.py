@@ -25,6 +25,7 @@ from typing import Any, Dict, List, Optional
 
 from kubernetes import config, dynamic
 from kubernetes.client import api_client
+from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
 logger = logging.getLogger("elpio.k8s")
 
@@ -153,6 +154,25 @@ def get_object(
         return api.get(name=name, namespace=namespace).to_dict()
     except Exception:
         return None
+
+
+def read_object(obj: Dict[str, Any], dyn: Optional["dynamic.DynamicClient"] = None) -> Optional[Dict[str, Any]]:
+    """The object of the cluster that applying ``obj`` would change, if any.
+
+    Unlike ``get_object`` it raises when the cluster cannot answer: an error is not
+    a proof that nothing is there. A kind the cluster does not know has no object.
+    """
+    dyn = dyn or client()
+    meta = obj["metadata"]
+    try:
+        api = dyn.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
+        return api.get(name=meta["name"], namespace=meta.get("namespace")).to_dict()
+    except ResourceNotFoundError:
+        return None
+    except Exception as exc:
+        if getattr(exc, "status", None) == 404:
+            return None
+        raise
 
 
 def list_objects(

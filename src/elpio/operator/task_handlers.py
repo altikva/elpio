@@ -27,7 +27,15 @@ import kopf
 
 from elpio.k8s import get_object
 from elpio.models.task import GROUP, PLURAL, VERSION, TaskSpec
-from elpio.operator.common import apply_all, child_ready, owner_reference
+from elpio.operator.common import (
+    NAME_TAKEN,
+    NameTaken,
+    apply_all,
+    child_ready,
+    owner_reference,
+    ready_reason,
+    refuse,
+)
 from elpio.status import condition, merge_conditions, now_rfc3339
 from elpio.task import env_names, render_task, secret_keys
 
@@ -113,12 +121,15 @@ def _write_state(patch, status, state: State) -> None:
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
-def reconcile_task(spec, meta, name, namespace, patch, logger, status, **_):
+def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_):
     parsed = TaskSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTask", name, meta["uid"])
 
     objects = render_task(name, namespace, parsed, owner=owner)
-    apply_all(objects, logger, "task child")
+    try:
+        apply_all(objects, logger, "task child")
+    except NameTaken as exc:
+        raise refuse(exc, status, patch, body) from exc
 
     patch.status["queue"] = parsed.queue
     patch.status["scheduled"] = bool(parsed.schedule)
@@ -130,6 +141,9 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, **_):
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
 def settle_task(spec, status, name, namespace, patch, logger, body, **_):
     """Follow the Secrets, KEDA and the dispatcher, which change on their own."""
+    if ready_reason(status) == NAME_TAKEN:
+        # The objects of that name are not ours: only reconcile can lift this.
+        return
     state = _task_state(name, namespace, TaskSpec.from_cr(dict(spec)), bool(status.get("ready")))
     ready, reason, message = state
     known = next((c for c in status.get("conditions") or [] if c.get("type") == "Ready"), {})
