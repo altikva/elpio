@@ -33,9 +33,11 @@ def _deploy_dir() -> Path:
     return bundled if bundled.is_dir() else package.parents[1] / "deploy"
 
 
-def _kubectl(*args: str) -> None:
+def _kubectl(*args: str, capture: bool = False) -> str:
+    """Run kubectl and return what it printed when ``capture`` is set."""
+    options = {"stdout": subprocess.PIPE, "text": True} if capture else {}
     try:
-        subprocess.run(["kubectl", *args], check=True)
+        return subprocess.run(["kubectl", *args], check=True, **options).stdout or ""
     except FileNotFoundError:
         click.echo("error: kubectl not found in PATH", err=True)
         sys.exit(1)
@@ -137,10 +139,16 @@ def status(name: str, namespace: str) -> None:
 @click.option("-f", "--follow", is_flag=True, help="Stream new logs (tail -f).")
 def logs(name: str, namespace: str, follow: bool) -> None:
     """Tail logs for an ElpioService's pods."""
+    engine = _kubectl(
+        "get", "elpioservice.elpio.io", name, "-n", namespace,
+        "-o", "jsonpath={.status.engine}", capture=True,
+    )
+    # Knative makes the pods and gives them its own label, not those of the Service.
+    label = "serving.knative.dev/service" if engine == "knative" else "elpio.io/service"
     args = [
         "logs",
         "-l",
-        f"elpio.io/service={name}",
+        f"{label}={name}",
         "-n",
         namespace,
         "--all-containers",

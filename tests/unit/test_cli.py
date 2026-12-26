@@ -8,6 +8,7 @@
 
 from pathlib import Path
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
@@ -84,6 +85,7 @@ def test_install_applies_namespace_rbac_before_the_operator(monkeypatch):
 
         class _Done:
             returncode = 0
+            stdout = None
 
         return _Done()
 
@@ -111,7 +113,7 @@ def test_the_manifests_run_the_operator_of_this_version():
     assert container["image"] == f"ghcr.io/altikva/elpio:{__version__}"
 
 
-def _record_kubectl(monkeypatch):
+def _record_kubectl(monkeypatch, stdout=""):
     """Monkeypatch ``subprocess.run`` to a recorder; return the call list."""
     calls = []
 
@@ -120,6 +122,8 @@ def _record_kubectl(monkeypatch):
 
         class _Done:
             returncode = 0
+
+        _Done.stdout = stdout
 
         return _Done()
 
@@ -150,13 +154,17 @@ def test_status_defaults_namespace_to_default(monkeypatch):
     assert argv[argv.index("-n") + 1] == "default"
 
 
-def test_logs_selects_pods_by_service_label(monkeypatch):
-    calls = _record_kubectl(monkeypatch)
+@pytest.mark.parametrize(
+    ("engine", "label"),
+    [("knative", "serving.knative.dev/service"), ("keda", "elpio.io/service")],
+)
+def test_logs_selects_the_pods_the_engine_makes(monkeypatch, engine, label):
+    calls = _record_kubectl(monkeypatch, stdout=engine)
     res = CliRunner().invoke(main, ["logs", "hello", "-n", "demo"])
     assert res.exit_code == 0
-    argv = calls[0]
+    argv = calls[-1]
     assert argv[:2] == ["kubectl", "logs"]
-    assert "-l" in argv and argv[argv.index("-l") + 1] == "elpio.io/service=hello"
+    assert argv[argv.index("-l") + 1] == f"{label}=hello"
     assert "--all-containers" in argv
     assert argv[argv.index("-n") + 1] == "demo"
     assert "--follow" not in argv  # not following by default
@@ -166,7 +174,7 @@ def test_logs_follow_flag_adds_follow(monkeypatch):
     calls = _record_kubectl(monkeypatch)
     res = CliRunner().invoke(main, ["logs", "hello", "-f"])
     assert res.exit_code == 0
-    assert "--follow" in calls[0]
+    assert "--follow" in calls[-1]
 
 
 def test_delete_by_name_targets_the_named_service(monkeypatch):
