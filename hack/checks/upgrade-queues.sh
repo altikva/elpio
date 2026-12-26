@@ -94,7 +94,7 @@ def rabbit():
 async def nats():
     import nats as client
 
-    connection = await client.connect("nats://nats:4222")
+    connection = await client.connect("nats://nats-server:4222")
     stream = connection.jetstream()
     if action == "setup":
         await stream.add_stream(name=queue, subjects=[queue, queue + ".dead"])
@@ -124,6 +124,7 @@ helm install elpio "$WORK/old/deploy/helm/elpio" -n elpio-system --create-namesp
   --set engine=keda --wait --timeout 5m
 
 step "The brokers, the handler and the clients"
+# No server is named like a task: a task has a Deployment of its own name.
 start_counter
 start_client
 kubectl run tools -n "$NS" --image="ghcr.io/altikva/elpio-dispatcher:$VERSION" --restart=Never --command -- sleep infinity
@@ -150,11 +151,11 @@ spec: { selector: { app: rabbitmq }, ports: [{ port: 5672 }] }
 ---
 apiVersion: apps/v1
 kind: Deployment
-metadata: { name: nats }
+metadata: { name: nats-server }
 spec:
-  selector: { matchLabels: { app: nats } }
+  selector: { matchLabels: { app: nats-server } }
   template:
-    metadata: { labels: { app: nats } }
+    metadata: { labels: { app: nats-server } }
     spec:
       containers:
         - name: nats
@@ -164,12 +165,12 @@ spec:
 ---
 apiVersion: v1
 kind: Service
-metadata: { name: nats }
+metadata: { name: nats-server }
 spec:
-  selector: { app: nats }
+  selector: { app: nats-server }
   ports: [{ name: client, port: 4222 }, { name: monitor, port: 8222 }]
 EOF
-kubectl wait deploy/rabbitmq deploy/nats deploy/counter -n "$NS" --for=condition=Available --timeout=4m
+kubectl wait deploy/rabbitmq deploy/nats-server deploy/counter -n "$NS" --for=condition=Available --timeout=4m
 kubectl wait pod/tools -n "$NS" --for=condition=Ready --timeout=2m
 for queue in jobs zero; do
   queues setup rabbit "$queue"
@@ -177,14 +178,14 @@ for queue in jobs zero; do
 done
 
 step "Two services and the tasks on $OLD"
-task() { # <name> <rabbitmq|nats> <port> <queue> <replicas at rest>
+task() { # <name> <rabbitmq|nats> <server:port> <queue> <replicas at rest>
   cat <<EOF
 ---
 apiVersion: elpio.io/v1alpha1
 kind: ElpioTask
 metadata: { name: $1 }
 spec:
-  broker: { type: $2, address: "$2.$NS.svc.cluster.local:$3" }
+  broker: { type: $2, address: "${3%:*}.$NS.svc.cluster.local:${3#*:}" }
   queue: $4
   handlerService: counter
   minReplicas: $5
@@ -209,10 +210,10 @@ spec:
   scaling: { minScale: 1, metric: cpu, target: 80 }
   resources: { requests: { cpu: 50m, memory: 32Mi } }
 EOF
-  task rabbit rabbitmq 5672 jobs 1
-  task nats nats 4222 jobs 1
-  task zero-rabbit rabbitmq 5672 zero 0
-  task zero-nats nats 4222 zero 0
+  task rabbit rabbitmq rabbitmq:5672 jobs 1
+  task nats nats nats-server:4222 jobs 1
+  task zero-rabbit rabbitmq rabbitmq:5672 zero 0
+  task zero-nats nats nats-server:4222 zero 0
 } | kubectl apply -n "$NS" -f -
 until_ok 240 "the service woken by a request answers on $OLD" via_proxy "Hello $OLD"
 until_ok 120 "the service scaled on CPU answers on $OLD" eval "ask http://steady.$NS:8080 | grep -q 'Hello $OLD'"
