@@ -51,6 +51,9 @@ _NATS_DEAD_LETTER_RETRY_SECONDS = 30
 # Longest one NATS reconnect attempt may take; nats.connect retries by itself
 # for minutes, during which a shutdown request would go unseen.
 _NATS_RECONNECT_TIMEOUT_SECONDS = 10
+# The client tries a server that refuses its password for two minutes. At startup
+# the worker exits well before, so that the task shows it is not running.
+_NATS_START_TIMEOUT_SECONDS = 5
 # AMQP ACCESS_REFUSED and NOT_ALLOWED: the broker closes for a reason that a new
 # connection with the same settings would meet again.
 _AMQP_REFUSAL_CODES = (403, 530)
@@ -631,7 +634,13 @@ class NatsBroker(_ReconnectingBroker):
         self._seq = 0
         self._loop = asyncio.new_event_loop()
         self._closed = False
-        self._open(nats.connect(**connect_kwargs))
+        try:
+            self._open(asyncio.wait_for(nats.connect(**connect_kwargs), _NATS_START_TIMEOUT_SECONDS))
+        except asyncio.TimeoutError:
+            raise ConnectionError(
+                f"no NATS connection after {_NATS_START_TIMEOUT_SECONDS}s: "
+                "check the address, the credentials and the CA"
+            ) from None
 
     def _open(self, connecting: Any) -> None:
         self._nc = self._loop.run_until_complete(connecting)

@@ -17,6 +17,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioTask` is `Ready` when its Secrets are complete, KEDA can watch the queue of a
   task that rests at zero, and the dispatcher stays up. It used to be `Ready` as soon
   as its objects were applied. The condition says what is missing.
+- NATS dispatcher: it exits after five seconds without a first connection, where it
+  tried for two minutes a server that refuses its password.
 - `ElpioTask`: the operator has a new right, on the `triggerauthentications` of KEDA.
 - `elpio install` works from the published package. The manifests were not in it,
   so the command only worked from a clone. The operator it installs now has the
