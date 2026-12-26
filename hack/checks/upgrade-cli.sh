@@ -75,7 +75,9 @@ step "Elpio $OLD, from its clone"
 # "latest" was $OLD when it was published.
 docker pull -q "$IMAGE:$OLD"
 docker tag "$IMAGE:$OLD" "$IMAGE:latest"
-kind load docker-image "$IMAGE:latest" --name "$CLUSTER"
+# kind cannot load a pulled image that lists platforms Docker did not fetch.
+docker image save --platform "linux/$(docker version -f '{{.Server.Arch}}')" "$IMAGE:latest" -o "$WORK/old.tar"
+kind load image-archive "$WORK/old.tar" --name "$CLUSTER"
 mkdir "$WORK/old"
 git -C "$PRODUCT_DIR" archive "v$OLD" deploy | tar -x -C "$WORK/old"
 if uvx "elpio@$OLD" install; then fail "the published $OLD installs without a clone: this check is out of date"; fi

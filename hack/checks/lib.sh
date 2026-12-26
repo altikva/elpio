@@ -128,3 +128,6 @@ diagnose() {
   return "$code"
 }
 trap diagnose EXIT
+# A command that stops the script without a word of its own is named.
+set -E
+trap 'echo "::error::$(basename "${BASH_SOURCE[0]}") line $LINENO: ${BASH_COMMAND%%$'"'\\n'"'*}"' ERR
