@@ -11,6 +11,7 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
 OLD=0.1.0
+TENANTS="earlier together made"
 KEDA_HTTP_VERSION="${KEDA_HTTP_VERSION:-0.16.0}"
 PROXY=http://keda-add-ons-http-interceptor-proxy.keda:8080
 
@@ -253,6 +254,22 @@ for kind in rabbit nats; do
 done
 expect 3 "$OLD"
 from_zero "$OLD"
+
+step "Three tenants on $OLD: two take over a namespace that holds something"
+tenant() { printf -- '---\napiVersion: elpio.io/v1alpha1\nkind: ElpioTenant\nmetadata: { name: %s }\nspec: {}\n' "$1"; }
+kubectl create namespace earlier
+sleep 2
+{
+  # The usual way to write it: the namespace and its tenant in one file.
+  printf 'apiVersion: v1\nkind: Namespace\nmetadata: { name: together }\n'
+  tenant together
+  tenant earlier
+  tenant made
+} | kubectl apply -f -
+for name in $TENANTS; do
+  until_ok 60 "$OLD owns the namespace $name" is "ns/$name" '{.metadata.ownerReferences[0].kind}' ElpioTenant
+  kubectl create configmap mine -n "$name" --from-literal=a=b
+done
 identities | sort >"$WORK/before"
 cat "$WORK/before"
 
@@ -287,6 +304,22 @@ until_ok 60 "a service with the name of another Deployment is refused" is esvc/n
 kubectl delete esvc/nats-server -n "$NS" --timeout=60s >/dev/null
 sleep 10
 [ "$(field deploy/nats-server '{.metadata.uid} {.metadata.generation}')" = "$mine" ] || fail "the Deployment of someone else was changed"
+for name in $TENANTS; do
+  until_ok 60 "the tenant $name is ready" is "elpiotenant/$name" '{.status.conditions[?(@.type=="Ready")].status}' True
+done
+for name in earlier together; do
+  until_ok 90 "the namespace $name is released" is "ns/$name" '{.metadata.ownerReferences}' ""
+  field "elpiotenant/$name" '{.status.conditions[?(@.type=="Ready")].message}' | grep "stays when"
+done
+is ns/made '{.metadata.ownerReferences[0].kind}' ElpioTenant || fail "a tenant lost the namespace it made"
+for name in $TENANTS; do kubectl delete "elpiotenant/$name" --timeout=60s >/dev/null; done
+until_ok 120 "the namespace the tenant made goes with it" eval '! kubectl get ns/made'
+sleep 20
+for name in earlier together; do
+  is "ns/$name" '{.status.phase}' Active || fail "the namespace $name was deleted with its tenant"
+  kubectl get configmap/mine -n "$name" >/dev/null || fail "what the namespace $name held is gone"
+done
+echo "ok: a namespace that was there before its tenant stays with what it holds"
 echo "ok: a service leaves alone a Deployment of the same name, also when it is deleted"
 for kind in rabbit nats; do
   until_ok 120 "the refused $kind message is set aside" eval "[ \"\$(queues dead $kind jobs)\" = 1 ]"
@@ -308,4 +341,4 @@ sleep 30
 stop_probe "rollback"
 kept "rollback"
 [ -z "${broken:-}" ] || fail "requests without a 200:$broken"
-note "KEDA engine, RabbitMQ and NATS: $OLD to $VERSION and back, no message lost, objects of $OLD recognised, a Deployment of someone else left alone"
+note "KEDA engine, RabbitMQ and NATS: $OLD to $VERSION and back, no message lost, objects of $OLD recognised, a Deployment of someone else left alone, a namespace older than its tenant kept"
