@@ -34,6 +34,9 @@ service.
 service of a built function is refused. A function left in `BuildFailed` is built again
 when its spec changes. `elpio install` from the 0.1.0 package did not work either.
 
+On the KEDA engine, 0.1.0 can keep serving the old version of a service after a change,
+without saying so. If you changed a service since, check what it serves after the upgrade.
+
 To go back, stop the dispatchers, run `helm rollback`, set the 0.1.0 dispatcher image,
 and start them again. Leave the new CRDs in place.
 
@@ -48,6 +51,10 @@ and start them again. Leave the new CRDs in place.
   deletes that namespace with the tenant, and the state of the tenant says so. Check it
   before you delete such a tenant: `kubectl get elpiotenant <tenant> -o yaml`. After a
   return to 0.1.0, deleting the tenant deletes the namespace again: save it first.
+- An `ElpioTask` whose `broker.address` is not one server with its port is refused, with
+  the reason `InvalidAddress`. No such task ran in 0.1.0: the dispatcher stopped on
+  `redis://`, a database number, a RabbitMQ virtual host or a list of NATS servers. Write
+  `host:port`. For NATS, a scheme, a user and a path are still accepted.
 - Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
   made: it is deleted with its resource. Save what you need before you delete it.
 
@@ -96,14 +103,20 @@ and start them again. Leave the new CRDs in place.
 - `ElpioTask` is `Ready` when its Secrets are complete, KEDA can watch the queue of a
   task that rests at zero, and the dispatcher stays up. It used to be `Ready` as soon
   as its objects were applied. The condition says what is missing.
-- KEDA engine and `ElpioTask`: a change to the resource, or a restart of the operator,
-  no longer sets the number of pods back to its minimum, zero by default, while they
-  are at work.
+- KEDA engine: a change to a service woken by requests takes effect while it is in use.
+  With 0.1.0 the old version still answered after three minutes, and nothing said so;
+  the new one now answers within seconds. The operator no longer applies the minimum
+  number of pods, zero by default, over the number the autoscaler chose. The trials show
+  the effect of this fix, not the exact cause: they never saw the pods go back to zero.
 - A resource no longer takes over an object it did not make. It used to replace an
   object of the same kind and name, such as a `Deployment` or a namespace, and to
   delete it with itself. It now changes nothing and is not `Ready`, with the reason
   `NameTaken` and the name of the object. Objects made by 0.1.0 are recognised.
 - `ElpioTenant`: a namespace that is older than its tenant is no longer deleted with it.
+- `ElpioTask`: an address that is not one server with its port is refused, with the
+  reason `InvalidAddress`. A task with `insecureSkipVerify` shows the condition
+  `BrokerVerified` as `False`, and a RabbitMQ task without `broker.auth` says that it
+  uses the default account.
 - NATS dispatcher: it exits after five seconds without a first connection, where it
   tried for two minutes a server that refuses its password.
 - Operator RBAC: one more right, to read, create and patch the `triggerauthentications` of KEDA.

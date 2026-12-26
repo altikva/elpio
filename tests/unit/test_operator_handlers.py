@@ -1111,6 +1111,64 @@ def test_function_leaves_a_service_of_the_same_name_alone(cluster, events):
     assert not cluster.applied
 
 
+@pytest.mark.parametrize(
+    "kind, address, valid",
+    [
+        ("redis", "redis:6379", True),
+        ("redis", "redis", True),
+        ("redis", "redis:6379/0", False),
+        ("redis", "redis://redis:6379", False),
+        ("rabbitmq", "mq.infra:5672/other", False),
+        ("rabbitmq", "user:secret@mq.infra:5672", False),
+        # The dispatcher of 0.1.0 already ran with these.
+        ("nats", "nats://user:p,w@a.infra:4222", True),
+        ("nats", "nats:4222/path?x=y", True),
+        ("nats", "ws://a.infra:80/nats", True),
+        # And never with these.
+        ("nats", "nats://a:4222,nats://b:4222", False),
+        ("nats", "", False),
+    ],
+)
+def test_task_with_an_address_that_is_more_than_a_server(cluster, kind, address, valid):
+    patch = kopf.Patch()
+    _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": kind, "address": address}})
+    assert (_ready_reason(patch) != "InvalidAddress") is valid
+    assert bool(cluster.applied) is valid
+    assert "secret" not in _conditions(patch)["Ready"]["message"]
+
+
+def test_task_says_that_rabbitmq_gets_its_default_account(cluster):
+    broker = {"type": "rabbitmq", "address": "mq:5672"}
+    for auth, told in (({}, True), ({"username": "app"}, False)):
+        cluster.seed("keda.sh/v1alpha1", "ScaledObject", "hello", _ready_child())
+        cluster.seed("apps/v1", "Deployment", "hello", {"spec": {"replicas": 0}})
+        patch = kopf.Patch()
+        _reconcile_task(patch, spec={**TASK_SPEC, "broker": {**broker, "auth": auth}})
+        assert _ready_reason(patch) == "Reconciled"
+        assert ("default account" in _conditions(patch)["Ready"]["message"]) is told
+
+
+def test_task_says_that_the_broker_is_not_verified(cluster, events):
+    """Told once, kept by the timer, and gone when the setting is."""
+    broker = {**TASK_SPEC["broker"], "tls": {"enabled": True, "insecureSkipVerify": True}}
+    spec, status = {**TASK_SPEC, "broker": broker}, {}
+    for _ in range(2):
+        patch = kopf.Patch()
+        _reconcile_task(patch, spec=spec, status=status)
+        status = {**status, **patch.status}
+    told = _conditions(patch)["BrokerVerified"]
+    assert (told["status"], told["reason"]) == ("False", "InsecureSkipVerify")
+    assert [e["reason"] for e in events] == ["InsecureSkipVerify"]
+
+    patch = kopf.Patch()
+    _settle_task(patch, spec=spec, status={**status, "ready": not status["ready"]})
+    assert set(_conditions(patch)) == {"Ready", "BrokerVerified"}
+
+    patch = kopf.Patch()
+    _reconcile_task(patch, status=status)
+    assert set(_conditions(patch)) == {"Ready"}
+
+
 def test_nothing_is_applied_when_the_cluster_cannot_say_what_is_there(cluster, events):
     cluster.errors["get"] = ApiException(status=500)
     with pytest.raises(ApiException):

@@ -37,7 +37,7 @@ from elpio.operator.common import (
     refuse,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
-from elpio.task import env_names, render_task, secret_keys
+from elpio.task import env_names, malformed_address, render_task, secret_keys
 
 # How long a dispatcher that is starting may leave a task Ready.
 _START_SECONDS = 90
@@ -91,6 +91,11 @@ def _available(deployment: Optional[Dict[str, Any]], was_ready: bool) -> bool:
 
 
 def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> State:
+    if malformed_address(spec):
+        return False, "InvalidAddress", (
+            "broker.address must be one server, as host:port; for NATS it can have a scheme and a user. "
+            "Nothing was applied"
+        )
     missing = _secrets_state(namespace, spec)
     if missing:
         return missing
@@ -105,7 +110,27 @@ def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> S
         return False, "DispatcherNotRunning", (
             f"the dispatcher does not stay up: see kubectl logs deployment/{name}"
         )
-    return True, "Reconciled", f"dispatcher on queue {spec.queue}"
+    message = f"dispatcher on queue {spec.queue}"
+    auth = spec.broker.auth
+    if spec.broker.type == "rabbitmq" and not (auth.username or env_names(spec)):
+        message += "; broker.auth is not set, so RabbitMQ gets its default account, guest"
+    return True, "Reconciled", message
+
+
+def _tell_unverified(patch, status, spec: TaskSpec, body) -> None:
+    """Show a task that trusts any server: a condition, and one event."""
+    kind, tls = "BrokerVerified", spec.broker.tls
+    known = [c for c in patch.status["conditions"] if c.get("type") != kind]
+    if tls.enabled and tls.insecureSkipVerify:
+        message = (
+            "broker.tls.insecureSkipVerify is set: the certificate of the broker is not verified, "
+            "so another server could take its place and read the credentials"
+        )
+        told = condition(kind, False, reason="InsecureSkipVerify", message=message)
+        if not any(c.get("type") == kind for c in status.get("conditions") or []):
+            kopf.warn(body, reason="InsecureSkipVerify", message=message)
+        known = merge_conditions(status.get("conditions"), [*known, told], now_rfc3339())
+    patch.status["conditions"] = known
 
 
 def _write_state(patch, status, state: State) -> None:
@@ -125,7 +150,7 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
     parsed = TaskSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTask", name, meta["uid"])
 
-    objects = render_task(name, namespace, parsed, owner=owner)
+    objects = [] if malformed_address(parsed) else render_task(name, namespace, parsed, owner=owner)
     try:
         apply_all(objects, logger, "task child")
     except NameTaken as exc:
@@ -135,6 +160,7 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
     patch.status["scheduled"] = bool(parsed.schedule)
     patch.status["observedGeneration"] = meta.get("generation")
     _write_state(patch, status, _task_state(name, namespace, parsed, bool(status.get("ready"))))
+    _tell_unverified(patch, status, parsed, body)
     return {"queue": parsed.queue, "objects": len(objects)}
 
 

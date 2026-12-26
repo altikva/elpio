@@ -17,10 +17,11 @@ Spec in → object dicts out, no cluster calls.
 
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
-from elpio.models.task import TaskSpec
+from elpio.models.task import HOST_PORT, TaskSpec
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 
@@ -31,6 +32,20 @@ _NATS_MONITORING_PORT = 8222
 # Read by KEDA from the dispatcher's env, not by the dispatcher.
 _KEDA_HOST_ENV = "ELPIO_KEDA_RABBITMQ_HOST"
 _KEDA_TLS_ENV = "ELPIO_KEDA_TLS"
+
+
+def _server(spec: TaskSpec) -> str:
+    """The server of the broker, without what the NATS client accepts around it."""
+    address = spec.broker.address
+    if spec.broker.type != "nats":
+        return address
+    # A scheme, a user and a path, which the client ignores. None of it goes to KEDA.
+    return re.split("[/?#]", re.sub("^[a-z]+://", "", address))[0].rpartition("@")[2]
+
+
+def malformed_address(spec: TaskSpec) -> bool:
+    """Whether the address is more than a server: it would end up in a URL of KEDA."""
+    return not re.fullmatch(HOST_PORT, _server(spec))
 
 
 def _seen_from_keda(address: str, namespace: str) -> str:
@@ -45,9 +60,8 @@ def _nats_monitoring(spec: TaskSpec, namespace: str) -> Dict[str, str]:
     """Where KEDA reads the state of the stream: the HTTP monitoring port."""
     address = spec.broker.monitoringAddress
     if not address:
-        # The client address may carry a scheme, credentials and several servers.
-        first = spec.broker.address.split(",")[0].rpartition("://")[2].rpartition("@")[2]
-        address = f"{first.partition(':')[0]}:{_NATS_MONITORING_PORT}"
+        host = re.sub(r":[0-9]+$", "", _server(spec))
+        address = f"{host}:{_NATS_MONITORING_PORT}"
     scheme, _, endpoint = address.rpartition("://")
     metadata = {"natsServerMonitoringEndpoint": _seen_from_keda(endpoint, namespace)}
     if scheme == "https":

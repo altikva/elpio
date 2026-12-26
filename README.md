@@ -165,7 +165,9 @@ Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 
 An `ElpioTenant` makes its namespace, and deleting the tenant deletes that namespace with all it
 holds. A namespace that already exists is refused (`NameTaken`). To hand it over, label it; it then
-stays when the tenant is deleted:
+stays when the tenant is deleted. The labels are the proof, for any object: whoever can set them can
+already change the object, and for a namespace that takes a right on the cluster, which the roles of a
+tenant do not give.
 
 ```bash
 kubectl label namespace <namespace> app.kubernetes.io/managed-by=elpio elpio.io/tenant=<tenant>
@@ -208,6 +210,22 @@ KEDA takes RabbitMQ credentials in a URL. With other characters than letters, di
 `._~!*+,;=-`, set `minReplicas` to 1 or more: the dispatcher then runs without KEDA. The same goes
 for a queue KEDA cannot reach. A dispatcher reads its credentials when it starts, so restart it after
 changing the Secret.
+
+What to know before you open tasks to several teams:
+
+- **Who can read a password.** The dispatcher container, and the `tick` container of a task with a
+  `schedule`, hold the credentials in their env vars, for RabbitMQ also inside a URL that KEDA needs
+  (`ELPIO_KEDA_RABBITMQ_HOST`). Anyone who can run a command in these pods can read them. The objects
+  only hold references, and the dispatcher does not log its env vars.
+- **RabbitMQ without `broker.auth`** gets `guest` with the password `guest`, the default account of
+  RabbitMQ and of its clients. The `Ready` condition says so. Set `broker.auth` outside of a test.
+- **`insecureSkipVerify`** trusts any server. The task then shows the condition `BrokerVerified` as
+  `False`, and an event.
+- **KEDA calls the address the task gives.** `address` and `monitoringAddress` only accept a server and
+  its port, but any server: whoever can create a task can make KEDA and the dispatcher try to connect to
+  a server they reach. The monitoring endpoint of NATS is read without credentials, over HTTP unless it
+  starts with `https://`. To close this, limit the egress of the `keda` namespace and of the namespaces
+  of your tasks with a `NetworkPolicy`; `ElpioTenant` only limits what comes in.
 
 ## NATS dead-letter subject
 

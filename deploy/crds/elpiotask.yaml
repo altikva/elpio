@@ -54,6 +54,7 @@ spec:
                         for RabbitMQ and Redis.
                     monitoringAddress:
                       type: string
+                      pattern: '^(https?://)?(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9._-]+)(:[0-9]+)?$'
                       description: >-
                         NATS only: host:port of the HTTP monitoring endpoint, that
                         KEDA reads. Defaults to port 8222 of the host in address.
