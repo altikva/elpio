@@ -100,6 +100,52 @@ start_client() {
 ask() { kubectl exec -n "$NS" client -- curl -sS -m 90 "$@"; }
 answers() { ask "http://$1.$NS.svc.cluster.local$2" | grep -q "$3"; }
 
+# A handler for the tasks, at http://counter/<prefix> for what it received.
+start_counter() {
+  kubectl apply -n "$NS" -f - <<'EOF'
+# Remembers each message id. Those that start with "bad" are always refused.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: counter }
+data:
+  counter.py: |
+    import collections, http.server, json
+    seen = collections.Counter()
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            seen[body["id"]] += 1
+            self.send_response(500 if body["id"].startswith("bad") else 200); self.end_headers()
+        def do_GET(self):
+            hits = [n for i, n in seen.items() if i.startswith(self.path[1:])]
+            self.send_response(200); self.end_headers()
+            self.wfile.write(f"{len(hits)} {sum(hits)}".encode())
+        def log_message(self, *args): pass
+    http.server.ThreadingHTTPServer(("", 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: counter }
+spec:
+  selector: { matchLabels: { app: counter } }
+  template:
+    metadata: { labels: { app: counter } }
+    spec:
+      containers:
+        - name: counter
+          image: python:3.12-alpine
+          command: [python, /src/counter.py]
+          readinessProbe: { tcpSocket: { port: 8080 }, periodSeconds: 3 }
+          volumeMounts: [{ name: src, mountPath: /src }]
+      volumes: [{ name: src, configMap: { name: counter } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: counter }
+spec: { selector: { app: counter }, ports: [{ port: 80, targetPort: 8080 }] }
+EOF
+}
+
 diagnose() {
   local code=$? pod
   [ "$code" -ne 0 ] || return 0
