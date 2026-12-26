@@ -1121,10 +1121,36 @@ def test_nothing_is_applied_when_the_cluster_cannot_say_what_is_there(cluster, e
 # -- ElpioTenant --------------------------------------------------------------
 
 
-def _reconcile_tenant(patch, spec, status=None):
+def _reconcile_tenant(patch, spec, status=None, meta=META):
     return tenant_handlers.reconcile_tenant(
-        spec=spec, meta=META, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY
+        spec=spec, meta=meta, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY
     )
+
+
+@pytest.mark.parametrize(
+    "created, managers, kept",
+    [
+        ("2026-01-02T03:04:04Z", [{"manager": "elpio"}], True),
+        ("2026-01-02T03:04:06Z", [{"manager": "kubectl-edit"}], False),
+        (NOW, [{"manager": "elpio"}, {"manager": "kubectl-create"}], True),
+        (NOW, [{"manager": "elpio"}, {"manager": "k3s", "subresource": "status"}], False),
+    ],
+)
+def test_tenant_does_not_own_a_namespace_older_than_itself(cluster, created, managers, kept):
+    """0.1.0 took it over: it is released, so it is not deleted with the tenant."""
+    owned = {"ownerReferences": [{"uid": "uid-1"}], "labels": {
+        "app.kubernetes.io/managed-by": "elpio", "elpio.io/tenant": "acme"}}
+    meta = {**owned, "name": "acme", "creationTimestamp": created, "managedFields": managers}
+    cluster.seed("v1", "Namespace", "acme", {"metadata": meta})
+    patch = kopf.Patch()
+
+    _reconcile_tenant(patch, {}, meta={**META, "creationTimestamp": NOW})
+
+    owners = {o["kind"]: "ownerReferences" in o["metadata"] for o in cluster.applied}
+    assert owners.pop("Namespace") is not kept
+    assert all(owners.values())
+    assert patch.status["ready"] is True
+    assert ("stays when" in _conditions(patch)["Ready"]["message"]) is kept
 
 
 @pytest.mark.parametrize("spec, namespace", [({}, "acme"), ({"namespace": "team-a"}, "team-a")])

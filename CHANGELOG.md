@@ -37,6 +37,20 @@ when its spec changes. `elpio install` from the 0.1.0 package did not work eithe
 To go back, stop the dispatchers, run `helm rollback`, set the 0.1.0 dispatcher image,
 and start them again. Leave the new CRDs in place.
 
+### Breaking changes
+- A resource whose object already exists, and was made by someone else, is refused with
+  the reason `NameTaken`. 0.1.0 replaced that object. Give the resource another name, or
+  remove or rename the object yourself.
+- An `ElpioTenant` is refused in the same way when its namespace already exists. Choose
+  another namespace, free that one yourself, or hand it over with two labels, see
+  "Tenants and existing namespaces" in the README.
+- A tenant of 0.1.0 that took over an existing namespace keeps working. 0.2.0 no longer
+  deletes that namespace with the tenant, and the state of the tenant says so. Check it
+  before you delete such a tenant: `kubectl get elpiotenant <tenant> -o yaml`. After a
+  return to 0.1.0, deleting the tenant deletes the namespace again: save it first.
+- Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
+  made: it is deleted with its resource. Save what you need before you delete it.
+
 ### Known limits
 - Function builds are checked end to end on kind clusters, with the Knative engine and
   on volumes that belong to root. The disk of a cloud provider has not been tested.
@@ -89,6 +103,7 @@ and start them again. Leave the new CRDs in place.
   object of the same kind and name, such as a `Deployment` or a namespace, and to
   delete it with itself. It now changes nothing and is not `Ready`, with the reason
   `NameTaken` and the name of the object. Objects made by 0.1.0 are recognised.
+- `ElpioTenant`: a namespace that is older than its tenant is no longer deleted with it.
 - NATS dispatcher: it exits after five seconds without a first connection, where it
   tried for two minutes a server that refuses its password.
 - Operator RBAC: one more right, to read, create and patch the `triggerauthentications` of KEDA.
