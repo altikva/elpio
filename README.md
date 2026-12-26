@@ -160,6 +160,16 @@ elpio delete hello
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
 
+## Tenants and existing namespaces
+
+An `ElpioTenant` makes its namespace, and deleting the tenant deletes that namespace with all it
+holds. A namespace that already exists is refused (`NameTaken`). To hand it over, label it; it then
+stays when the tenant is deleted:
+
+```bash
+kubectl label namespace <namespace> app.kubernetes.io/managed-by=elpio elpio.io/tenant=<tenant>
+```
+
 ## Task brokers
 
 An `ElpioTask` reads its queue from Redis, RabbitMQ or NATS JetStream. By default it rests at zero:

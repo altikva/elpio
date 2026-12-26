@@ -24,6 +24,7 @@ All notable changes to Elpio are documented here. Format loosely follows
   object of the same kind and name, such as a `Deployment` or a namespace, and to
   delete it with itself. It now changes nothing and is not `Ready`, with the reason
   `NameTaken` and the name of the object. Objects made by 0.1.0 are recognised.
+- `ElpioTenant`: a namespace that is older than its tenant is no longer deleted with it.
 - NATS dispatcher: it exits after five seconds without a first connection, where it
   tried for two minutes a server that refuses its password.
 - Operator RBAC: one more right, to read, create and patch the `triggerauthentications` of KEDA.
