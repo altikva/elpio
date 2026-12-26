@@ -120,6 +120,9 @@ diagnose() {
   kubectl logs -n elpio-system deploy/elpio-operator --tail=300
   kubectl logs -n elpio-system deploy/elpio-webhook --tail=50
   echo "::endgroup::"
+  echo "::group::dispatchers"
+  kubectl logs -n "$NS" -l elpio.io/task --all-containers --prefix --tail=40
+  echo "::endgroup::"
   echo "::group::build pods"
   for pod in $(kubectl get pods -n "$NS" -l tekton.dev/pipelineRun -o name); do
     echo "--- $pod"

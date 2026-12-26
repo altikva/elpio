@@ -74,6 +74,10 @@ stop_probe() {
   [ "$bad" = "0" ] || fail "$1: the service stopped answering during the switch"
 }
 
+step "The KEDA engine, RabbitMQ and NATS, on a cluster of their own"
+CLUSTER=elpio-checks-queues bash "$(dirname "$0")/upgrade-queues.sh"
+kind delete cluster --name elpio-checks-queues
+
 step "Cluster, Knative, KEDA, Tekton, cert-manager"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
 local_registry
