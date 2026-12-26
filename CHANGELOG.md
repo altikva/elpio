@@ -10,6 +10,8 @@ All notable changes to Elpio are documented here. Format loosely follows
   so the command only worked from a clone. The operator it installs now has the
   version of the package, where it was `latest`: running `elpio install` again
   with a newer version upgrades the operator.
+- `elpio logs` shows the logs of a service on the Knative engine. It looked for a
+  label the pods do not have, and printed nothing.
 - Helm chart: `helm upgrade --reuse-values` from 0.1.0 no longer fails on the
   missing `spero` values.
 - `ElpioService`: `externalSecrets` is written as `external-secrets.io/v1`. The
