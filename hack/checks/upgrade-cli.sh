@@ -5,8 +5,9 @@
 # __copyright__ = "Copyright 2026 ALTIKVA."
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# Description: The upgrade from 0.1.0 with the command line instead of the chart:
-#              the package is installed alone, away from the repository.
+# Description: The command line, from the built package installed alone: the
+#              quickstart of the README on an empty cluster, then the upgrade
+#              from 0.1.0 on another.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
@@ -23,7 +24,49 @@ operator_runs() {
   echo "ok: the operator in the cluster is $1"
 }
 
-step "Cluster, Knative"
+step "The package, away from the repository"
+uv build -q --wheel --out-dir "$WORK/dist" "$PRODUCT_DIR"
+wheel=$(echo "$WORK"/dist/elpio-"$VERSION"-*.whl)
+unzip -q "$wheel" 'elpio/manifests/*' -d "$WORK/unpacked"
+for part in crds operator; do
+  diff -r "$PRODUCT_DIR/deploy/$part" "$WORK/unpacked/elpio/manifests/$part" || fail "the package does not hold deploy/$part"
+done
+export UV_TOOL_DIR="$WORK/tools" UV_TOOL_BIN_DIR="$WORK/bin"
+export PATH="$WORK/bin:$PATH"
+uv tool install -q "$wheel"
+cd "$WORK"
+home=$("$WORK/tools/elpio/bin/python" -c 'import elpio, os; print(os.path.dirname(elpio.__file__))')
+case "$home" in "$WORK/tools/"*) ;; *) fail "elpio runs from $home, not from the installed package" ;; esac
+[ "$(elpio version 2>/dev/null)" = "$VERSION" ] || fail "the installed package is not $VERSION"
+note "elpio $VERSION installed from $(basename "$wheel"), manifests included"
+
+step "The quickstart of the README, on an empty cluster"
+create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
+install_serving
+load_product_images
+start_client
+# The first service the README shows, as it is written there.
+awk '/^```yaml$/ { on = 1; next } /^```$/ { if (on) exit } on' "$PRODUCT_DIR/README.md" >hello.yaml
+cat hello.yaml
+elpio install
+operator_runs "$VERSION"
+elpio deploy -f hello.yaml
+ready() { [ "$(kubectl get esvc hello -n default -o jsonpath='{.status.ready}')" = true ]; }
+until_ok 300 "the service is Ready" ready
+elpio services | tee services.txt
+grep -q hello services.txt || fail "elpio services does not list the service"
+elpio status hello | tee status.txt
+grep -qE "hello +true +knative" status.txt || fail "elpio status does not show the service ready"
+ask http://hello.default.svc.cluster.local | grep -q Hello || fail "the service does not answer"
+elpio logs hello | tee logs.txt
+grep -qi "hello" logs.txt || fail "elpio logs shows nothing of the service"
+elpio delete hello
+left() { [ -z "$(kubectl get esvc,ksvc -n default -o name)" ]; }
+until_ok 60 "the service is gone" left
+note "the quickstart of the README works to the end"
+kind delete cluster --name "$CLUSTER"
+
+step "Another cluster, for the upgrade"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
 install_serving
 start_client
@@ -35,7 +78,6 @@ docker tag "$IMAGE:$OLD" "$IMAGE:latest"
 kind load docker-image "$IMAGE:latest" --name "$CLUSTER"
 mkdir "$WORK/old"
 git -C "$PRODUCT_DIR" archive "v$OLD" deploy | tar -x -C "$WORK/old"
-cd "$WORK"
 if uvx "elpio@$OLD" install; then fail "the published $OLD installs without a clone: this check is out of date"; fi
 note "the published $OLD cannot install without a clone"
 uvx "elpio@$OLD" install --manifests "$WORK/old/deploy"
@@ -53,8 +95,6 @@ uid=$(field ksvc/hello '{.metadata.uid}')
 
 step "Elpio $VERSION, from its package alone"
 load_product_images
-uv build -q --wheel --out-dir "$WORK/dist" "$PRODUCT_DIR"
-elpio() { uvx --from "$WORK"/dist/elpio-"$VERSION"-*.whl elpio "$@"; }
 elpio install
 operator_runs "$VERSION"
 [ "$(field ksvc/hello '{.metadata.uid}')" = "$uid" ] || fail "the service was recreated"
