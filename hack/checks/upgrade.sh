@@ -43,11 +43,17 @@ expect_received() {
   [ "$count" = "$1" ] || fail "$2: the handler received ${count:-0} messages, expected $1"
   echo "ok: $2: $1 messages received in all"
 }
+# The task without a port has a queue and a count of its own.
+portless_received() { [ "$(redis GET received-portless | tr -dc '0-9')" = "$1" ]; }
+one_portless() { [ "$(kubectl get pods -n "$NS" -l app=portless -o jsonpath='{.items[*].spec.containers[0].image}')" = "ghcr.io/altikva/elpio-dispatcher:$VERSION" ]; }
+portless_state() { field elpiotask/portless "{.status.conditions[?(@.type==\"Ready\")].$1}"; }
+portless_is() { [ "$(portless_state reason)" = "$1" ]; }
+portless_told() { [[ "$(portless_state message)" == *"host:port"*"still reads the queue at its previous address"* ]]; }
 UIDS='{range .items[*]}{.metadata.namespace}/{.kind}/{.metadata.name} {.metadata.uid}{"\n"}{end}'
 identities() {
   kubectl get elpiotenants -o jsonpath="$UIDS"
   kubectl get esvc,efn,elpiotasks,ksvc,scaledobject -n "$NS" -o jsonpath="$UIDS"
-  kubectl get deploy -n "$NS" -l elpio.io/task=worker -o jsonpath="$UIDS"
+  kubectl get deploy -n "$NS" -l elpio.io/task -o jsonpath="$UIDS"
   kubectl get ns --field-selector metadata.name=team -o jsonpath="$UIDS"
   kubectl get sa,role,rolebinding,resourcequota,limitrange,networkpolicy -n team -o jsonpath="$UIDS"
 }
@@ -122,9 +128,10 @@ data:
     import http.server, socket
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
-            self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            key = b"received-portless" if b"portless" in body else b"received"
             with socket.create_connection(("redis", 6379)) as s:
-                s.sendall(b"INCR received\r\n"); s.recv(64)
+                s.sendall(b"INCR " + key + b"\r\n"); s.recv(64)
             self.send_response(200); self.end_headers()
     http.server.ThreadingHTTPServer(("", 8080), Handler).serve_forever()
 ---
@@ -164,6 +171,17 @@ spec:
   handlerService: counter
   dispatcherImage: ghcr.io/altikva/elpio-dispatcher:$OLD
 ---
+# Without a port: $OLD ran it at one replica, $VERSION refuses it.
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTask
+metadata: { name: portless }
+spec:
+  broker: { type: redis, address: "redis.$NS.svc.cluster.local" }
+  queue: portless
+  handlerService: counter
+  minReplicas: 1
+  dispatcherImage: ghcr.io/altikva/elpio-dispatcher:$OLD
+---
 apiVersion: elpio.io/v1alpha1
 kind: ElpioFunction
 metadata: { name: fn }
@@ -188,6 +206,8 @@ until_ok 60 "the task is reconciled" kubectl get scaledobject/worker -n "$NS"
 push 3
 drained "$OLD"
 expect_received 3 "$OLD"
+redis RPUSH portless '{"portless": 1}' >/dev/null
+until_ok 180 "a task without a port works on $OLD" portless_received 1
 for _ in $(seq 100); do
   phase=$(field efn/fn '{.status.phase}')
   case "$phase" in BuildFailed | Ready) break ;; esac
@@ -225,6 +245,29 @@ drained "$VERSION"
 expect_received 7 "$VERSION"
 kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"env\":[{\"name\":\"TARGET\",\"value\":\"$VERSION\"}]}}"
 until_ok 180 "a change to the service goes through" answers hello / "Hello $VERSION"
+
+step "The task without a port, after the upgrade"
+until_ok 60 "it is refused" portless_is InvalidAddress
+until_ok 30 "its state says what to write, and that its dispatcher goes on" portless_told
+redis RPUSH portless '{"portless": 2}' >/dev/null
+until_ok 180 "its dispatcher still handles a message" portless_received 2
+image='{.spec.template.spec.containers[0].image}'
+kubectl patch elpiotask portless -n "$NS" --type merge \
+  -p "{\"spec\":{\"dispatcherImage\":\"ghcr.io/altikva/elpio-dispatcher:$VERSION\"}}"
+sleep 30
+is deploy/portless "$image" "ghcr.io/altikva/elpio-dispatcher:$OLD" || fail "a refused task was changed"
+kubectl patch elpiotask portless -n "$NS" --type merge \
+  -p "{\"spec\":{\"broker\":{\"address\":\"redis.$NS.svc.cluster.local:6379\"}}}"
+until_ok 60 "with its port, the change goes through" is deploy/portless "$image" "ghcr.io/altikva/elpio-dispatcher:$VERSION"
+until_ok 120 "and it is ready" portless_is Reconciled
+# A dispatcher of $OLD that is stopping could take the message with it.
+until_ok 120 "and only the new dispatcher is left" one_portless
+redis RPUSH portless '{"portless": 3}' >/dev/null
+until_ok 180 "and it handles a message" portless_received 3
+note "a Redis task without a port runs on $OLD; on $VERSION it is refused, says what to write, and its dispatcher goes on until the port is there"
+# It has nothing to show in the way back.
+kubectl delete elpiotask portless -n "$NS" --wait
+sed -i '/\/portless /d' "$WORK/before"
 
 step "The function that $OLD could not run"
 kubectl patch efn fn -n "$NS" --type merge -p '{"spec":{"source":{"git":{"subPath":"nodejs/npm"}}}}'
