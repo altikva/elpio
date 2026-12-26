@@ -49,12 +49,12 @@ jobs:
           ASKED: ${{ inputs.checks }}
         run: |
           set -f
-          known=" upgrade addons root-volume current-e2e current-addons "
+          known=" upgrade addons root-volume current-e2e current-addons queues "
           list=""
           for name in $ASKED; do
             case "$known" in
               *" $name "*) list="$list\"$name\"," ;;
-              *) echo "::error::unknown trial: only upgrade, addons, root-volume, current-e2e, current-addons"; exit 1 ;;
+              *) echo "::error::unknown trial: only upgrade, addons, root-volume, current-e2e, current-addons, queues"; exit 1 ;;
             esac
           done
           if [ -z "$list" ]; then echo "::error::no trial asked for"; exit 1; fi
