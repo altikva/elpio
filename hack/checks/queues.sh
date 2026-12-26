@@ -29,10 +29,10 @@ secret() { # <name> <password>
   kubectl create secret generic "$1" -n "$NS" --from-literal=BROKER_USER=app --from-literal=BROKER_PASSWORD="$2" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
-task() { # <name> <kind> <mode> <replicas at rest> [secret] [CA secret]
+task() { # <name> <kind> <mode> <replicas at rest> [secret] [CA secret] [skip verification]
   local auth="" tls=""
   [ "$3" = open ] || auth="auth: { secretName: ${5:-broker}, usernameEnv: BROKER_USER, passwordEnv: BROKER_PASSWORD }"
-  [ "$3" != tls ] || tls="tls: { enabled: true, caSecretName: ${6:-broker-ca} }"
+  [ "$3" != tls ] || tls="tls: { enabled: true, caSecretName: ${6:-broker-ca}, insecureSkipVerify: ${7:-false} }"
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: elpio.io/v1alpha1
 kind: ElpioTask
@@ -266,6 +266,31 @@ for kind in redis rabbitmq; do
   until_ok 180 "$kind: at zero, a wrong password is told" says "bad-$kind" QueueNotWatched
 done
 note "KEDA $KEDA_VERSION: a missing Secret or key, a wrong password and a wrong CA are told in the state of the task"
+
+step "A broker that is not verified, and an address that is not one"
+for kind in $KINDS; do
+  queues "$kind" tls "loose-$kind" setup
+  task "loose-$kind" "$kind" tls 0 broker other-ca true
+done
+for kind in $KINDS; do
+  until_ok 60 "$kind: the task says that its broker is not verified" is "elpiotask/loose-$kind" '{.status.conditions[?(@.type=="BrokerVerified")].reason}' InsecureSkipVerify
+  until_ok 120 "$kind: ready without verification" says "loose-$kind" Reconciled
+  queues "$kind" tls "loose-$kind"
+  until_ok 180 "$kind: the message was handled without verification" delivered "loose-$kind"
+done
+# A NATS address with a path ran in 0.1.0; the other two stopped the dispatcher.
+for kind in $KINDS; do
+  queues "$kind" open "path-$kind" setup
+  task "path-$kind" "$kind" open 0
+  until_ok 120 "$kind: a task with a good address is ready" says "path-$kind" Reconciled
+  kubectl patch elpiotask "path-$kind" -n "$NS" --type merge -p "{\"spec\":{\"broker\":{\"address\":\"$kind-open.$NS:$(port "$kind" open)/other\"}}}"
+done
+for kind in redis rabbitmq; do
+  until_ok 60 "$kind: an address with a path is refused" says "path-$kind" InvalidAddress
+done
+queues nats open path-nats
+until_ok 180 "nats: an address with a path is served" delivered path-nats
+note "KEDA $KEDA_VERSION: without verification a message is handled, at zero too, and the task says so; an address with a path is refused, or served on NATS"
 
 step "A Deployment that has the name of a task"
 kubectl create deployment taken -n "$NS" --image=registry.k8s.io/pause:3.10 >/dev/null
