@@ -201,7 +201,7 @@ push 4
 start_probe
 kubectl apply -f "$PRODUCT_DIR/deploy/crds"
 helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system \
-  --set functions.enabled=true --wait --timeout 5m
+  --reuse-values --wait --timeout 5m
 kubectl apply -n "$NS" -f "$PRODUCT_DIR/deploy/tekton"
 operator=$(field deploy/elpio-operator '{.spec.template.spec.containers[0].image}' elpio-system)
 [ "$operator" = "ghcr.io/altikva/elpio:$VERSION" ] || fail "the operator runs $operator"
@@ -246,3 +246,7 @@ until_ok 180 "a change to the service goes through on $OLD" answers hello / "Hel
 answers fn /actuator/health '"status":"UP"' || fail "the function built by $VERSION no longer answers"
 note "after the rollback the function still answers; its phase is $(field efn/fn '{.status.phase}')"
 echo "Upgrade and rollback went as expected."
+
+step "The same upgrade with the command line, on a cluster of its own"
+kind delete cluster --name "$CLUSTER"
+CLUSTER=elpio-checks-cli bash "$(dirname "$0")/upgrade-cli.sh"
