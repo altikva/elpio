@@ -1023,6 +1023,14 @@ def test_task_stays_ready_while_a_woken_dispatcher_starts(cluster, events):
     assert not events
 
 
+@pytest.mark.parametrize("live, floor, applied", [(4, 0, 4), (0, 0, 0), (0, 1, 1), (3, 1, 3)])
+def test_reconcile_keeps_the_size_the_autoscaler_gave(cluster, live, floor, applied):
+    _seed_task(cluster, replicas=live, available=live)
+    _reconcile_task(kopf.Patch(), spec={**TASK_SPEC, "minReplicas": floor})
+    deployment = next(o for o in cluster.applied if o["kind"] == "Deployment")
+    assert deployment["spec"]["replicas"] == applied
+
+
 def test_task_without_children_yet_is_not_ready(cluster):
     patch = kopf.Patch()
     _reconcile_task(patch)

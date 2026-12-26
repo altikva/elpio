@@ -17,6 +17,9 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioTask` is `Ready` when its Secrets are complete, KEDA can watch the queue of a
   task that rests at zero, and the dispatcher stays up. It used to be `Ready` as soon
   as its objects were applied. The condition says what is missing.
+- KEDA engine and `ElpioTask`: a change to the resource, or a restart of the operator,
+  no longer sets the number of pods back to its minimum, zero by default, while they
+  are at work.
 - NATS dispatcher: it exits after five seconds without a first connection, where it
   tried for two minutes a server that refuses its password.
 - Operator RBAC: one more right, to create and patch the `triggerauthentications` of KEDA.
