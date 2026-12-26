@@ -10,16 +10,104 @@
 
 Render the dispatcher Deployment + KEDA ScaledObject (+ CronJob when scheduled),
 own them, and server-side apply. Same declarative model as the other handlers.
+
+``Ready`` says whether a message put in the queue would be handled: the Secrets
+are there, KEDA can watch the queue of a task that rests at zero, and the
+dispatcher stays up. No message carries a value read from a Secret.
 """
 
 from __future__ import annotations
 
+import base64
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional, Tuple
+
 import kopf
 
+from elpio.k8s import get_object
 from elpio.models.task import GROUP, PLURAL, VERSION, TaskSpec
-from elpio.operator.common import apply_all, owner_reference
+from elpio.operator.common import apply_all, child_ready, owner_reference
 from elpio.status import condition, merge_conditions, now_rfc3339
-from elpio.task import render_task
+from elpio.task import env_names, render_task, secret_keys
+
+# How long a dispatcher that is starting may leave a task Ready.
+_START_SECONDS = 90
+# What a connection string carries as is.
+_URL_SAFE = re.compile(rb"[A-Za-z0-9._~!*+,;=-]*")
+
+State = Tuple[bool, str, str]
+
+
+def _secrets_state(namespace: str, spec: TaskSpec) -> Optional[State]:
+    """What is missing from the Secrets the task names, or ``None``."""
+    auth = spec.broker.auth
+    if env_names(spec) and not auth.secretName:
+        return False, "SecretNotNamed", "broker.auth.secretName must name the Secret that holds " + ", ".join(
+            env_names(spec)
+        )
+    for secret_name, keys in secret_keys(spec).items():
+        secret = get_object("v1", "Secret", secret_name, namespace)
+        if secret is None:
+            return False, "SecretNotFound", f"no Secret {secret_name} in the namespace {namespace}"
+        data = secret.get("data") or {}
+        missing = [key for key in keys if not data.get(key)]
+        if missing:
+            return False, "SecretKeyMissing", f"the Secret {secret_name} has no value for: {', '.join(missing)}"
+        if spec.minReplicas > 0 or spec.broker.type != "rabbitmq" or secret_name != auth.secretName:
+            continue
+        for key in filter(None, (auth.usernameEnv, auth.passwordEnv)):
+            if not _URL_SAFE.fullmatch(base64.b64decode(data[key])):
+                return False, "UnsupportedCredentials", (
+                    f"KEDA cannot use the key {key} of the Secret {secret_name}: RabbitMQ credentials go in a "
+                    "URL, so use letters, digits and ._~!*+,;=- only, or set minReplicas to 1 or more"
+                )
+    return None
+
+
+def _available(deployment: Optional[Dict[str, Any]], was_ready: bool) -> bool:
+    """Whether the dispatcher runs, when at least one is asked for."""
+    if not deployment:
+        return False
+    if not (deployment.get("spec") or {}).get("replicas"):
+        return True
+    status = deployment.get("status") or {}
+    if status.get("availableReplicas"):
+        return True
+    # Woken from zero a moment ago: not a reason to call the task broken.
+    for cond in status.get("conditions") or []:
+        if cond.get("type") == "Available" and cond.get("lastTransitionTime"):
+            since = datetime.fromisoformat(str(cond["lastTransitionTime"]).replace("Z", "+00:00"))
+            return was_ready and (datetime.now(timezone.utc) - since).total_seconds() < _START_SECONDS
+    return was_ready
+
+
+def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> State:
+    missing = _secrets_state(namespace, spec)
+    if missing:
+        return missing
+    if spec.minReplicas == 0 and not child_ready(
+        get_object("keda.sh/v1alpha1", "ScaledObject", name, namespace)
+    ):
+        return False, "QueueNotWatched", (
+            f"KEDA cannot watch the queue {spec.queue} yet, so no dispatcher starts. If this lasts, "
+            f"kubectl describe scaledobject {name} says why; minReplicas set to 1 or more does without KEDA"
+        )
+    if not _available(get_object("apps/v1", "Deployment", name, namespace), was_ready):
+        return False, "DispatcherNotRunning", (
+            f"the dispatcher does not stay up: see kubectl logs deployment/{name}"
+        )
+    return True, "Reconciled", f"dispatcher on queue {spec.queue}"
+
+
+def _write_state(patch, status, state: State) -> None:
+    ready, reason, message = state
+    patch.status["ready"] = ready
+    patch.status["conditions"] = merge_conditions(
+        status.get("conditions"),
+        [condition("Ready", ready, reason=reason, message=message)],
+        now_rfc3339(),
+    )
 
 
 @kopf.on.create(GROUP, VERSION, PLURAL)
@@ -35,10 +123,18 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, **_):
     patch.status["queue"] = parsed.queue
     patch.status["scheduled"] = bool(parsed.schedule)
     patch.status["observedGeneration"] = meta.get("generation")
-    patch.status["ready"] = True
-    patch.status["conditions"] = merge_conditions(
-        status.get("conditions"),
-        [condition("Ready", True, reason="Reconciled", message=f"dispatcher on queue {parsed.queue}")],
-        now_rfc3339(),
-    )
+    _write_state(patch, status, _task_state(name, namespace, parsed, bool(status.get("ready"))))
     return {"queue": parsed.queue, "objects": len(objects)}
+
+
+@kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
+def settle_task(spec, status, name, namespace, patch, logger, body, **_):
+    """Follow the Secrets, KEDA and the dispatcher, which change on their own."""
+    state = _task_state(name, namespace, TaskSpec.from_cr(dict(spec)), bool(status.get("ready")))
+    ready, reason, message = state
+    known = next((c for c in status.get("conditions") or [] if c.get("type") == "Ready"), {})
+    if (ready, reason, message) == (status.get("ready"), known.get("reason"), known.get("message")):
+        return
+    logger.info("ElpioTask %s/%s: %s", namespace, name, reason)
+    _write_state(patch, status, state)
+    kopf.event(body, type="Normal" if ready else "Warning", reason="Ready" if ready else reason, message=message)

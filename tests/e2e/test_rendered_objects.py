@@ -84,6 +84,15 @@ def _rendered():
         spec = TaskSpec.from_cr({**TASK, "broker": {"type": broker, "address": "broker.infra:1234"}})
         for obj in render_task("check", NS, spec):
             yield f"task-{broker}", obj
+        access = {
+            "auth": {"secretName": "mq", "usernameEnv": "USER", "passwordEnv": "PASS"},
+            "tls": {"enabled": True, "caSecretName": "mq-ca"},
+        }
+        spec = TaskSpec.from_cr(
+            {**TASK, "broker": {"type": broker, "address": "broker.infra:1234", **access}}
+        )
+        for obj in render_task("check", NS, spec):
+            yield f"task-{broker}-secured", obj
     for obj in render_tenant("check", TenantSpec.from_cr(TENANT)):
         # The tenant namespace does not exist in a dry run.
         if obj["kind"] != "Namespace":

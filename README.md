@@ -159,6 +159,44 @@ elpio delete hello
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
 
+## Task brokers
+
+An `ElpioTask` reads its queue from Redis, RabbitMQ or NATS JetStream. By default it rests at zero:
+KEDA watches the queue and starts a dispatcher when a message waits. The task is `Ready` once KEDA
+can watch the queue and its dispatcher stays up; otherwise its `Ready` condition says what to change.
+
+`broker.address` is `host:port`. **NATS** needs the HTTP monitoring endpoint of the server too, since
+KEDA reads the stream there: port 8222 of the same host, unless `broker.monitoringAddress` says
+otherwise. Set `broker.stream` when the stream is not named like the queue, and `broker.account` when
+the server configures accounts.
+
+**Credentials and TLS** come from Secrets of the task's namespace
+([example](examples/task-secure-broker.yaml)):
+
+```yaml
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTask
+metadata: { name: emails }
+spec:
+  queue: emails
+  handlerService: mailer
+  broker:
+    type: rabbitmq
+    address: rabbitmq.infra:5671
+    auth:
+      secretName: rabbitmq-emails
+      usernameEnv: BROKER_USER       # keys of that Secret
+      passwordEnv: BROKER_PASSWORD
+    tls:
+      enabled: true                  # the certificate is verified
+      caSecretName: rabbitmq-ca      # its ca.crt key; without it, the public CAs
+```
+
+KEDA takes RabbitMQ credentials in a URL. With other characters than letters, digits and
+`._~!*+,;=-`, set `minReplicas` to 1 or more: the dispatcher then runs without KEDA. The same goes
+for a queue KEDA cannot reach. A dispatcher reads its credentials when it starts, so restart it after
+changing the Secret.
+
 ## NATS dead-letter subject
 
 An `ElpioTask` with a `nats` broker consumes the JetStream subject named by
@@ -166,7 +204,7 @@ An `ElpioTask` with a `nats` broker consumes the JetStream subject named by
 stream must cover both subjects, and Elpio does not create it. For `queue: jobs`:
 
 ```bash
-nats stream add JOBS --subjects "jobs,jobs.dead" --defaults
+nats stream add jobs --subjects "jobs,jobs.dead" --defaults
 ```
 
 Without a stream on `<queue>.dead` the dead-letter publish fails. The message is

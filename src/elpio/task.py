@@ -18,46 +18,150 @@ Spec in → object dicts out, no cluster calls.
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 
 from elpio.models.task import TaskSpec
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 
+# The key cert-manager and Kubernetes use for a CA bundle.
+CA_KEY = "ca.crt"
+_CA_DIR = "/etc/elpio/broker-ca"
+_NATS_MONITORING_PORT = 8222
+# Read by KEDA from the dispatcher's env, not by the dispatcher.
+_KEDA_HOST_ENV = "ELPIO_KEDA_RABBITMQ_HOST"
+_KEDA_TLS_ENV = "ELPIO_KEDA_TLS"
 
-def _keda_trigger(spec: TaskSpec) -> Dict[str, Any]:
+
+def _seen_from_keda(address: str, namespace: str) -> str:
+    """KEDA runs in another namespace: a bare Service name needs its own."""
+    host, colon, port = address.partition(":")
+    if "." not in host and "[" not in host:
+        host = f"{host}.{namespace}"
+    return f"{host}{colon}{port}"
+
+
+def _nats_monitoring(spec: TaskSpec, namespace: str) -> Dict[str, str]:
+    """Where KEDA reads the state of the stream: the HTTP monitoring port."""
+    address = spec.broker.monitoringAddress
+    if not address:
+        # The client address may carry a scheme, credentials and several servers.
+        first = spec.broker.address.split(",")[0].rpartition("://")[2].rpartition("@")[2]
+        address = f"{first.partition(':')[0]}:{_NATS_MONITORING_PORT}"
+    scheme, _, endpoint = address.rpartition("://")
+    metadata = {"natsServerMonitoringEndpoint": _seen_from_keda(endpoint, namespace)}
+    if scheme == "https":
+        metadata["useHttps"] = "true"
+    return metadata
+
+
+def _rabbitmq_host(spec: TaskSpec, namespace: str) -> str:
+    """The connection string KEDA needs, with its credentials left as references.
+
+    KEDA takes RabbitMQ credentials in this string only. It reads the string from
+    the dispatcher's env and expands ``$(VAR)`` like the kubelet does, so the
+    values stay in the Secret.
+    """
+    auth = spec.broker.auth
+    user = f"$({auth.usernameEnv})" if auth.usernameEnv else quote(auth.username or "guest", safe="")
+    if auth.passwordEnv:
+        password = f"$({auth.passwordEnv})"
+    else:
+        password = "" if (auth.username or auth.usernameEnv) else "guest"
+    scheme = "amqps" if spec.broker.tls.enabled else "amqp"
+    return f"{scheme}://{user}:{password}@{_seen_from_keda(spec.broker.address, namespace)}"
+
+
+def _keda_trigger(name: str, namespace: str, spec: TaskSpec) -> Dict[str, Any]:
     """Translate the broker into a KEDA trigger. Queue-depth driven."""
     depth = str(spec.rateLimit or 5)
-    if spec.broker.type == "redis":
+    auth, tls = spec.broker.auth, spec.broker.tls
+    if spec.broker.type == "nats":
         return {
+            "type": "nats-jetstream",
+            "metadata": {
+                **_nats_monitoring(spec, namespace),
+                "account": spec.broker.account,
+                "stream": spec.broker.stream or spec.queue,
+                "consumer": f"{spec.queue}-workers",
+                "lagThreshold": depth,
+            },
+        }
+    if spec.broker.type == "redis":
+        trigger: Dict[str, Any] = {
             "type": "redis",
             "metadata": {
-                "address": spec.broker.address,
+                "address": _seen_from_keda(spec.broker.address, namespace),
                 "listName": spec.queue,
                 "listLength": depth,
             },
         }
-    if spec.broker.type == "rabbitmq":
-        return {
+        if auth.usernameEnv or auth.username:
+            trigger["metadata"]["usernameFromEnv"] = auth.usernameEnv or "ELPIO_BROKER_USERNAME"
+        if auth.passwordEnv:
+            trigger["metadata"]["passwordFromEnv"] = auth.passwordEnv
+        # KEDA refuses enableTLS next to the TLS of a TriggerAuthentication.
+        if tls.enabled and not _has_trigger_auth(spec):
+            trigger["metadata"]["enableTLS"] = "true"
+    else:
+        trigger = {
             "type": "rabbitmq",
             "metadata": {
-                "host": spec.broker.address,
+                "hostFromEnv": _KEDA_HOST_ENV,
                 "queueName": spec.queue,
-                "queueLength": depth,
+                "mode": "QueueLength",
+                "value": depth,
             },
         }
-    # default: nats jetstream
+    if tls.enabled and tls.insecureSkipVerify:
+        trigger["metadata"]["unsafeSsl"] = "true"
+    if _has_trigger_auth(spec):
+        trigger["authenticationRef"] = {"name": name}
+    return trigger
+
+
+def _has_trigger_auth(spec: TaskSpec) -> bool:
+    """Whether KEDA needs TLS settings that a trigger alone cannot carry."""
+    tls = spec.broker.tls
+    if not tls.enabled or spec.broker.type == "nats":
+        return False
+    if tls.insecureSkipVerify:
+        # For Redis enableTLS and unsafeSsl are enough.
+        return spec.broker.type == "rabbitmq"
+    return bool(tls.caSecretName)
+
+
+def _trigger_auth(name: str, namespace: str, spec: TaskSpec, labels: Dict[str, str]) -> Dict[str, Any]:
+    tls = spec.broker.tls
+    body: Dict[str, Any] = {"env": [{"parameter": "tls", "name": _KEDA_TLS_ENV}]}
+    if tls.caSecretName and not tls.insecureSkipVerify:
+        body["secretTargetRef"] = [{"parameter": "ca", "name": tls.caSecretName, "key": CA_KEY}]
     return {
-        "type": "nats-jetstream",
-        "metadata": {
-            "natsServerMonitoringEndpoint": spec.broker.address,
-            "stream": spec.queue,
-            "consumer": f"{spec.queue}-workers",
-            "lagThreshold": depth,
-        },
+        "apiVersion": "keda.sh/v1alpha1",
+        "kind": "TriggerAuthentication",
+        "metadata": {"name": name, "namespace": namespace, "labels": labels},
+        "spec": body,
     }
 
 
-def _dispatcher_env(name: str, namespace: str, spec: TaskSpec) -> List[Dict[str, str]]:
+def secret_keys(spec: TaskSpec) -> Dict[str, List[str]]:
+    """The keys the task needs, by Secret name. Every Secret is in its namespace."""
+    auth, tls = spec.broker.auth, spec.broker.tls
+    needed: Dict[str, List[str]] = {}
+    if auth.secretName:
+        needed[auth.secretName] = env_names(spec)
+    if tls.enabled and tls.caSecretName:
+        needed.setdefault(tls.caSecretName, []).append(CA_KEY)
+    return needed
+
+
+def env_names(spec: TaskSpec) -> List[str]:
+    """The env vars that hold credentials, named like the keys they come from."""
+    auth = spec.broker.auth
+    return [n for n in dict.fromkeys((auth.usernameEnv, auth.passwordEnv, auth.tokenEnv)) if n]
+
+
+def _dispatcher_env(name: str, namespace: str, spec: TaskSpec) -> List[Dict[str, Any]]:
     handler_url = f"http://{spec.handlerService}.{namespace}.svc.cluster.local"
     env = [
         {"name": "ELPIO_BROKER_TYPE", "value": spec.broker.type},
@@ -68,21 +172,24 @@ def _dispatcher_env(name: str, namespace: str, spec: TaskSpec) -> List[Dict[str,
     ]
     if spec.rateLimit is not None:
         env.append({"name": "ELPIO_RATE_LIMIT", "value": str(spec.rateLimit)})
-    env.extend(_broker_auth_env(spec))
+    env.extend(_broker_auth_env(spec, namespace))
     return env
 
 
-def _broker_auth_env(spec: TaskSpec) -> List[Dict[str, str]]:
+def _broker_auth_env(spec: TaskSpec, namespace: str) -> List[Dict[str, Any]]:
     """Map the broker auth/TLS spec to dispatcher env vars.
 
-    Secrets are passed by reference: the ``*_ENV`` vars carry the *name* of the
-    env var the dispatcher pod gets from a Secret, never the secret value. The
-    operator is responsible for projecting that Secret into the pod (the
-    referenced var must exist at runtime); only the var name flows through here.
+    Secrets are passed by reference: a ``secretKeyRef`` feeds each named env var,
+    and the ``*_ENV`` vars carry the *name* of that var, never the secret value.
     """
     auth = spec.broker.auth
     tls = spec.broker.tls
-    env: List[Dict[str, str]] = []
+    env: List[Dict[str, Any]] = []
+    if auth.secretName:
+        env.extend(
+            {"name": key, "valueFrom": {"secretKeyRef": {"name": auth.secretName, "key": key}}}
+            for key in env_names(spec)
+        )
     if auth.username:
         env.append({"name": "ELPIO_BROKER_USERNAME", "value": auth.username})
     if auth.usernameEnv:
@@ -95,11 +202,31 @@ def _broker_auth_env(spec: TaskSpec) -> List[Dict[str, str]]:
         env.append({"name": "ELPIO_BROKER_TOKEN_ENV", "value": auth.tokenEnv})
     if tls.enabled:
         env.append({"name": "ELPIO_BROKER_TLS", "value": "true"})
-        if tls.caCert:
-            env.append({"name": "ELPIO_BROKER_TLS_CA", "value": tls.caCert})
+        ca_path = f"{_CA_DIR}/{CA_KEY}" if tls.caSecretName else tls.caCert
+        if ca_path:
+            env.append({"name": "ELPIO_BROKER_TLS_CA", "value": ca_path})
         if tls.insecureSkipVerify:
             env.append({"name": "ELPIO_BROKER_TLS_INSECURE", "value": "true"})
+    if spec.broker.type == "rabbitmq":
+        # After the credentials: a reference only sees the vars above it.
+        env.append({"name": _KEDA_HOST_ENV, "value": _rabbitmq_host(spec, namespace)})
+    if _has_trigger_auth(spec):
+        env.append({"name": _KEDA_TLS_ENV, "value": "enable"})
     return env
+
+
+def _pod_spec(spec: TaskSpec, env: List[Dict[str, Any]]) -> Dict[str, Any]:
+    container: Dict[str, Any] = {"name": "dispatcher", "image": spec.dispatcherImage, "env": env}
+    pod: Dict[str, Any] = {"containers": [container]}
+    tls = spec.broker.tls
+    if tls.enabled and tls.caSecretName:
+        container["volumeMounts"] = [{"name": "broker-ca", "mountPath": _CA_DIR, "readOnly": True}]
+        # That key alone: the Secret of a certificate also holds its private key.
+        items = [{"key": CA_KEY, "path": CA_KEY}]
+        pod["volumes"] = [
+            {"name": "broker-ca", "secret": {"secretName": tls.caSecretName, "items": items}}
+        ]
+    return pod
 
 
 def render_task(
@@ -117,14 +244,13 @@ def render_task(
         "metadata": {"name": name, "namespace": namespace, "labels": labels},
         "spec": {
             "replicas": spec.minReplicas,
+            # A dispatcher the broker turns away exits at once: do not count it
+            # as available between two restarts.
+            "minReadySeconds": 10,
             "selector": {"matchLabels": {"app": name}},
             "template": {
                 "metadata": {"labels": labels},
-                "spec": {
-                    "containers": [
-                        {"name": "dispatcher", "image": spec.dispatcherImage, "env": env}
-                    ]
-                },
+                "spec": _pod_spec(spec, env),
             },
         },
     }
@@ -136,10 +262,12 @@ def render_task(
             "scaleTargetRef": {"name": name},
             "minReplicaCount": spec.minReplicas,
             "maxReplicaCount": spec.maxReplicas,
-            "triggers": [_keda_trigger(spec)],
+            "triggers": [_keda_trigger(name, namespace, spec)],
         },
     }
     objs: List[Dict[str, Any]] = [deployment, scaled_object]
+    if _has_trigger_auth(spec):
+        objs.insert(0, _trigger_auth(name, namespace, spec, labels))
 
     if spec.schedule:
         objs.append(

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Iterable, Optional
 
-from elpio.k8s import apply_object
+from elpio.k8s import apply_object, get_object
 from elpio.models.service import GROUP, VERSION
 
 
@@ -34,11 +34,27 @@ def owner_reference(kind: str, name: str, uid: str) -> Dict[str, Any]:
     }
 
 
+def _keep_replicas(obj: Dict[str, Any]) -> Dict[str, Any]:
+    """Leave a running Deployment at the size its autoscaler gave it.
+
+    The rendered count is the floor, zero by default: applying it again on every
+    change, or when the operator restarts, would stop pods that are serving.
+    """
+    if obj["kind"] != "Deployment":
+        return obj
+    meta = obj["metadata"]
+    live = get_object(obj["apiVersion"], "Deployment", meta["name"], meta.get("namespace"))
+    current = ((live or {}).get("spec") or {}).get("replicas") or 0
+    if current <= obj["spec"]["replicas"]:
+        return obj
+    return {**obj, "spec": {**obj["spec"], "replicas": current}}
+
+
 def apply_all(objects: Iterable[Dict[str, Any]], logger: Any, label: str) -> int:
     """Server-side apply each rendered object, log it, and return the count."""
     count = 0
     for obj in objects:
-        apply_object(obj)
+        apply_object(_keep_replicas(obj))
         logger.info(
             "reconciled %s %s/%s",
             label,

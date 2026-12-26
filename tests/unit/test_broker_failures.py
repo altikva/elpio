@@ -681,6 +681,17 @@ def test_nats_connect_failure_propagates(nats_module):
         brokers.NatsBroker("nats.infra:4222", "jobs")
 
 
+def test_nats_gives_up_at_startup_when_the_server_keeps_refusing(nats_module, monkeypatch):
+    monkeypatch.setattr(brokers, "_NATS_START_TIMEOUT_SECONDS", 0.01)
+
+    async def keep_trying(**kwargs):
+        await asyncio.sleep(60)
+
+    nats_module.connect = keep_trying
+    with pytest.raises(ConnectionError, match="credentials"):
+        brokers.NatsBroker("nats.infra:4222", "jobs")
+
+
 def test_nats_subscribes_with_a_durable_consumer(nats_module, nats_broker):
     assert nats_module.client.js.subscribed == ("jobs", "jobs-workers")
 

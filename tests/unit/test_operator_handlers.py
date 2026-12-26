@@ -14,7 +14,9 @@ keeps the real ``apply_object`` / ``get_object`` path under test, and
 ``kopf.event`` / ``kopf.warn`` are recorded instead of posted.
 """
 
+import base64
 import logging
+from datetime import datetime, timezone
 
 import kopf
 import pytest
@@ -869,6 +871,7 @@ def _reconcile_task(patch, spec=TASK_SPEC):
     ],
 )
 def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, kinds):
+    _seed_task(cluster)
     patch = kopf.Patch()
 
     result = _reconcile_task(patch, spec={**TASK_SPEC, "schedule": schedule})
@@ -883,6 +886,155 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert patch.status["ready"] is True
     assert _conditions(patch)["Ready"]["message"] == "dispatcher on queue jobs"
     assert result == {"queue": "jobs", "objects": len(kinds)}
+
+
+MQ_SPEC = {
+    **TASK_SPEC,
+    "broker": {
+        "type": "rabbitmq",
+        "address": "rabbitmq:5672",
+        "auth": {"secretName": "mq", "usernameEnv": "USER", "passwordEnv": "PASS"},
+    },
+}
+
+
+def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER):
+    cluster.seed(
+        "keda.sh/v1alpha1",
+        "ScaledObject",
+        "hello",
+        {"status": {"conditions": [{"type": "Ready", "status": watched}]}},
+    )
+    cluster.seed(
+        "apps/v1",
+        "Deployment",
+        "hello",
+        {
+            "spec": {"replicas": replicas},
+            "status": {
+                "availableReplicas": available,
+                "conditions": [{"type": "Available", "status": "False", "lastTransitionTime": since}],
+            },
+        },
+    )
+
+
+def _seed_secret(cluster, **values):
+    data = {k: base64.b64encode(v.encode()).decode() for k, v in values.items()}
+    cluster.seed("v1", "Secret", "mq", {"data": data})
+
+
+def _settle_task(patch, spec=TASK_SPEC, status=None):
+    task_handlers.settle_task(
+        spec=spec,
+        status=status or {},
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        body=BODY,
+    )
+
+
+def _ready_reason(patch):
+    ready = _conditions(patch)["Ready"]
+    assert patch.status["ready"] is (ready["status"] == "True")
+    return ready["reason"]
+
+
+def test_task_that_keda_cannot_watch_says_what_to_change(cluster, events):
+    _seed_task(cluster, watched="False")
+    patch = kopf.Patch()
+    _settle_task(patch)
+    assert _ready_reason(patch) == "QueueNotWatched"
+    assert "minReplicas" in _conditions(patch)["Ready"]["message"]
+    assert events[0]["reason"] == "QueueNotWatched"
+
+
+def test_task_with_a_replica_at_rest_does_not_depend_on_keda(cluster, events):
+    _seed_task(cluster, watched="False", replicas=1, available=1)
+    patch = kopf.Patch()
+    _settle_task(patch, spec={**TASK_SPEC, "minReplicas": 1})
+    assert _ready_reason(patch) == "Reconciled"
+
+
+@pytest.mark.parametrize(
+    "values, reason, named",
+    [
+        (None, "SecretNotFound", "mq"),
+        ({"USER": "app"}, "SecretKeyMissing", "PASS"),
+        ({"USER": "app", "PASS": ""}, "SecretKeyMissing", "PASS"),
+        ({"USER": "app", "PASS": "s3cr3t@/"}, "UnsupportedCredentials", "PASS"),
+    ],
+)
+def test_task_names_what_its_secret_lacks_and_no_value(cluster, events, values, reason, named):
+    _seed_task(cluster)
+    if values:
+        _seed_secret(cluster, **values)
+    patch = kopf.Patch()
+    _settle_task(patch, spec=MQ_SPEC)
+    assert _ready_reason(patch) == reason
+    message = _conditions(patch)["Ready"]["message"]
+    assert named in message
+    assert "s3cr3t" not in message + str(events)
+    assert {r[3] for r in cluster.reads if r[1] == "Secret"} == {"demo"}
+
+
+def test_task_password_of_any_shape_is_fine_with_a_replica_at_rest(cluster, events):
+    _seed_task(cluster, replicas=1, available=1)
+    _seed_secret(cluster, USER="app", PASS="s3cr3t@/")
+    patch = kopf.Patch()
+    _settle_task(patch, spec={**MQ_SPEC, "minReplicas": 1})
+    assert _ready_reason(patch) == "Reconciled"
+
+
+def test_task_credentials_without_a_secret_name_are_refused(cluster, events):
+    _seed_task(cluster)
+    broker = {**TASK_SPEC["broker"], "auth": {"passwordEnv": "PASS"}}
+    patch = kopf.Patch()
+    _settle_task(patch, spec={**TASK_SPEC, "broker": broker})
+    assert _ready_reason(patch) == "SecretNotNamed"
+
+
+def test_task_whose_dispatcher_does_not_stay_up_is_not_ready(cluster, events):
+    _seed_task(cluster, replicas=1)
+    patch = kopf.Patch()
+    _settle_task(patch, status={"ready": True})
+    assert _ready_reason(patch) == "DispatcherNotRunning"
+
+
+def test_task_stays_ready_while_a_woken_dispatcher_starts(cluster, events):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _seed_task(cluster, replicas=1, since=now)
+    ready = {
+        "ready": True,
+        "conditions": [
+            {
+                "type": "Ready",
+                "status": "True",
+                "reason": "Reconciled",
+                "message": "dispatcher on queue jobs",
+            }
+        ],
+    }
+    patch = kopf.Patch()
+    _settle_task(patch, status=ready)
+    assert not patch.status
+    assert not events
+
+
+@pytest.mark.parametrize("live, floor, applied", [(4, 0, 4), (0, 0, 0), (0, 1, 1), (3, 1, 3)])
+def test_reconcile_keeps_the_size_the_autoscaler_gave(cluster, live, floor, applied):
+    _seed_task(cluster, replicas=live, available=live)
+    _reconcile_task(kopf.Patch(), spec={**TASK_SPEC, "minReplicas": floor})
+    deployment = next(o for o in cluster.applied if o["kind"] == "Deployment")
+    assert deployment["spec"]["replicas"] == applied
+
+
+def test_task_without_children_yet_is_not_ready(cluster):
+    patch = kopf.Patch()
+    _reconcile_task(patch)
+    assert _ready_reason(patch) == "QueueNotWatched"
 
 
 @pytest.mark.parametrize("spec, error", [({}, ValidationError), (TASK_SPEC, RuntimeError)])

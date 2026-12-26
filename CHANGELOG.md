@@ -12,10 +12,13 @@ First release under the Apache License 2.0.
 ### Upgrading from 0.1.0
 Tried from the published 0.1.0 with a service, a Redis task, a tenant and a function,
 with the Helm chart, there and back: nothing was lost or recreated, and the service kept
-answering. The upgrade with `elpio install` was tried with a service.
+answering. The same with the KEDA engine, two services, a RabbitMQ task and a NATS task,
+these two with a dispatcher at rest. The upgrade with `elpio install` was tried with a
+service.
 
 1. Stop the dispatcher of each Redis task, and wait for its pod to go. Messages wait in
    the queue: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas=0`.
+   RabbitMQ and NATS tasks can keep running.
 2. Apply the CRDs by hand, from a clone: `kubectl apply -f deploy/crds`. Helm does not
    upgrade the CRDs of an installed chart. `elpio install` applies them.
 3. Upgrade the operator: `helm upgrade`, or `elpio install` from the 0.2.0 package.
@@ -24,6 +27,8 @@ answering. The upgrade with `elpio install` was tried with a service.
 5. In the tasks that set `dispatcherImage`, set it to the 0.2.0 image. The others use
    `latest`: their next pod runs the new version, even before you upgrade the operator.
 6. Start the dispatchers: `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas-`.
+7. A RabbitMQ or NATS task that rests at zero never ran in 0.1.0, and now does: expect the
+   messages that wait. If the NATS stream is not named like the queue, set `broker.stream`.
 
 `ElpioFunction` did not work in 0.1.0: builds fail with the default builder, and the
 service of a built function is refused. A function left in `BuildFailed` is built again
@@ -35,7 +40,10 @@ and start them again. Leave the new CRDs in place.
 ### Known limits
 - Function builds are checked end to end on kind clusters, with the Knative engine and
   on volumes that belong to root. The disk of a cloud provider has not been tested.
-- The upgrade has not been tested with RabbitMQ or NATS tasks, nor with the KEDA engine.
+- A RabbitMQ password with other characters than letters, digits and `._~!*+,;=-` needs a
+  task with `minReplicas` at 1 or more. The task says so.
+- A resource takes over an object of the same name and kind that is already in its
+  namespace, such as a `Deployment`. Give your resources names of their own.
 - A custom domain needs a right that Knative does not give by default, see the README.
   Without it the domain does not answer, and the `ElpioService` is `Ready` all the same.
 - The KEDA engine uses `HTTPScaledObject`, which the KEDA HTTP add-on plans to remove in
@@ -57,7 +65,8 @@ and start them again. Leave the new CRDs in place.
   and External Secrets (External Secrets Operator 0.16 or later).
 - Operator observability: Prometheus metrics, Kubernetes Events, richer
   `status.conditions`.
-- `ElpioTask` dispatcher: broker credentials and TLS.
+- `ElpioTask`: broker credentials and TLS, from Secrets of the namespace of the task,
+  named by `broker.auth.secretName` and `broker.tls.caSecretName`.
 - Opt-in admission checks: ban `:latest` images, require resource requests.
 - `FileStateStore`, so the fleet registry survives restarts.
 - Cluster token and CA read from a Secret reference.
@@ -67,6 +76,20 @@ and start them again. Leave the new CRDs in place.
 - CI: e2e suite on a kind cluster, one cluster per serving engine.
 
 ### Fixed
+- `ElpioTask`: a task on RabbitMQ or NATS that rests at zero, the default, starts when
+  a message waits. KEDA was given the address of the dispatcher, where it needs a URL
+  for RabbitMQ and the HTTP monitoring endpoint for NATS, so no dispatcher ever
+  started. New optional fields for NATS: `broker.monitoringAddress`, `broker.stream`
+  and `broker.account`.
+- `ElpioTask` is `Ready` when its Secrets are complete, KEDA can watch the queue of a
+  task that rests at zero, and the dispatcher stays up. It used to be `Ready` as soon
+  as its objects were applied. The condition says what is missing.
+- KEDA engine and `ElpioTask`: a change to the resource, or a restart of the operator,
+  no longer sets the number of pods back to its minimum, zero by default, while they
+  are at work.
+- NATS dispatcher: it exits after five seconds without a first connection, where it
+  tried for two minutes a server that refuses its password.
+- Operator RBAC: one more right, to create and patch the `triggerauthentications` of KEDA.
 - `elpio install` works from the published package. The manifests were not in it,
   so the command only worked from a clone. The operator it installs now has the
   version of the package, where it was `latest`: running `elpio install` again
