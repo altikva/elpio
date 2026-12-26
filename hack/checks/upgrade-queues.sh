@@ -272,6 +272,22 @@ expect 7 "upgrade"
 sleep 30
 stop_probe "upgrade"
 kept "upgrade"
+taken=$(kubectl get esvc,elpiotasks -n "$NS" -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.status.conditions[?(@.type=="Ready")].reason}{"\n"}{end}' | grep NameTaken || true)
+[ -z "$taken" ] || fail "$VERSION does not recognise the objects of $OLD: $taken"
+echo "ok: upgrade: $VERSION recognises the objects made by $OLD"
+# The same collision for a service, on the Deployment of the message server.
+mine=$(field deploy/nats-server '{.metadata.uid} {.metadata.generation}')
+kubectl apply -n "$NS" -f - <<'EOF'
+apiVersion: elpio.io/v1alpha1
+kind: ElpioService
+metadata: { name: nats-server }
+spec: { image: { repository: ghcr.io/knative/helloworld-go, tag: latest } }
+EOF
+until_ok 60 "a service with the name of another Deployment is refused" is esvc/nats-server '{.status.conditions[?(@.type=="Ready")].reason}' NameTaken
+kubectl delete esvc/nats-server -n "$NS" --timeout=60s >/dev/null
+sleep 10
+[ "$(field deploy/nats-server '{.metadata.uid} {.metadata.generation}')" = "$mine" ] || fail "the Deployment of someone else was changed"
+echo "ok: a service leaves alone a Deployment of the same name, also when it is deleted"
 for kind in rabbit nats; do
   until_ok 120 "the refused $kind message is set aside" eval "[ \"\$(queues dead $kind jobs)\" = 1 ]"
 done
@@ -292,4 +308,4 @@ sleep 30
 stop_probe "rollback"
 kept "rollback"
 [ -z "${broken:-}" ] || fail "requests without a 200:$broken"
-note "KEDA engine, RabbitMQ and NATS: $OLD to $VERSION and back, no message lost"
+note "KEDA engine, RabbitMQ and NATS: $OLD to $VERSION and back, no message lost, objects of $OLD recognised, a Deployment of someone else left alone"

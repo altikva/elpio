@@ -23,7 +23,7 @@ queues() { from_tools "$WORK/queues.py" "$@"; }
 delivered() { [ "$(ask "http://counter.$NS.svc.cluster.local/$1" | cut -d' ' -f1)" = 1 ]; }
 reason() { field "elpiotask/$1" '{.status.conditions[?(@.type=="Ready")].reason}'; }
 says() { [ "$(reason "$1")" = "$2" ]; }
-stopped() { [ "$(field "deploy/$1" '{.spec.replicas}')" = 0 ]; }
+at_rest() { [ "$(field "deploy/$1" '{.spec.replicas}')" = 0 ]; }
 
 secret() { # <name> <password>
   kubectl create secret generic "$1" -n "$NS" --from-literal=BROKER_USER=app --from-literal=BROKER_PASSWORD="$2" \
@@ -212,7 +212,7 @@ done
 for kind in $KINDS; do
   for mode in $MODES; do
     until_ok 120 "$kind $mode: ready at zero" says "zero-$kind-$mode" Reconciled
-    until_ok 60 "$kind $mode: no dispatcher before a message" stopped "zero-$kind-$mode"
+    until_ok 60 "$kind $mode: no dispatcher before a message" at_rest "zero-$kind-$mode"
     queues "$kind" "$mode" "zero-$kind-$mode"
   done
 done
@@ -266,6 +266,24 @@ for kind in redis rabbitmq; do
   until_ok 180 "$kind: at zero, a wrong password is told" says "bad-$kind" QueueNotWatched
 done
 note "KEDA $KEDA_VERSION: a missing Secret or key, a wrong password and a wrong CA are told in the state of the task"
+
+step "A Deployment that has the name of a task"
+kubectl create deployment taken -n "$NS" --image=registry.k8s.io/pause:3.10 >/dev/null
+mine=$(field deploy/taken '{.metadata.uid} {.metadata.generation}')
+queues redis open taken setup
+task taken redis open 1
+until_ok 60 "the task says that its name is taken" says taken NameTaken
+field elpiotask/taken '{.status.conditions[?(@.type=="Ready")].message}' | grep "Deployment taken"
+# Longer than the timers of the operator and its next try.
+sleep 45
+says taken NameTaken || fail "the task no longer says that its name is taken"
+[ "$(field deploy/taken '{.metadata.uid} {.metadata.generation}')" = "$mine" ] || fail "the Deployment was changed"
+if kubectl get scaledobject/taken -n "$NS" 2>/dev/null; then fail "a refused task made an object"; fi
+kubectl delete deploy/taken -n "$NS" >/dev/null
+queues redis open taken
+until_ok 180 "the task starts once the name is free" delivered taken
+until_ok 60 "and it is ready" says taken Reconciled
+note "a Deployment with the name of a task is left alone, the task names it, and starts once the name is free"
 
 step "No password outside the Secrets"
 {
