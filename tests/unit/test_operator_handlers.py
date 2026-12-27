@@ -145,6 +145,9 @@ class FakeEngine:
     def url_for(self, name, namespace):
         return f"http://{name}.{namespace}.test"
 
+    def domain_refs(self, spec):
+        return []
+
 
 @pytest.fixture
 def cluster(monkeypatch):
@@ -371,6 +374,138 @@ def test_service_settle_is_silent_when_readiness_is_unchanged(monkeypatch, clust
 
     assert not patch.status
     assert not events
+
+
+HOST = "api.example.com"
+MAPPING = ("serving.knative.dev/v1beta1", "DomainMapping", HOST)
+CERTIFICATE = ("cert-manager.io/v1", "Certificate", HOST)
+DOMAIN_SPEC = {**SERVICE_SPEC, "ingress": {"host": HOST, "tls": True}}
+
+
+def _ready(status, reason="", message=""):
+    cond = {"type": "Ready", "status": status, "reason": reason, "message": message}
+    return {"status": {"conditions": [cond]}}
+
+
+CLAIMED = _ready("False", "DomainAlreadyClaimed", "the domain is claimed")
+ISSUING = _ready("False", "DoesNotExist", "no secret yet")
+
+
+@pytest.mark.parametrize(
+    "mapping, certificate, status, reason, message",
+    [
+        (_ready("True"), _ready("True"), "True", "Ready", f"{HOST} is served"),
+        (
+            CLAIMED,
+            _ready("True"),
+            "False",
+            "DomainAlreadyClaimed",
+            f"DomainMapping {HOST}: the domain is claimed",
+        ),
+        (
+            _ready("Unknown", "Uninitialized", "waiting"),
+            ISSUING,
+            "False",
+            "DoesNotExist",
+            f"DomainMapping {HOST}: waiting; Certificate {HOST}: no secret yet",
+        ),
+        (
+            CLAIMED,
+            ISSUING,
+            "False",
+            "DomainAlreadyClaimed",
+            f"DomainMapping {HOST}: the domain is claimed; Certificate {HOST}: no secret yet",
+        ),
+        (
+            {},
+            {},
+            "False",
+            "Progressing",
+            f"DomainMapping {HOST}: not ready yet; Certificate {HOST}: not ready yet",
+        ),
+    ],
+)
+def test_service_shows_the_state_of_its_domain(
+    monkeypatch, cluster, events, mapping, certificate, status, reason, message
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child())
+    cluster.seed(*MAPPING, mapping)
+    cluster.seed(*CERTIFICATE, certificate)
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)
+    assert shown["Ready"]["status"] == "True"
+    assert patch.status["ready"] is True
+    assert shown["DomainReady"] == {
+        "type": "DomainReady",
+        "status": status,
+        "reason": reason,
+        "message": message,
+        "lastTransitionTime": NOW,
+    }
+
+
+def test_service_domain_without_tls_does_not_look_for_a_certificate(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.seed(*MAPPING, _ready("True"))
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec={**SERVICE_SPEC, "ingress": {"host": HOST}})
+
+    assert _conditions(patch)["DomainReady"]["status"] == "True"
+    assert "Certificate" not in {read[1] for read in cluster.reads}
+
+
+@pytest.mark.parametrize("engine_name", ["knative", "keda"])
+def test_service_without_a_domain_object_has_no_domain_condition(
+    monkeypatch, cluster, events, engine_name
+):
+    monkeypatch.setenv("ELPIO_ENGINE", engine_name)
+    spec = SERVICE_SPEC if engine_name == "knative" else DOMAIN_SPEC
+    old = {"type": "DomainReady", "status": "True", "lastTransitionTime": EARLIER}
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, status={"conditions": [old]}, spec=spec)
+
+    assert set(_conditions(patch)) == {"Ready"}
+
+
+def _settled_domain(monkeypatch, cluster, status=None):
+    """Settle a ready service with a domain, from the status of the last time."""
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child())
+    patch = kopf.Patch()
+    _settle_service(patch, status or {"ready": True}, spec=DOMAIN_SPEC)
+    return patch
+
+
+def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, cluster, events):
+    cluster.seed(*MAPPING, CLAIMED)
+    cluster.seed(*CERTIFICATE, _ready("True"))
+    first = _settled_domain(monkeypatch, cluster)
+    assert _conditions(first)["DomainReady"]["reason"] == "DomainAlreadyClaimed"
+    assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
+
+    status = {"ready": True, "conditions": first.status["conditions"]}
+    assert not _settled_domain(monkeypatch, cluster, status).status
+    assert len(events) == 1
+
+    # Another reason is shown, without an event for each step.
+    cluster.seed(*MAPPING, _ready("Unknown", "Uninitialized", "waiting"))
+    second = _settled_domain(monkeypatch, cluster, status)
+    assert _conditions(second)["DomainReady"]["reason"] == "Uninitialized"
+    assert "ready" not in second.status
+    assert len(events) == 1
+
+    cluster.seed(*MAPPING, _ready("True"))
+    status = {"ready": True, "conditions": second.status["conditions"]}
+    last = _settled_domain(monkeypatch, cluster, status)
+    assert _conditions(last)["DomainReady"]["status"] == "True"
+    assert _conditions(last)["Ready"]["status"] == "True"
+    assert [(e["type"], e["reason"]) for e in events[1:]] == [("Normal", "DomainReady")]
 
 
 def test_service_delete_only_logs(cluster, caplog):

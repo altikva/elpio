@@ -121,9 +121,13 @@ step "Knative and the right to claim the domain"
 sleep 20
 claimed='{.status.conditions[?(@.type=="DomainClaimed")]'
 note "domain claim before any setting: $(field "domainmapping/$HOST" "$claimed.status} $claimed.reason}")"
+domain='{.status.conditions[?(@.type=="DomainReady")]'
+until_ok 60 "the service is Ready and says why its domain is not" is esvc/hello "$domain.reason}" DomainAlreadyClaimed
+is esvc/hello '{.status.ready}' true || fail "the domain changes the readiness of the service"
 kubectl patch configmap/config-network -n knative-serving --type merge \
   -p '{"data":{"autocreate-cluster-domain-claims":"true"}}'
 kubectl wait "domainmapping/$HOST" -n "$NS" --for=condition=Ready --timeout=5m
+until_ok 60 "the service says that its domain is served" is esvc/hello "$domain.status}" True
 
 step "HTTPS, checked against the authority"
 field secret/local-ca '{.data.tls\.crt}' cert-manager | base64 -d \

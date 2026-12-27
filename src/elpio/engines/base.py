@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.models.service import (
     ElpioServiceSpec,
@@ -41,6 +41,13 @@ class ServingEngine(ABC):
     @abstractmethod
     def url_for(self, name: str, namespace: str) -> str:
         """Best-effort in-cluster URL for the service (for ``.status.url``)."""
+
+    def domain_refs(self, spec: ElpioServiceSpec) -> List[Tuple[str, str, str]]:
+        """``(api_version, kind, name)`` of the objects that serve the custom domain.
+
+        Empty when the engine makes none for this spec.
+        """
+        return []
 
 
 def get_engine(name: Optional[str] = None) -> ServingEngine:
