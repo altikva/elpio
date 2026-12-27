@@ -17,6 +17,11 @@ TEKTON_VERSION="${TEKTON_VERSION:-v1.18.2}"
 CERT_MANAGER_VERSION="${CERT_MANAGER_VERSION:-v1.22.0}"
 NS=demo
 WORK=$(mktemp -d)
+# A kubeconfig of its own: a trial never uses nor changes the current context of the
+# caller, even when it stops before its cluster exists.
+# shellcheck disable=SC2034
+CALLER_KUBECONFIG="${KUBECONFIG:-}"
+export KUBECONFIG="$WORK/kubeconfig"
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' "$PRODUCT_DIR/pyproject.toml" | head -1)
 
 step() { echo; echo "=== $*"; }
