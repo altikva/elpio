@@ -16,6 +16,9 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ### Added
 - `ElpioTask`: `status.dispatcherImage`, the image of its dispatcher.
+- `ElpioService`: a `DomainReady` condition for a service with `ingress.host` on the Knative
+  engine. It follows the `DomainMapping` and, with TLS, the `Certificate`, and gives their
+  reason when the domain is not served. `Ready` does not change: it is about the service.
 
 ### Fixed
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which

@@ -19,17 +19,20 @@ optimistically: the apply only kicks the engine, so right after it the Knative
 Service / KEDA autoscaler is still progressing. ``reconcile`` reports ``Ready``
 only once the child says so, and ``settle_service`` re-checks on a timer until
 it converges.
+
+A custom domain has its own condition, ``DomainReady``: the service can answer at
+its own address while its domain does not.
 """
 
 from __future__ import annotations
 
 import time
-from typing import Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import kopf
 
 from elpio.engines.base import ServingEngine, get_engine
-from elpio.k8s import get_object
+from elpio.k8s import get_object, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
 from elpio.operator.common import (
@@ -38,6 +41,7 @@ from elpio.operator.common import (
     apply_all,
     child_ready,
     owner_reference,
+    ready_condition,
     ready_reason,
     refuse,
 )
@@ -58,18 +62,59 @@ def _primary_child_ref(engine: ServingEngine, spec: ElpioServiceSpec) -> Tuple[s
     return "serving.knative.dev/v1", "Service"
 
 
-def _readiness_conditions(status, ready: bool, engine_name: str):
-    if ready:
-        return merge_conditions(
-            status.get("conditions"),
-            [condition("Ready", True, reason="Reconciled", message=f"served by the {engine_name} engine")],
-            now_rfc3339(),
-        )
-    return merge_conditions(
-        status.get("conditions"),
-        [condition("Ready", False, reason="Progressing", message=f"waiting for the {engine_name} child to become Ready")],
-        now_rfc3339(),
+def _domain_condition(
+    engine: ServingEngine, spec: ElpioServiceSpec, namespace: str
+) -> Optional[Dict[str, Any]]:
+    """The ``DomainReady`` condition, or ``None`` for a service without a domain.
+
+    It carries the reason and the words of Knative or cert-manager. The reason is
+    the one of the first object that failed, else of the first that is not ready;
+    the message tells about each object that is not ready.
+    """
+    refs = engine.domain_refs(spec)
+    if not refs:
+        return None
+    waiting = []
+    for api_version, kind, name in refs:
+        ref = {"apiVersion": api_version, "kind": kind, "metadata": {"name": name, "namespace": namespace}}
+        ready = ready_condition(read_object(ref))
+        if ready.get("status") != "True":
+            waiting.append((kind, name, ready))
+    if not waiting:
+        return condition("DomainReady", True, message=f"{refs[0][2]} is served")
+    failed = [ready for _, _, ready in waiting if ready.get("status") == "False"]
+    first = (failed or [ready for _, _, ready in waiting])[0]
+    return condition(
+        "DomainReady",
+        False,
+        reason=first.get("reason") or "Progressing",
+        message="; ".join(
+            f"{kind} {name}: {ready.get('message') or ready.get('reason') or 'not ready yet'}"
+            for kind, name, ready in waiting
+        ),
     )
+
+
+def _readiness_conditions(
+    status, ready: bool, engine_name: str, domain: Optional[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    if ready:
+        update = condition("Ready", True, reason="Reconciled", message=f"served by the {engine_name} engine")
+    else:
+        update = condition(
+            "Ready", False, reason="Progressing", message=f"waiting for the {engine_name} child to become Ready"
+        )
+    # A service that has no domain any more must not keep the old condition.
+    existing = [c for c in status.get("conditions") or [] if domain or c.get("type") != "DomainReady"]
+    return merge_conditions(existing, [update, domain] if domain else [update], now_rfc3339())
+
+
+def _shown_domain(status) -> Optional[Dict[str, Any]]:
+    """The ``DomainReady`` condition of a status, without its timestamp."""
+    for cond in status.get("conditions") or []:
+        if cond.get("type") == "DomainReady":
+            return {key: value for key, value in cond.items() if key != "lastTransitionTime"}
+    return None
 
 
 @kopf.on.startup()
@@ -95,12 +140,13 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         api_version, kind = _primary_child_ref(engine, parsed)
         child = get_object(api_version, kind, name, namespace)
         ready = child_ready(child)
+        domain = _domain_condition(engine, parsed, namespace)
 
         patch.status["engine"] = engine.name
         patch.status["url"] = engine.url_for(name, namespace)
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
-        patch.status["conditions"] = _readiness_conditions(status, ready, engine.name)
+        patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
     except NameTaken as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
         raise refuse(exc, status, patch, body) from exc
@@ -131,17 +177,31 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
     child = get_object(api_version, kind, name, namespace)
     ready = child_ready(child)
 
-    if ready == status.get("ready"):
+    domain = _domain_condition(engine, parsed, namespace)
+    shown = _shown_domain(status)
+
+    turned = ready != status.get("ready")
+    if not turned and domain == shown:
         return
-    logger.info("ElpioService %s/%s child %s readiness -> %s", namespace, name, kind, ready)
-    patch.status["ready"] = ready
-    patch.status["conditions"] = _readiness_conditions(status, ready, engine.name)
-    kopf.event(
-        body,
-        type="Normal" if ready else "Warning",
-        reason="Ready" if ready else "Progressing",
-        message=f"{kind} readiness -> {ready}",
-    )
+    patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
+    if turned:
+        logger.info("ElpioService %s/%s child %s readiness -> %s", namespace, name, kind, ready)
+        patch.status["ready"] = ready
+        kopf.event(
+            body,
+            type="Normal" if ready else "Warning",
+            reason="Ready" if ready else "Progressing",
+            message=f"{kind} readiness -> {ready}",
+        )
+    if domain and (shown is None or domain["status"] != shown.get("status")):
+        logger.info("ElpioService %s/%s domain ready -> %s", namespace, name, domain["status"])
+        served = domain["status"] == "True"
+        kopf.event(
+            body,
+            type="Normal" if served else "Warning",
+            reason="DomainReady" if served else "DomainNotReady",
+            message=domain["message"],
+        )
 
 
 @kopf.on.delete(GROUP, VERSION, PLURAL)
