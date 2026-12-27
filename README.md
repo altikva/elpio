@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/img/elpio-cli.svg" alt="The elpio CLI landing screen: banner, command list, and examples" width="760">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-cli.svg" alt="The elpio CLI landing screen: banner, command list, and examples" width="760">
 </p>
 
 **Turn any Kubernetes cluster into a private serverless platform.**
@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.1.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.2.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -23,8 +23,8 @@ family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 > (keyless cosign) and ship an SBOM. The kind-based e2e harness runs per engine in CI behind
 > `ELPIO_E2E=1`.
 >
-> **Known issue in 0.1.0:** `ElpioFunction` builds fail with the default builder. The fix is
-> planned for 0.2.0.
+> **Known issue in 0.1.0:** `ElpioFunction` builds fail with the default builder. Use
+> 0.2.0 or later for functions.
 
 ## Why
 
@@ -53,7 +53,7 @@ The operator renders the engine objects, owns them (so they garbage-collect with
 writes back `.status`:
 
 <p align="center">
-  <img src="assets/img/elpio-operator.svg" alt="elpio operator reconcile log: rendering Knative Services and reporting success" width="720">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-operator.svg" alt="elpio operator reconcile log: rendering Knative Services and reporting success" width="720">
 </p>
 
 | CRD | Equivalent | Engine |
@@ -110,7 +110,9 @@ The operator emits Kubernetes **Events** on reconcile transitions and, when `ELP
 exposes **Prometheus** metrics on `:9095` (`ELPIO_METRICS_PORT` to change it):
 `elpio_reconcile_total{kind,result}`, `elpio_reconcile_duration_seconds`, and
 `elpio_services_ready`. An `ElpioService` only reports `Ready` once its rendered child (Knative
-Service or KEDA `ScaledObject`) is itself Ready. Because every CR exposes `status.conditions`, you
+Service or KEDA `ScaledObject`) is itself Ready. An object that already
+exists under the name a CR needs, and that the CR did not make, is left as it is: the CR reports
+`NameTaken` with the name of the object. Because every CR exposes `status.conditions`, you
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
@@ -147,16 +149,86 @@ elpio install                      # applies the CRDs + operator
 elpio deploy -f hello.yaml         # the ElpioService shown above
 elpio services                     # list ElpioServices
 elpio status hello                 # readiness, conditions, URL
-elpio logs hello                   # stream the service's logs
+elpio logs hello                   # logs of its running pods: none before it is
+                                   # reconciled, or once scaled to zero
 elpio delete hello
 ```
 
 <p align="center">
-  <img src="assets/img/elpio-usage.svg" alt="elpio services and elpio status listing two ready ElpioServices with their engine and URL" width="800">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-usage.svg" alt="elpio services and elpio status listing two ready ElpioServices with their engine and URL" width="800">
 </p>
 
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
+
+## Tenants and existing namespaces
+
+An `ElpioTenant` makes its namespace, and deleting the tenant deletes that namespace with all it
+holds. A namespace that already exists is refused (`NameTaken`). To hand it over, label it; it then
+stays when the tenant is deleted. The labels are the proof, for any object: whoever can set them can
+already change the object, and for a namespace that takes a right on the cluster, which the roles of a
+tenant do not give.
+
+```bash
+kubectl label namespace <namespace> app.kubernetes.io/managed-by=elpio elpio.io/tenant=<tenant>
+```
+
+## Task brokers
+
+An `ElpioTask` reads its queue from Redis, RabbitMQ or NATS JetStream. By default it rests at zero:
+KEDA watches the queue and starts a dispatcher when a message waits. The task is `Ready` once KEDA
+can watch the queue and its dispatcher stays up; otherwise its `Ready` condition says what to change.
+
+`broker.address` is `host:port`; only NATS can go without the port, which is then 4222. An IPv6
+address is not accepted: use a host name. **NATS** needs the HTTP monitoring endpoint of the server
+too, since KEDA reads the stream there: port 8222 of the same host, unless `broker.monitoringAddress`
+says otherwise. Set `broker.stream` when the stream is not named like the queue, and `broker.account`
+when the server configures accounts.
+
+**Credentials and TLS** come from Secrets of the task's namespace
+([example](https://github.com/altikva/elpio/blob/main/examples/task-secure-broker.yaml)):
+
+```yaml
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTask
+metadata: { name: emails }
+spec:
+  queue: emails
+  handlerService: mailer
+  broker:
+    type: rabbitmq
+    address: rabbitmq.infra:5671
+    auth:
+      secretName: rabbitmq-emails
+      usernameEnv: BROKER_USER       # keys of that Secret
+      passwordEnv: BROKER_PASSWORD
+    tls:
+      enabled: true                  # the certificate is verified
+      caSecretName: rabbitmq-ca      # its ca.crt key; without it, the public CAs
+```
+
+KEDA takes RabbitMQ credentials in a URL. With other characters than letters, digits and
+`._~!*+,;=-`, set `minReplicas` to 1 or more: the dispatcher then runs without KEDA. The same goes
+for a queue KEDA cannot reach. A dispatcher reads its credentials when it starts, so restart it after
+changing the Secret.
+
+What to know before you open tasks to several teams:
+
+- **Who can read a password.** The dispatcher container, and the `tick` container of a task with a
+  `schedule`, hold the credentials in their env vars, for RabbitMQ also inside a URL that KEDA needs
+  (`ELPIO_KEDA_RABBITMQ_HOST`). Anyone who can run a command in these pods can read them. The objects
+  only hold references, and the dispatcher does not log its env vars.
+- **RabbitMQ without `broker.auth`** gets `guest` with the password `guest`, the default account of
+  RabbitMQ and of its clients. The `Ready` condition says so. Set `broker.auth` outside of a test.
+- **`insecureSkipVerify`** trusts any server. The task then shows the condition `BrokerVerified` as
+  `False`, and an event. The condition only speaks of this setting: without `broker.tls`, the
+  connection is neither encrypted nor verified, password included, and the task does not show it. A NATS
+  address in `tls://` is the exception: it is encrypted, and verified with the public CAs.
+- **KEDA calls the address the task gives.** `address` and `monitoringAddress` only accept a server and
+  its port, but any server: whoever can create a task can make KEDA and the dispatcher try to connect to
+  a server they reach. The monitoring endpoint of NATS is read without credentials, over HTTP unless it
+  starts with `https://`. To close this, limit the egress of the `keda` namespace and of the namespaces
+  of your tasks with a `NetworkPolicy`; `ElpioTenant` only limits what comes in.
 
 ## NATS dead-letter subject
 
@@ -165,7 +237,7 @@ An `ElpioTask` with a `nats` broker consumes the JetStream subject named by
 stream must cover both subjects, and Elpio does not create it. For `queue: jobs`:
 
 ```bash
-nats stream add JOBS --subjects "jobs,jobs.dead" --defaults
+nats stream add jobs --subjects "jobs,jobs.dead" --defaults
 ```
 
 Without a stream on `<queue>.dead` the dead-letter publish fails. The message is
@@ -200,9 +272,9 @@ docs/          architecture & guides
 
 ## License
 
-Elpio is released under the [Apache License 2.0](./LICENSE), SPDX `Apache-2.0`.
-See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). The license does not grant rights to the
+Elpio is released under the [Apache License 2.0](https://github.com/altikva/elpio/blob/main/LICENSE), SPDX `Apache-2.0`.
+See [LICENSE](https://github.com/altikva/elpio/blob/main/LICENSE) and [NOTICE](https://github.com/altikva/elpio/blob/main/NOTICE). The license does not grant rights to the
 Elpio name or marks.
 
-Contributions are accepted under the [Contributor License Agreement](./CLA.md); see
-[CONTRIBUTING](./CONTRIBUTING.md).
+Contributions are accepted under the [Contributor License Agreement](https://github.com/altikva/elpio/blob/main/CLA.md); see
+[CONTRIBUTING](https://github.com/altikva/elpio/blob/main/CONTRIBUTING.md).

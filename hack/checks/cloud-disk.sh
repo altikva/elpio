@@ -17,9 +17,8 @@ CONTEXT="${1:?give the kube-context of the throwaway cluster}"
 . "$(dirname "$0")/lib.sh"
 . "$(dirname "$0")/volume.sh"
 
-# Its own kubeconfig, so the current context of the caller is neither used nor changed.
-(umask 077 && kubectl config view --raw --minify --flatten --context "$CONTEXT" >"$WORK/kubeconfig")
-export KUBECONFIG="$WORK/kubeconfig"
+# The one cluster it was given, copied from the configuration of the caller.
+(umask 077 && KUBECONFIG="$CALLER_KUBECONFIG" kubectl config view --raw --minify --flatten --context "$CONTEXT" >"$WORK/kubeconfig")
 
 step "Cluster $CONTEXT"
 kubectl version

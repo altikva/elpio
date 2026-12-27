@@ -29,10 +29,10 @@ secret() { # <name> <password>
   kubectl create secret generic "$1" -n "$NS" --from-literal=BROKER_USER=app --from-literal=BROKER_PASSWORD="$2" \
     --dry-run=client -o yaml | kubectl apply -f - >/dev/null
 }
-task() { # <name> <kind> <mode> <replicas at rest> [secret] [CA secret]
+task() { # <name> <kind> <mode> <replicas at rest> [secret] [CA secret] [skip verification]
   local auth="" tls=""
   [ "$3" = open ] || auth="auth: { secretName: ${5:-broker}, usernameEnv: BROKER_USER, passwordEnv: BROKER_PASSWORD }"
-  [ "$3" != tls ] || tls="tls: { enabled: true, caSecretName: ${6:-broker-ca} }"
+  [ "$3" != tls ] || tls="tls: { enabled: true, caSecretName: ${6:-broker-ca}, insecureSkipVerify: ${7:-false} }"
   kubectl apply -n "$NS" -f - <<EOF
 apiVersion: elpio.io/v1alpha1
 kind: ElpioTask
@@ -266,6 +266,50 @@ for kind in redis rabbitmq; do
   until_ok 180 "$kind: at zero, a wrong password is told" says "bad-$kind" QueueNotWatched
 done
 note "KEDA $KEDA_VERSION: a missing Secret or key, a wrong password and a wrong CA are told in the state of the task"
+
+step "A broker that is not verified, and an address that is not one"
+for kind in $KINDS; do
+  queues "$kind" tls "loose-$kind" setup
+  task "loose-$kind" "$kind" tls 0 broker other-ca true
+done
+for kind in $KINDS; do
+  until_ok 60 "$kind: the task says that its broker is not verified" is "elpiotask/loose-$kind" '{.status.conditions[?(@.type=="BrokerVerified")].reason}' InsecureSkipVerify
+  until_ok 120 "$kind: ready without verification" says "loose-$kind" Reconciled
+  queues "$kind" tls "loose-$kind"
+  until_ok 180 "$kind: the message was handled without verification" delivered "loose-$kind"
+done
+# <task> <kind> <what follows the host>: change the address of a task that is ready.
+readdress() {
+  queues "$2" open "$1" setup
+  task "$1" "$2" open 0
+  until_ok 120 "$1: a task with a good address is ready" says "$1" Reconciled
+  kubectl patch elpiotask "$1" -n "$NS" --type merge -p "{\"spec\":{\"broker\":{\"address\":\"$2-open.$NS$3\"}}}"
+}
+runs_on() { is "deploy/$1" '{.spec.template.spec.containers[0].env[?(@.name=="ELPIO_BROKER_ADDRESS")].value}' "$2"; }
+told_kept() { [[ "$(field "elpiotask/$1" '{.status.conditions[?(@.type=="Ready")].message}')" == *"no change to this task is applied"*"still reads the queue at its previous address"* ]]; }
+for kind in $KINDS; do
+  readdress "path-$kind" "$kind" ":$(port "$kind" open)/other"
+  readdress "portless-$kind" "$kind" ""
+done
+# Refused, and the dispatcher that was there goes on with the address it had.
+for kind in redis rabbitmq; do
+  for name in "path-$kind" "portless-$kind"; do
+    until_ok 60 "$name: the address is refused" says "$name" InvalidAddress
+    until_ok 30 "$name: the task says that its dispatcher goes on" told_kept "$name"
+    runs_on "$name" "$kind-open.$NS:$(port "$kind" open)" || fail "$name: the dispatcher changed address"
+    queues "$kind" open "$name"
+    until_ok 180 "$name: a message at the previous address is handled" delivered "$name"
+    says "$name" InvalidAddress || fail "$name: the task no longer says that its address is refused"
+  done
+done
+until_ok 60 "nats: the address with a path is applied" runs_on path-nats "nats-open.$NS:4222/other"
+until_ok 60 "nats: the address without a port is applied" runs_on portless-nats "nats-open.$NS"
+for name in path-nats portless-nats; do
+  queues nats open "$name"
+  until_ok 180 "$name: the message was handled" delivered "$name"
+done
+note "KEDA $KEDA_VERSION: without verification a message is handled, at zero too, and the task says so"
+note "KEDA $KEDA_VERSION: an address with a path or without a port is served on NATS, and refused on Redis and RabbitMQ, where the dispatcher goes on with the address it had and the task says so"
 
 step "A Deployment that has the name of a task"
 kubectl create deployment taken -n "$NS" --image=registry.k8s.io/pause:3.10 >/dev/null

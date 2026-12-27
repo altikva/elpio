@@ -14,7 +14,9 @@ keeps the real ``apply_object`` / ``get_object`` path under test, and
 ``kopf.event`` / ``kopf.warn`` are recorded instead of posted.
 """
 
+import base64
 import logging
+from datetime import datetime, timezone
 
 import kopf
 import pytest
@@ -70,7 +72,9 @@ class FakeCluster:
         return _FakeResource(self, api_version, kind)
 
     def seed(self, api_version, kind, name, obj):
-        self.objects[(api_version, kind, name)] = obj
+        """An object made by the resource under test, unless it says otherwise."""
+        own = {"metadata": {"ownerReferences": [{"uid": META["uid"]}]}}
+        self.objects[(api_version, kind, name)] = {**own, **obj}
 
 
 class _FakeResource:
@@ -82,10 +86,11 @@ class _FakeResource:
         if name is None:
             return self._list(namespace, label_selector)
         self.cluster.reads.append((*self.key, name, namespace))
+        self._raise("get")
         try:
             return _Found(self.cluster.objects[(*self.key, name)])
         except KeyError:
-            raise LookupError("404") from None
+            raise ApiException(status=404) from None
 
     def _list(self, namespace, label_selector):
         self._raise("list")
@@ -302,7 +307,7 @@ def test_service_readiness_reads_the_engine_primary_child(
 
     result = _reconcile_service(kopf.Patch(), spec=spec)
 
-    assert cluster.reads == [(api_version, kind, "hello", "demo")]
+    assert cluster.reads[-1] == (api_version, kind, "hello", "demo")
     assert result["ready"] is True
 
 
@@ -849,7 +854,7 @@ def test_function_settle_ignores_a_cancelled_superseded_run(cluster, events):
 # -- ElpioTask ----------------------------------------------------------------
 
 
-def _reconcile_task(patch, spec=TASK_SPEC):
+def _reconcile_task(patch, spec=TASK_SPEC, status=None):
     return task_handlers.reconcile_task(
         spec=spec,
         meta=META,
@@ -857,7 +862,8 @@ def _reconcile_task(patch, spec=TASK_SPEC):
         namespace="demo",
         patch=patch,
         logger=LOG,
-        status={},
+        status=status or {},
+        body=BODY,
     )
 
 
@@ -869,6 +875,7 @@ def _reconcile_task(patch, spec=TASK_SPEC):
     ],
 )
 def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, kinds):
+    _seed_task(cluster)
     patch = kopf.Patch()
 
     result = _reconcile_task(patch, spec={**TASK_SPEC, "schedule": schedule})
@@ -885,6 +892,155 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert result == {"queue": "jobs", "objects": len(kinds)}
 
 
+MQ_SPEC = {
+    **TASK_SPEC,
+    "broker": {
+        "type": "rabbitmq",
+        "address": "rabbitmq:5672",
+        "auth": {"secretName": "mq", "usernameEnv": "USER", "passwordEnv": "PASS"},
+    },
+}
+
+
+def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER):
+    cluster.seed(
+        "keda.sh/v1alpha1",
+        "ScaledObject",
+        "hello",
+        {"status": {"conditions": [{"type": "Ready", "status": watched}]}},
+    )
+    cluster.seed(
+        "apps/v1",
+        "Deployment",
+        "hello",
+        {
+            "spec": {"replicas": replicas},
+            "status": {
+                "availableReplicas": available,
+                "conditions": [{"type": "Available", "status": "False", "lastTransitionTime": since}],
+            },
+        },
+    )
+
+
+def _seed_secret(cluster, **values):
+    data = {k: base64.b64encode(v.encode()).decode() for k, v in values.items()}
+    cluster.seed("v1", "Secret", "mq", {"data": data})
+
+
+def _settle_task(patch, spec=TASK_SPEC, status=None):
+    task_handlers.settle_task(
+        spec=spec,
+        status=status or {},
+        name="hello",
+        namespace="demo",
+        patch=patch,
+        logger=LOG,
+        body=BODY,
+    )
+
+
+def _ready_reason(patch):
+    ready = _conditions(patch)["Ready"]
+    assert patch.status["ready"] is (ready["status"] == "True")
+    return ready["reason"]
+
+
+def test_task_that_keda_cannot_watch_says_what_to_change(cluster, events):
+    _seed_task(cluster, watched="False")
+    patch = kopf.Patch()
+    _settle_task(patch)
+    assert _ready_reason(patch) == "QueueNotWatched"
+    assert "minReplicas" in _conditions(patch)["Ready"]["message"]
+    assert events[0]["reason"] == "QueueNotWatched"
+
+
+def test_task_with_a_replica_at_rest_does_not_depend_on_keda(cluster, events):
+    _seed_task(cluster, watched="False", replicas=1, available=1)
+    patch = kopf.Patch()
+    _settle_task(patch, spec={**TASK_SPEC, "minReplicas": 1})
+    assert _ready_reason(patch) == "Reconciled"
+
+
+@pytest.mark.parametrize(
+    "values, reason, named",
+    [
+        (None, "SecretNotFound", "mq"),
+        ({"USER": "app"}, "SecretKeyMissing", "PASS"),
+        ({"USER": "app", "PASS": ""}, "SecretKeyMissing", "PASS"),
+        ({"USER": "app", "PASS": "s3cr3t@/"}, "UnsupportedCredentials", "PASS"),
+    ],
+)
+def test_task_names_what_its_secret_lacks_and_no_value(cluster, events, values, reason, named):
+    _seed_task(cluster)
+    if values:
+        _seed_secret(cluster, **values)
+    patch = kopf.Patch()
+    _settle_task(patch, spec=MQ_SPEC)
+    assert _ready_reason(patch) == reason
+    message = _conditions(patch)["Ready"]["message"]
+    assert named in message
+    assert "s3cr3t" not in message + str(events)
+    assert {r[3] for r in cluster.reads if r[1] == "Secret"} == {"demo"}
+
+
+def test_task_password_of_any_shape_is_fine_with_a_replica_at_rest(cluster, events):
+    _seed_task(cluster, replicas=1, available=1)
+    _seed_secret(cluster, USER="app", PASS="s3cr3t@/")
+    patch = kopf.Patch()
+    _settle_task(patch, spec={**MQ_SPEC, "minReplicas": 1})
+    assert _ready_reason(patch) == "Reconciled"
+
+
+def test_task_credentials_without_a_secret_name_are_refused(cluster, events):
+    _seed_task(cluster)
+    broker = {**TASK_SPEC["broker"], "auth": {"passwordEnv": "PASS"}}
+    patch = kopf.Patch()
+    _settle_task(patch, spec={**TASK_SPEC, "broker": broker})
+    assert _ready_reason(patch) == "SecretNotNamed"
+
+
+def test_task_whose_dispatcher_does_not_stay_up_is_not_ready(cluster, events):
+    _seed_task(cluster, replicas=1)
+    patch = kopf.Patch()
+    _settle_task(patch, status={"ready": True})
+    assert _ready_reason(patch) == "DispatcherNotRunning"
+
+
+def test_task_stays_ready_while_a_woken_dispatcher_starts(cluster, events):
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    _seed_task(cluster, replicas=1, since=now)
+    ready = {
+        "ready": True,
+        "conditions": [
+            {
+                "type": "Ready",
+                "status": "True",
+                "reason": "Reconciled",
+                "message": "dispatcher on queue jobs",
+            }
+        ],
+    }
+    patch = kopf.Patch()
+    _settle_task(patch, status=ready)
+    assert not patch.status
+    assert not events
+
+
+@pytest.mark.parametrize("live, floor, applied", [(4, 0, 4), (0, 0, 0), (0, 1, 1), (3, 1, 3)])
+def test_reconcile_keeps_the_size_the_autoscaler_gave(cluster, live, floor, applied):
+    _seed_task(cluster, replicas=live, available=live)
+    _reconcile_task(kopf.Patch(), spec={**TASK_SPEC, "minReplicas": floor})
+    deployment = next(o for o in cluster.applied if o["kind"] == "Deployment")
+    assert deployment["spec"]["replicas"] == applied
+
+
+def test_task_without_children_yet_is_not_ready(cluster):
+    patch = kopf.Patch()
+    _reconcile_task(patch)
+    assert _ready_reason(patch) == "QueueNotWatched"
+
+
 @pytest.mark.parametrize("spec, error", [({}, ValidationError), (TASK_SPEC, RuntimeError)])
 def test_task_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     cluster.apply_error = RuntimeError("boom")
@@ -896,13 +1052,181 @@ def test_task_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     assert not patch.status
 
 
+FOREIGN = {"metadata": {"name": "hello", "labels": {"app": "hello"}}}
+
+
+def _assert_name_taken(cluster, events, reconcile, taken):
+    """Refused, told once, and tried again: ``reconcile`` takes a patch and a status."""
+    status = {"ready": True}
+    for _ in range(2):
+        patch = kopf.Patch()
+        with pytest.raises(kopf.TemporaryError, match=taken):
+            reconcile(patch, status)
+        assert _ready_reason(patch) == "NameTaken"
+        assert taken in _conditions(patch)["Ready"]["message"]
+        status = {**status, **patch.status}
+    assert cluster.applied == []
+    assert [e["reason"] for e in events] == ["NameTaken"]
+    return status
+
+
+def test_task_leaves_an_object_of_the_same_name_alone(cluster, events):
+    cluster.seed("apps/v1", "Deployment", "hello", FOREIGN)
+    status = _assert_name_taken(
+        cluster, events, lambda p, s: _reconcile_task(p, status=s), "Deployment hello"
+    )
+    # The other Deployment is up, and says nothing of the task.
+    patch = kopf.Patch()
+    _settle_task(patch, status=status)
+    assert not patch.status
+
+    cluster.objects.clear()
+    _reconcile_task(kopf.Patch(), status=status)
+    assert "Deployment" in [o["kind"] for o in cluster.applied]
+
+
+def test_service_leaves_an_object_of_the_same_name_alone(cluster, events):
+    child = {**_ready_child(), **FOREIGN}
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", child)
+    status = _assert_name_taken(cluster, events, _reconcile_service, "Service hello")
+    patch = kopf.Patch()
+    _settle_service(patch, status)
+    assert not patch.status
+
+
+def test_tenant_leaves_a_namespace_of_the_same_name_alone(cluster, events):
+    cluster.seed("v1", "Namespace", "acme", {"metadata": {"name": "acme"}})
+    _assert_name_taken(
+        cluster, events, lambda p, s: _reconcile_tenant(p, {}, s), "Namespace acme already exists and"
+    )
+
+
+def test_function_leaves_a_service_of_the_same_name_alone(cluster, events):
+    _seed_build(cluster, "True")
+    cluster.seed("elpio.io/v1alpha1", "ElpioService", "hello", FOREIGN)
+    patch = kopf.Patch()
+    _settle_function(patch, _built(phase="Building"))
+    assert _ready_reason(patch) == "PublishFailed"
+    assert "ElpioService hello already exists" in _conditions(patch)["Ready"]["message"]
+    assert not cluster.applied
+
+
+@pytest.mark.parametrize(
+    "kind, address, valid",
+    [
+        ("redis", "redis:6379", True),
+        ("redis", "redis", False),
+        ("rabbitmq", "mq.infra", False),
+        ("redis", "[fd00::1]:6379", False),
+        ("redis", "redis:6379/0", False),
+        ("redis", "redis://redis:6379", False),
+        ("rabbitmq", "mq.infra:5672/other", False),
+        ("rabbitmq", "user:secret@mq.infra:5672", False),
+        # The dispatcher of 0.1.0 already ran with these.
+        ("nats", "nats://user:p,w@a.infra:4222", True),
+        ("nats", "nats", True),
+        ("nats", "nats:4222/path?x=y", True),
+        ("nats", "ws://a.infra:80/nats", True),
+        # And never with these.
+        ("nats", "nats://a:4222,nats://b:4222", False),
+        ("nats", "nats://[fd00::1]:4222", False),
+        ("nats", "", False),
+    ],
+)
+def test_task_with_an_address_that_is_more_than_a_server(cluster, kind, address, valid):
+    patch = kopf.Patch()
+    _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": kind, "address": address}})
+    assert (_ready_reason(patch) != "InvalidAddress") is valid
+    assert bool(cluster.applied) is valid
+    assert "secret" not in _conditions(patch)["Ready"]["message"]
+
+
+@pytest.mark.parametrize("labels, told", [({"elpio.io/task": "hello"}, True), ({}, False), (None, False)])
+def test_task_with_a_wrong_address_says_that_its_dispatcher_goes_on(cluster, labels, told):
+    """It keeps the address it had, and the state must not hide it."""
+    if labels is not None:
+        cluster.seed("apps/v1", "Deployment", "hello", {"metadata": {"labels": labels}})
+    patch = kopf.Patch()
+    _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": "redis", "address": "redis:6379/1"}})
+    assert _ready_reason(patch) == "InvalidAddress"
+    message = _conditions(patch)["Ready"]["message"]
+    assert "no change to this task is applied" in message
+    assert ("previous address" in message) is told
+    assert not cluster.applied and not cluster.deleted
+
+
+def test_task_says_that_rabbitmq_gets_its_default_account(cluster):
+    broker = {"type": "rabbitmq", "address": "mq:5672"}
+    for auth, told in (({}, True), ({"username": "app"}, False)):
+        cluster.seed("keda.sh/v1alpha1", "ScaledObject", "hello", _ready_child())
+        cluster.seed("apps/v1", "Deployment", "hello", {"spec": {"replicas": 0}})
+        patch = kopf.Patch()
+        _reconcile_task(patch, spec={**TASK_SPEC, "broker": {**broker, "auth": auth}})
+        assert _ready_reason(patch) == "Reconciled"
+        assert ("default account" in _conditions(patch)["Ready"]["message"]) is told
+
+
+def test_task_says_that_the_broker_is_not_verified(cluster, events):
+    """Told once, kept by the timer, and gone when the setting is."""
+    broker = {**TASK_SPEC["broker"], "tls": {"enabled": True, "insecureSkipVerify": True}}
+    spec, status = {**TASK_SPEC, "broker": broker}, {}
+    for _ in range(2):
+        patch = kopf.Patch()
+        _reconcile_task(patch, spec=spec, status=status)
+        status = {**status, **patch.status}
+    told = _conditions(patch)["BrokerVerified"]
+    assert (told["status"], told["reason"]) == ("False", "InsecureSkipVerify")
+    assert [e["reason"] for e in events] == ["InsecureSkipVerify"]
+
+    patch = kopf.Patch()
+    _settle_task(patch, spec=spec, status={**status, "ready": not status["ready"]})
+    assert set(_conditions(patch)) == {"Ready", "BrokerVerified"}
+
+    patch = kopf.Patch()
+    _reconcile_task(patch, status=status)
+    assert set(_conditions(patch)) == {"Ready"}
+
+
+def test_nothing_is_applied_when_the_cluster_cannot_say_what_is_there(cluster, events):
+    cluster.errors["get"] = ApiException(status=500)
+    with pytest.raises(ApiException):
+        _reconcile_task(kopf.Patch())
+    assert not cluster.applied
+
+
 # -- ElpioTenant --------------------------------------------------------------
 
 
-def _reconcile_tenant(patch, spec):
+def _reconcile_tenant(patch, spec, status=None, meta=META):
     return tenant_handlers.reconcile_tenant(
-        spec=spec, meta=META, name="acme", patch=patch, logger=LOG, status={}
+        spec=spec, meta=meta, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY
     )
+
+
+@pytest.mark.parametrize(
+    "created, managers, kept",
+    [
+        ("2026-01-02T03:04:04Z", [{"manager": "elpio"}], True),
+        ("2026-01-02T03:04:06Z", [{"manager": "kubectl-edit"}], False),
+        (NOW, [{"manager": "elpio"}, {"manager": "kubectl-create"}], True),
+        (NOW, [{"manager": "elpio"}, {"manager": "k3s", "subresource": "status"}], False),
+    ],
+)
+def test_tenant_does_not_own_a_namespace_older_than_itself(cluster, created, managers, kept):
+    """0.1.0 took it over: it is released, so it is not deleted with the tenant."""
+    owned = {"ownerReferences": [{"uid": "uid-1"}], "labels": {
+        "app.kubernetes.io/managed-by": "elpio", "elpio.io/tenant": "acme"}}
+    meta = {**owned, "name": "acme", "creationTimestamp": created, "managedFields": managers}
+    cluster.seed("v1", "Namespace", "acme", {"metadata": meta})
+    patch = kopf.Patch()
+
+    _reconcile_tenant(patch, {}, meta={**META, "creationTimestamp": NOW})
+
+    owners = {o["kind"]: "ownerReferences" in o["metadata"] for o in cluster.applied}
+    assert owners.pop("Namespace") is not kept
+    assert all(owners.values())
+    assert patch.status["ready"] is True
+    assert ("stays when" in _conditions(patch)["Ready"]["message"]) is kept
 
 
 @pytest.mark.parametrize("spec, namespace", [({}, "acme"), ({"namespace": "team-a"}, "team-a")])
