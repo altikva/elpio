@@ -17,13 +17,15 @@ digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'
 runs() { kubectl get pods -n "$1" -l "$2" -o jsonpath='{.items[0].status.containerStatuses[0].image} {.items[0].status.containerStatuses[0].imageID}'; }
 
 step "What is published as $VERSION"
-for image in "$IMAGE" "$IMAGE-dispatcher"; do
-  published=$(digest "$image:$VERSION")
-  latest=$(digest "$image:latest")
-  echo "$image:$VERSION is $published"
-  [ "$published" = "$latest" ] || fail "$image:latest is $latest, not $VERSION"
-done
-echo "ok: latest is $VERSION for both images"
+published=$(digest "$IMAGE:$VERSION")
+latest=$(digest "$IMAGE:latest")
+echo "$IMAGE:$VERSION is $published"
+[ "$published" = "$latest" ] || fail "$IMAGE:latest is $latest, not $VERSION"
+echo "$IMAGE-dispatcher:$VERSION is $(digest "$IMAGE-dispatcher:$VERSION")"
+# The operator of 0.2.0 starts this one: it must not go to a later version.
+[ "$(digest "$IMAGE-dispatcher:latest")" = "$(digest "$IMAGE-dispatcher:0.2.0")" ] ||
+  fail "$IMAGE-dispatcher:latest is no longer 0.2.0: it changes the dispatcher of the clusters on 0.2.0"
+echo "ok: latest is $VERSION for the operator, and 0.2.0 for the dispatcher"
 
 step "The package from PyPI, in an empty environment"
 export UV_TOOL_DIR="$WORK/tools" UV_TOOL_BIN_DIR="$WORK/bin"
@@ -92,4 +94,7 @@ done
 received() { [ "$(ask http://counter/job)" = "3 3" ]; }
 until_ok 300 "three messages received, each once" received
 echo "dispatcher: $(runs "$NS" elpio.io/task=worker)"
+tag=$VERSION
+[ "$VERSION" != 0.2.0 ] || tag=latest
+[ "$(field deploy/worker '{.spec.template.spec.containers[0].image}')" = "$IMAGE-dispatcher:$tag" ] || fail "the dispatcher is not $tag"
 note "the published dispatcher $VERSION delivers"
