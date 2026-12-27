@@ -146,10 +146,12 @@ def child_ready(child: Optional[Dict[str, Any]]) -> bool:
     works across engines. Returns ``False`` when the child is missing, has no
     status yet, or has no ``Ready`` condition (i.e. it is still progressing).
     """
-    if not child:
-        return False
-    conditions = ((child.get("status") or {}).get("conditions")) or []
-    for cond in conditions:
+    return ready_condition(child).get("status") == "True"
+
+
+def ready_condition(child: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The ``Ready`` condition of a child object, empty when it has none."""
+    for cond in ((child or {}).get("status") or {}).get("conditions") or []:
         if isinstance(cond, dict) and cond.get("type") == "Ready":
-            return cond.get("status") == "True"
-    return False
+            return cond
+    return {}

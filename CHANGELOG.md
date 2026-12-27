@@ -5,6 +5,11 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+- `ElpioService`: a `DomainReady` condition for a service with `ingress.host` on the Knative
+  engine. It follows the `DomainMapping` and, with TLS, the `Certificate`, and gives their
+  reason when the domain is not served. `Ready` does not change: it is about the service.
+
 ## [0.2.0] - 2026-12-27
 
 First release under the Apache License 2.0.

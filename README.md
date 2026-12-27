@@ -75,7 +75,8 @@ Each `ElpioService` also supports:
   Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
   `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
   `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
-  `ClusterDomainClaim` for each host.
+  `ClusterDomainClaim` for each host. The `DomainReady` condition of the service tells whether
+  the domain is served and, when it is not, why; `Ready` is about the service itself.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml
