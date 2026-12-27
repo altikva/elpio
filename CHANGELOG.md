@@ -5,6 +5,22 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Breaking changes
+- `ElpioTask`: without `dispatcherImage`, the dispatcher has the version of the operator,
+  where it was `latest`. `ghcr.io/altikva/elpio-dispatcher:latest` counts as not set: 0.2.0
+  wrote it in every task that named no image. To choose another image, name its version or
+  its digest. An upgrade of the operator now restarts these dispatchers.
+- Before that upgrade, stop the dispatcher of a Redis task whose handler can take close to
+  30 seconds, as in the steps for 0.2.0: the dispatcher of 0.2.0 has 30 seconds to stop,
+  and Redis loses the message it has in hand if it is killed.
+
+### Added
+- `ElpioTask`: `status.dispatcherImage`, the image of its dispatcher.
+
+### Fixed
+- `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
+  can take 30, and to settle the message in hand.
+
 ## [0.2.0] - 2026-12-27
 
 First release under the Apache License 2.0.

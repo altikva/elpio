@@ -10,7 +10,9 @@ import pytest
 from pydantic import ValidationError
 
 from elpio.models.task import BrokerConfig, TaskSpec
+from elpio import task as task_module
 from elpio.task import render_task, secret_keys
+from elpio.version import __version__
 
 REDIS = TaskSpec.from_cr(
     {
@@ -280,3 +282,41 @@ def test_the_monitoring_address_is_a_host_and_a_port(address, valid):
         return
     with pytest.raises(ValidationError):
         BrokerConfig.model_validate(broker)
+
+
+DISPATCHER = "ghcr.io/altikva/elpio-dispatcher"
+
+
+@pytest.mark.parametrize(
+    "version, asked, image",
+    [
+        ("0.3.0", None, f"{DISPATCHER}:0.3.0"),
+        # What the CRD of 0.2.0 left in the tasks that named no image.
+        ("0.3.0", f"{DISPATCHER}:latest", f"{DISPATCHER}:0.3.0"),
+        ("0.3.0", f"{DISPATCHER}:0.2.0", f"{DISPATCHER}:0.2.0"),
+        ("0.3.0", "registry.test/mirror/elpio-dispatcher:latest", "registry.test/mirror/elpio-dispatcher:latest"),
+        ("0.3.0", f"{DISPATCHER}@sha256:{'a' * 64}", f"{DISPATCHER}@sha256:{'a' * 64}"),
+        # No image is published for these.
+        ("0.3.0.dev1", None, f"{DISPATCHER}:latest"),
+        ("0.3.0rc1", None, f"{DISPATCHER}:latest"),
+        ("0.3.0rc1", f"{DISPATCHER}:0.2.0", f"{DISPATCHER}:0.2.0"),
+    ],
+)
+def test_the_dispatcher_has_the_version_of_the_operator(monkeypatch, version, asked, image):
+    monkeypatch.setattr(task_module, "__version__", version)
+    spec = REDIS.model_copy(update={"dispatcherImage": asked, "schedule": "* * * * *"})
+    by = _by_kind(render_task("emailq", "demo", spec))
+    (dispatcher,) = by["Deployment"][0]["spec"]["template"]["spec"]["containers"]
+    (tick,) = by["CronJob"][0]["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"]
+    assert dispatcher["image"] == tick["image"] == image
+
+
+def test_this_checkout_runs_its_own_dispatcher():
+    pod = _by_kind(render_task("emailq", "demo", REDIS))["Deployment"][0]["spec"]["template"]["spec"]
+    assert pod["containers"][0]["image"].rpartition(":")[2] in (__version__, "latest")
+
+
+def test_a_dispatcher_has_the_time_to_settle_its_message():
+    """It waits up to 30 seconds for the handler before it can settle."""
+    pod = _by_kind(render_task("emailq", "demo", REDIS))["Deployment"][0]["spec"]["template"]["spec"]
+    assert pod["terminationGracePeriodSeconds"] > 30

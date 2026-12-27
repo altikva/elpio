@@ -889,6 +889,7 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert patch.status["observedGeneration"] == 3
     assert patch.status["ready"] is True
     assert _conditions(patch)["Ready"]["message"] == "dispatcher on queue jobs"
+    assert patch.status["dispatcherImage"] == cluster.applied[0]["spec"]["template"]["spec"]["containers"][0]["image"]
     assert result == {"queue": "jobs", "objects": len(kinds)}
 
 
@@ -1145,9 +1146,13 @@ def test_task_with_an_address_that_is_more_than_a_server(cluster, kind, address,
 def test_task_with_a_wrong_address_says_that_its_dispatcher_goes_on(cluster, labels, told):
     """It keeps the address it had, and the state must not hide it."""
     if labels is not None:
-        cluster.seed("apps/v1", "Deployment", "hello", {"metadata": {"labels": labels}})
+        pod = {"containers": [{"image": "dispatcher:previous"}]}
+        cluster.seed(
+            "apps/v1", "Deployment", "hello", {"metadata": {"labels": labels}, "spec": {"template": {"spec": pod}}}
+        )
     patch = kopf.Patch()
     _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": "redis", "address": "redis:6379/1"}})
+    assert patch.status.get("dispatcherImage") == ("dispatcher:previous" if told else None)
     assert _ready_reason(patch) == "InvalidAddress"
     message = _conditions(patch)["Ready"]["message"]
     assert "no change to this task is applied" in message

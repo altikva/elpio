@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from elpio.models.task import HOST, HOST_PORT, TaskSpec
+from elpio.version import __version__
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 
@@ -29,9 +30,30 @@ _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 CA_KEY = "ca.crt"
 _CA_DIR = "/etc/elpio/broker-ca"
 _NATS_MONITORING_PORT = 8222
+_DISPATCHER = "ghcr.io/altikva/elpio-dispatcher"
+# The CRD of 0.1.0 and 0.2.0 wrote this in each task that named no image.
+_OLD_DEFAULT_IMAGE = f"{_DISPATCHER}:latest"
+# The dispatcher waits up to 30 seconds for the handler, then settles the message.
+# With the 30 seconds Kubernetes gives by default, it could be killed in between.
+_STOP_SECONDS = 60
 # Read by KEDA from the dispatcher's env, not by the dispatcher.
 _KEDA_HOST_ENV = "ELPIO_KEDA_RABBITMQ_HOST"
 _KEDA_TLS_ENV = "ELPIO_KEDA_TLS"
+
+
+def dispatcher_image(spec: TaskSpec) -> str:
+    """The image the task names, or the dispatcher of the version of this operator.
+
+    The old default counts as no image: nothing tells a task that chose it from one
+    where the CRD wrote it, and following ``latest`` changes the dispatcher of a
+    cluster nobody upgraded. An operator that is not a release has no image of its
+    own version, and does follow it.
+    """
+    if spec.dispatcherImage and spec.dispatcherImage != _OLD_DEFAULT_IMAGE:
+        return spec.dispatcherImage
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", __version__):
+        return f"{_DISPATCHER}:{__version__}"
+    return _OLD_DEFAULT_IMAGE
 
 
 def _server(spec: TaskSpec) -> str:
@@ -235,8 +257,8 @@ def _broker_auth_env(spec: TaskSpec, namespace: str) -> List[Dict[str, Any]]:
 
 
 def _pod_spec(spec: TaskSpec, env: List[Dict[str, Any]]) -> Dict[str, Any]:
-    container: Dict[str, Any] = {"name": "dispatcher", "image": spec.dispatcherImage, "env": env}
-    pod: Dict[str, Any] = {"containers": [container]}
+    container: Dict[str, Any] = {"name": "dispatcher", "image": dispatcher_image(spec), "env": env}
+    pod: Dict[str, Any] = {"containers": [container], "terminationGracePeriodSeconds": _STOP_SECONDS}
     tls = spec.broker.tls
     if tls.enabled and tls.caSecretName:
         container["volumeMounts"] = [{"name": "broker-ca", "mountPath": _CA_DIR, "readOnly": True}]
@@ -304,7 +326,7 @@ def render_task(
                                     "containers": [
                                         {
                                             "name": "tick",
-                                            "image": spec.dispatcherImage,
+                                            "image": dispatcher_image(spec),
                                             "args": ["tick"],
                                             "env": env,
                                         }
