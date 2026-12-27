@@ -69,3 +69,8 @@ markers = [
 [tool.ruff]
 line-length = 100
 src = ["src", "tests"]
+
+[tool.ruff.lint]
+# The default rules of ruff up to 0.15, written out: later versions enable many more by
+# default, and an upgrade of the tool must not change what is checked.
+select = ["E4", "E7", "E9", "F"]
