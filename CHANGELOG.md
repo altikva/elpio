@@ -5,7 +5,7 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
-## [0.2.0] - 2026-12-26
+## [0.2.0] - 2026-12-27
 
 First release under the Apache License 2.0.
 
