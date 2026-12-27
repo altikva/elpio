@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+# -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
+# __creation__ = 2026-12-27
+# __author__ = "jndjama (Joy Ndjama)"
+# __copyright__ = "Copyright 2026 ALTIKVA."
+# __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
+# -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
+# Description: Tasks that name no dispatcher image, on Redis, RabbitMQ and NATS:
+#              an upgrade of the operator from the published 0.2.0 moves their
+#              dispatcher to its own version, with a message in hand.
+set -euo pipefail
+
+OLD=0.2.0
+KINDS="redis rabbit nats"
+IMAGE=ghcr.io/altikva/elpio-dispatcher
+
+# Between two releases the code still has the version of the last one, and nothing would
+# change: try a copy of it with a version of its own.
+product=$(cd "${PRODUCT_DIR:?set PRODUCT_DIR to the checkout of the code under test}" && pwd)
+if grep -q "^version = \"$OLD\"" "$product/pyproject.toml"; then
+  copy=$(mktemp -d)
+  git -C "$product" archive HEAD | tar -x -C "$copy"
+  sed -i.bak "s/^version = \"$OLD\"/version = \"0.2.99\"/" "$copy/pyproject.toml"
+  sed -i.bak "s/\"$OLD\"/\"0.2.99\"/" "$copy/src/elpio/version.py"
+  sed -i.bak -E "s/^(version|appVersion): \"?$OLD\"?/\1: \"0.2.99\"/" "$copy/deploy/helm/elpio/Chart.yaml"
+  export PRODUCT_DIR="$copy"
+fi
+. "$(dirname "$0")/lib.sh"
+[ "$VERSION" != "$OLD" ] || fail "the code under test still says $OLD"
+
+image_of() { field "deploy/$1" '{.spec.template.spec.containers[0].image}'; }
+queues() { from_tools "$WORK/queues.py" "$@"; }
+# What the handler began and finished under a prefix: "<distinct> <total>".
+handler() { ask "http://slow.$NS.svc.cluster.local/$1/$2"; }
+began() { [ "$(handler began "$1" | cut -d' ' -f1)" = 1 ]; }
+finished() { [ "$(handler finished "$1")" = "$2" ]; }
+
+cat >"$WORK/queues.py" <<'E2'
+import asyncio, json, sys
+
+action, kind, *ids = sys.argv[1:]
+bodies = [json.dumps({"id": i}) for i in ids]
+
+
+def redis():
+    import redis as client
+
+    for body in bodies:
+        client.Redis(host="redis-server").rpush("jobs", body)
+
+
+def rabbit():
+    import pika
+
+    channel = pika.BlockingConnection(pika.ConnectionParameters(host="rabbitmq")).channel()
+    for name in ("jobs", "jobs.dead"):
+        channel.queue_declare(queue=name, durable=True)
+    for body in bodies:
+        channel.basic_publish(exchange="", routing_key="jobs", body=body)
+
+
+async def nats():
+    import nats as client
+
+    connection = await client.connect("nats://nats-server:4222")
+    stream = connection.jetstream()
+    if action == "setup":
+        await stream.add_stream(name="jobs", subjects=["jobs", "jobs.dead"])
+    for body in bodies:
+        await stream.publish("jobs", body.encode())
+    await connection.close()
+
+
+{"redis": redis, "rabbit": rabbit, "nats": lambda: asyncio.run(nats())}[kind]()
+E2
+
+step "Cluster, KEDA, and Elpio $OLD as published"
+create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
+install_serving
+install_cert_manager
+load_product_images
+mkdir "$WORK/old"
+git -C "$product" archive "v$OLD" deploy | tar -x -C "$WORK/old"
+helm install elpio "$WORK/old/deploy/helm/elpio" -n elpio-system --create-namespace --wait --timeout 5m
+
+step "The brokers, a slow handler and the clients"
+start_client
+kubectl run tools -n "$NS" --image="$IMAGE:$OLD" --restart=Never --command -- sleep infinity
+server() { # <name> <image> <port> [args]
+  cat <<EOF
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: $1 }
+spec:
+  selector: { matchLabels: { app: $1 } }
+  template:
+    metadata: { labels: { app: $1 } }
+    spec:
+      enableServiceLinks: false
+      containers:
+        - name: server
+          image: $2
+          args: [${4:-}]
+          readinessProbe: { tcpSocket: { port: $3 }, periodSeconds: 3 }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: $1 }
+spec:
+  selector: { app: $1 }
+  ports: [{ name: client, port: $3 }, { name: monitor, port: 8222 }]
+EOF
+}
+{
+  server redis-server redis:7-alpine 6379
+  server rabbitmq rabbitmq:3.13-alpine 5672
+  server nats-server nats:2.10-alpine 4222 '-js, -m, "8222"'
+  cat <<'EOF'
+---
+# Takes 25 seconds over the messages that start with "slow", under the 30 a dispatcher waits.
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: slow }
+data:
+  slow.py: |
+    import collections, http.server, json, time
+    seen = {"began": collections.Counter(), "finished": collections.Counter()}
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            name = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["id"]
+            seen["began"][name] += 1
+            if name.startswith("slow"): time.sleep(25)
+            seen["finished"][name] += 1
+            self.send_response(200); self.end_headers()
+        def do_GET(self):
+            _, when, prefix = self.path.split("/")
+            hits = [n for i, n in seen[when].items() if i.startswith(prefix)]
+            self.send_response(200); self.end_headers()
+            self.wfile.write(f"{len(hits)} {sum(hits)}".encode())
+        def log_message(self, *args): pass
+    http.server.ThreadingHTTPServer(("", 8080), Handler).serve_forever()
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: slow }
+spec:
+  selector: { matchLabels: { app: slow } }
+  template:
+    metadata: { labels: { app: slow } }
+    spec:
+      containers:
+        - name: slow
+          image: python:3.12-alpine
+          command: [python, /src/slow.py]
+          readinessProbe: { tcpSocket: { port: 8080 }, periodSeconds: 3 }
+          volumeMounts: [{ name: src, mountPath: /src }]
+      volumes: [{ name: src, configMap: { name: slow } }]
+---
+apiVersion: v1
+kind: Service
+metadata: { name: slow }
+spec: { selector: { app: slow }, ports: [{ port: 80, targetPort: 8080 }] }
+EOF
+} | kubectl apply -n "$NS" -f -
+kubectl wait deploy/redis-server deploy/rabbitmq deploy/nats-server deploy/slow -n "$NS" --for=condition=Available --timeout=4m
+kubectl wait pod/tools -n "$NS" --for=condition=Ready --timeout=3m
+queues setup rabbit
+queues setup nats
+
+step "Tasks on $OLD, without an image, and one that names its own"
+task() { # <name> <type> <server> <port> <queue> [more of the spec]
+  cat <<EOF
+---
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTask
+metadata: { name: $1 }
+spec:
+  broker: { type: $2, address: "$3.$NS.svc.cluster.local:$4" }
+  queue: $5
+  handlerService: slow
+  minReplicas: 1
+  ${6:-}
+EOF
+}
+{
+  task redis redis redis-server 6379 jobs
+  task rabbit rabbitmq rabbitmq 5672 jobs
+  task nats nats nats-server 4222 jobs
+  task pinned redis redis-server 6379 other "dispatcherImage: $IMAGE:$OLD"
+} | kubectl apply -n "$NS" -f -
+for kind in $KINDS pinned; do
+  until_ok 120 "the $kind task has a dispatcher" kubectl get "deploy/$kind" -n "$NS"
+  kubectl wait "deploy/$kind" -n "$NS" --for=condition=Available --timeout=4m
+done
+for kind in $KINDS; do
+  [ "$(image_of "$kind")" = "$IMAGE:latest" ] || fail "$OLD runs $(image_of "$kind") for $kind: this check is out of date"
+  is "elpiotask/$kind" '{.spec.dispatcherImage}' "$IMAGE:latest" || fail "$OLD wrote no image in the $kind task: this check is out of date"
+  queues publish "$kind" "before-$kind"
+  until_ok 60 "$OLD delivers on $kind" finished "before-$kind" "1 1"
+done
+
+step "The operator goes to $VERSION, with a message in hand"
+kubectl apply -f "$PRODUCT_DIR/deploy/crds"
+helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values --wait --timeout 5m &
+upgrade=$!
+# One watch per task: the dispatchers change within seconds of each other.
+switch() {
+  local kind=$1 old hand
+  old=$(kubectl get pods -n "$NS" -l "elpio.io/task=$kind" -o jsonpath='{.items[0].metadata.name}')
+  until_ok 240 "the $kind dispatcher goes to $VERSION" is "deploy/$kind" '{.spec.template.spec.containers[0].image}' "$IMAGE:$VERSION"
+  # The new one counts as up after ten seconds at least: the old one takes this.
+  queues publish "$kind" "slow-$kind"
+  until_ok 20 "the handler works for $kind" began "slow-$kind"
+  until_ok 60 "the old $kind dispatcher is told to stop" eval "! kubectl get pod $old -n $NS || [ -n \"\$(kubectl get pod $old -n $NS -o jsonpath='{.metadata.deletionTimestamp}')\" ]"
+  hand=$(handler finished "slow-$kind")
+  [ "$hand" = "0 0" ] || fail "$kind: the message was done before the old dispatcher had to stop, so this proves nothing"
+  # One with nothing in hand is gone by then: the new one would have the message.
+  sleep 4
+  kubectl get pod "$old" -n "$NS" >/dev/null || fail "$kind: the message was not in the hands of the old dispatcher, so this proves nothing"
+  note "$kind: the old dispatcher was told to stop with a message in hand"
+}
+pids=""
+for kind in $KINDS; do switch "$kind" & pids="$pids $!"; done
+wait "$upgrade" || fail "helm upgrade to $VERSION fails"
+for pid in $pids; do wait "$pid" || fail "a dispatcher did not change as expected, see above"; done
+for kind in $KINDS; do
+  kubectl rollout status "deploy/$kind" -n "$NS" --timeout=4m
+  until_ok 90 "the $kind message in hand is handled" eval "[ \"\$(handler finished slow-$kind | cut -d' ' -f1)\" = 1 ]"
+  queues publish "$kind" "after-$kind"
+  until_ok 60 "$VERSION delivers on $kind" finished "after-$kind" "1 1"
+  is "elpiotask/$kind" '{.status.dispatcherImage}' "$IMAGE:$VERSION" || fail "the state of $kind says $(field "elpiotask/$kind" '{.status.dispatcherImage}')"
+done
+# Long enough for a message given back by a broker to come again.
+sleep 45
+for kind in $KINDS; do
+  [ "$(handler finished "slow-$kind")" = "1 1" ] || fail "$kind: the message in hand was handled more than once: $(handler finished "slow-$kind")"
+done
+note "from $OLD to $VERSION: each dispatcher follows the operator, the message in hand is handled once on Redis, RabbitMQ and NATS"
+
+[ "$(image_of pinned)" = "$IMAGE:$OLD" ] || fail "the image written in a task was replaced by $(image_of pinned)"
+is elpiotask/pinned '{.status.dispatcherImage}' "$IMAGE:$OLD" || fail "the state of the task that names its image does not say it"
+task fresh redis redis-server 6379 fresh | kubectl apply -n "$NS" -f -
+until_ok 120 "a new task runs $VERSION" is deploy/fresh '{.spec.template.spec.containers[0].image}' "$IMAGE:$VERSION"
+[ -z "$(field elpiotask/fresh '{.spec.dispatcherImage}')" ] || fail "the API server still writes an image in a new task"
+note "an image written in a task is kept, and nothing is written in a new one"
