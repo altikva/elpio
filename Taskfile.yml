@@ -85,7 +85,8 @@ tasks:
       - task: knative-install
       - task: keda-http-install
       - kubectl apply -f deploy/crds
-      - kubectl apply -f deploy/operator
+      # Not deployment.yaml: it would start the published operator next to the one under test.
+      - kubectl apply -f deploy/operator/rbac.yaml
 
   operator-run:
     desc: Run the operator locally against the current kube-context

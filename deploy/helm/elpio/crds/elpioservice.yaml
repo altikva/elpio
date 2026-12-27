@@ -40,7 +40,7 @@ spec:
               required: [image]
               properties:
                 image:
-                  description: Container image (object or "repo:tag" string).
+                  description: Container image. To pin a digest, put name@sha256:... in repository.
                   type: object
                   required: [repository]
                   properties:

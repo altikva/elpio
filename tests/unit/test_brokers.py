@@ -230,6 +230,9 @@ def test_rabbitmq_broker_builds_credentials_and_ssl_options(monkeypatch):
         def queue_declare(self, *a, **k):
             pass
 
+        def confirm_delivery(self):
+            pass
+
     class FakeBlockingConnection:
         def __init__(self, params):
             pass

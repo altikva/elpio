@@ -6,6 +6,7 @@ WORKDIR /app
 
 COPY pyproject.toml README.md ./
 COPY src ./src
+COPY deploy ./deploy
 RUN pip install --no-cache-dir '.[dispatcher]'
 
 RUN useradd --create-home --uid 10002 elpio

@@ -18,12 +18,14 @@ from __future__ import annotations
 
 import functools
 import hashlib
+import json
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from kubernetes import config, dynamic
 from kubernetes.client import api_client
+from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
 logger = logging.getLogger("elpio.k8s")
 
@@ -152,6 +154,76 @@ def get_object(
         return api.get(name=name, namespace=namespace).to_dict()
     except Exception:
         return None
+
+
+def read_object(obj: Dict[str, Any], dyn: Optional["dynamic.DynamicClient"] = None) -> Optional[Dict[str, Any]]:
+    """The object of the cluster that applying ``obj`` would change, if any.
+
+    Unlike ``get_object`` it raises when the cluster cannot answer: an error is not
+    a proof that nothing is there. A kind the cluster does not know has no object.
+    """
+    dyn = dyn or client()
+    meta = obj["metadata"]
+    try:
+        api = dyn.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
+        return api.get(name=meta["name"], namespace=meta.get("namespace")).to_dict()
+    except ResourceNotFoundError:
+        return None
+    except Exception as exc:
+        if getattr(exc, "status", None) == 404:
+            return None
+        raise
+
+
+def list_objects(
+    api_version: str,
+    kind: str,
+    namespace: str,
+    label_selector: str,
+    dyn: Optional["dynamic.DynamicClient"] = None,
+) -> List[Dict[str, Any]]:
+    """List the objects of a namespace that match a label selector."""
+    dyn = dyn or client()
+    api = dyn.resources.get(api_version=api_version, kind=kind)
+    return api.get(namespace=namespace, label_selector=label_selector).to_dict().get("items") or []
+
+
+def error_message(exc: Exception) -> str:
+    """One line saying why a call failed: the API server's own message if any."""
+    try:
+        message = json.loads(getattr(exc, "body", None) or "")["message"]
+    except (KeyError, TypeError, ValueError):
+        message = str(exc) or type(exc).__name__
+    return " ".join(str(message).split())[:500]
+
+
+def merge_object(
+    api_version: str,
+    kind: str,
+    name: str,
+    namespace: str,
+    body: Dict[str, Any],
+    dyn: Optional["dynamic.DynamicClient"] = None,
+) -> Any:
+    """Merge-patch some fields of an existing object; a missing one is not created."""
+    dyn = dyn or client()
+    api = dyn.resources.get(api_version=api_version, kind=kind)
+    return api.patch(
+        body=body, name=name, namespace=namespace, content_type="application/merge-patch+json"
+    )
+
+
+def delete_object(
+    api_version: str,
+    kind: str,
+    name: str,
+    namespace: str,
+    dyn: Optional["dynamic.DynamicClient"] = None,
+) -> Any:
+    """Delete an object; what it owns is removed by the cluster's garbage collector."""
+    dyn = dyn or client()
+    api = dyn.resources.get(api_version=api_version, kind=kind)
+    return api.delete(name=name, namespace=namespace, propagation_policy="Background")
 
 
 def apply_object(

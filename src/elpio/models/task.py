@@ -25,6 +25,9 @@ GROUP = "elpio.io"
 VERSION = "v1alpha1"
 KIND = "ElpioTask"
 PLURAL = "elpiotasks"
+HOST = r"[A-Za-z0-9._-]+"
+HOST_PORT = rf"{HOST}(:[0-9]+)?"
+MONITORING_ADDRESS = rf"^(https?://)?{HOST_PORT}$"
 
 
 class RetryConfig(BaseModel):
@@ -34,26 +37,30 @@ class RetryConfig(BaseModel):
 class BrokerTLS(BaseModel):
     """TLS settings for a broker connection.
 
-    ``caCert`` is a PEM bundle path mounted into the dispatcher pod (for example
-    from a Secret). ``insecureSkipVerify`` disables certificate verification and
-    is meant for local/dev clusters only.
+    ``caSecretName`` names a Secret of the task's namespace whose ``ca.crt`` key
+    holds the PEM bundle to trust; it is mounted into the dispatcher pod.
+    ``caCert`` is the path of a bundle the dispatcher image already holds, and is
+    ignored when ``caSecretName`` is set. ``insecureSkipVerify`` disables
+    certificate verification and is meant for local/dev clusters only.
     """
 
     enabled: bool = False
+    caSecretName: Optional[str] = None
     caCert: Optional[str] = None
     insecureSkipVerify: bool = False
 
 
 class BrokerAuth(BaseModel):
-    """Broker credentials, sourced from the environment, never inline plaintext.
+    """Broker credentials, read from a Secret, never inline plaintext.
 
-    Precedence for each value: the ``*Env`` field names an env var read at
-    connect time and wins; the inline literal (``username``/``token``) is a
-    convenience fallback for non-sensitive values. Passwords have no inline
-    field on purpose — they must come from ``passwordEnv`` (an env var the
-    dispatcher pod gets from a Secret).
+    ``secretName`` names a Secret of the task's namespace. Each ``*Env`` field
+    names one of its keys, which the dispatcher pod gets as an env var of the
+    same name, read at connect time. It wins over the inline literal
+    (``username``/``token``), a convenience for non-sensitive values. Passwords
+    have no inline field on purpose.
     """
 
+    secretName: Optional[str] = None
     username: Optional[str] = None
     usernameEnv: Optional[str] = None
     passwordEnv: Optional[str] = None
@@ -66,6 +73,13 @@ class BrokerConfig(BaseModel):
     address: str
     tls: BrokerTLS = Field(default_factory=BrokerTLS)
     auth: BrokerAuth = Field(default_factory=BrokerAuth)
+    # NATS only: what KEDA reads to see waiting messages. By default, port 8222 of
+    # the host in ``address``, the account of a server without accounts, and a
+    # stream named like the queue.
+    # Only a host and a port: KEDA, not the author of the task, sends the request.
+    monitoringAddress: Optional[str] = Field(default=None, pattern=MONITORING_ADDRESS)
+    account: str = "$G"
+    stream: Optional[str] = None
 
 
 class TaskSpec(BaseModel):

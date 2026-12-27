@@ -30,27 +30,31 @@ import base64
 import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from elpio.models.service import ImageRef
+
 
 def _image_repository(image: Any) -> Optional[str]:
     if isinstance(image, dict):
         return image.get("repository")
     if isinstance(image, str):
-        return image.split(":", 1)[0]
+        return ImageRef.coerce(image).repository
     return None
 
 
 def _image_tag(image: Any) -> Optional[str]:
-    """Return the tag, or None when the image is unparseable.
+    """Return the tag or digest, or None when the image is unparseable.
 
     An empty tag (bare ``repo`` string, or a dict without ``tag``) yields an
     empty string — which callers treat as the implicit, mutable ``latest``.
     """
+    if isinstance(image, str):
+        image = ImageRef.coerce(image).model_dump()
     if isinstance(image, dict):
+        _, pinned, digest = str(image.get("repository") or "").partition("@")
+        if pinned:
+            return digest
         tag = image.get("tag")
         return "" if tag is None else str(tag)
-    if isinstance(image, str):
-        _, _, tag = image.partition(":")
-        return tag
     return None
 
 

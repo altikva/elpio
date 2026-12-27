@@ -16,6 +16,7 @@ the handler), which the scheduled-dispatch CronJob invokes.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 from typing import List, Optional
 
@@ -59,7 +60,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     if argv and argv[0] == "tick":
         tick()
         return
-    build_from_env().run()
+    dispatcher = build_from_env()
+    # Kubernetes sends SIGTERM on a scale down: finish the message, then close.
+    signal.signal(signal.SIGTERM, lambda signum, frame: dispatcher.stop())
+    try:
+        dispatcher.run()
+    finally:
+        dispatcher.close()
 
 
 if __name__ == "__main__":  # pragma: no cover

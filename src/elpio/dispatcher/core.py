@@ -9,8 +9,8 @@
 """Broker-agnostic dispatch loop.
 
 A ``Dispatcher`` polls a ``Broker`` for a ``Message`` and POSTs it to the handler
-URL. 2xx acks; anything else retries up to ``max_attempts`` (then the message is
-dropped — a dead-letter queue is a follow-up). Both the broker and the HTTP
+URL. 2xx acks; anything else retries up to ``max_attempts``, then the message is
+handed to ``Broker.dead_letter``, which by default drops it. Both the broker and the HTTP
 poster are injectable, so the loop is testable without a network or a broker.
 """
 
@@ -52,6 +52,12 @@ class Broker(ABC):
         """
         self.ack(msg)
 
+    def stop(self) -> None:
+        """A shutdown was requested: stop waiting for a broker that is away."""
+
+    def close(self) -> None:
+        """Release the connection. Does not raise and can be called twice."""
+
 
 def httpx_poster(timeout: float = 30.0) -> Poster:
     def post(url: str, body: Dict[str, Any]) -> int:
@@ -79,6 +85,18 @@ class Dispatcher:
         self._max = max_attempts
         self._rate = rate_limit
         self._sleep = sleeper
+        self._stopping = False
+
+    def stop(self) -> None:
+        """Make ``run`` return once the message in hand is settled.
+
+        Only sets flags, so a signal handler can call it.
+        """
+        self._stopping = True
+        self._broker.stop()
+
+    def close(self) -> None:
+        self._broker.close()
 
     def step(self) -> bool:
         """Process at most one message. Returns False if the queue was empty."""
@@ -101,7 +119,7 @@ class Dispatcher:
             self._sleep(1.0 / self._rate)
         return True
 
-    def run(self, *, idle_sleep: float = 1.0) -> None:  # pragma: no cover - infinite loop
-        while True:
-            if not self.step():
+    def run(self, *, idle_sleep: float = 1.0) -> None:
+        while not self._stopping:
+            if not self.step() and not self._stopping:
                 self._sleep(idle_sleep)
