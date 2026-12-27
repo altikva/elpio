@@ -68,7 +68,8 @@ jobs:
           path: dist/
 
   pypi:
-    needs: build
+    # The package installs the operator of its version: the images come first.
+    needs: [build, images]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -96,12 +97,19 @@ jobs:
       packages: write
       id-token: write # keyless cosign signing (OIDC)
     strategy:
+      # One at a time, the dispatcher first: an operator starts the dispatcher of its own
+      # version, which must be there before anyone can pull that operator.
+      max-parallel: 1
       matrix:
         include:
-          - image: ghcr.io/altikva/elpio
-            dockerfile: Dockerfile
           - image: ghcr.io/altikva/elpio-dispatcher
             dockerfile: Dockerfile.dispatcher
+            # Stays on 0.2.0, whose operator starts this tag: moving it would change
+            # the dispatcher of clusters nobody upgraded.
+            latest: false
+          - image: ghcr.io/altikva/elpio
+            dockerfile: Dockerfile
+            latest: true
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -120,10 +128,12 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ matrix.image }}
+          # Without this, a version tag moves latest by itself.
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ matrix.latest }}
 
       - id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
