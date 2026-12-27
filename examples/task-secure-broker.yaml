@@ -1,17 +1,19 @@
 # An ElpioTask that reaches a broker over TLS with credentials pulled from a
 # Secret, never inline in the CR.
 #
-# Credential precedence (per value):
-#   1. broker.auth.*Env names an env var read at connect time and wins.
-#   2. broker.auth.username / broker.auth.token are inline fallbacks for
-#      non-sensitive values only.
-#   Passwords are env-only: there is no inline password field, so a password
-#   never lands in the spec. The named env vars are projected into the
-#   dispatcher pod from a Secret, for example with envFrom or a secretKeyRef.
+# Credentials:
+#   broker.auth.secretName names a Secret of the task's namespace, and each
+#   broker.auth.*Env one of its keys. broker.auth.username and broker.auth.token
+#   are inline fallbacks for values that are not sensitive. There is no inline
+#   password field, so a password never lands in the spec.
+#
+#   kubectl create secret generic rabbitmq-emails \
+#     --from-literal=BROKER_USER=... --from-literal=BROKER_PASSWORD=...
 #
 # TLS:
-#   broker.tls.enabled turns on TLS. broker.tls.caCert is a PEM bundle path
-#   mounted into the dispatcher pod. broker.tls.insecureSkipVerify disables
+#   broker.tls.enabled turns on TLS, and the certificate is verified.
+#   broker.tls.caSecretName names a Secret whose ca.crt key holds the CA bundle to
+#   trust; without it the public CAs are. broker.tls.insecureSkipVerify disables
 #   verification and is for local/dev clusters only; leave it false in prod.
 apiVersion: elpio.io/v1alpha1
 kind: ElpioTask
@@ -23,11 +25,12 @@ spec:
     type: rabbitmq
     address: rabbitmq.infra:5671
     auth:
-      usernameEnv: BROKER_USER     # env var name, fed from a Secret
-      passwordEnv: BROKER_PASSWORD # env var name, fed from a Secret
+      secretName: rabbitmq-emails
+      usernameEnv: BROKER_USER     # a key of that Secret
+      passwordEnv: BROKER_PASSWORD # a key of that Secret
     tls:
       enabled: true
-      caCert: /etc/elpio/broker-ca/ca.pem
+      caSecretName: rabbitmq-ca    # its ca.crt key
   queue: emails
   handlerService: mailer
   retry:

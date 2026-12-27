@@ -9,10 +9,13 @@
 
 import os
 import stat
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from kubernetes import config as kconfig
+from kubernetes.client import ApiException
+from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
 from elpio import k8s
 
@@ -233,6 +236,29 @@ def test_get_object_lets_an_unknown_kind_through():
     dyn.resources.get.side_effect = ResourceNotFoundError("no such kind")
     with pytest.raises(ResourceNotFoundError):
         k8s.get_object("x.io/v1", "Nope", "n", dyn=dyn)
+
+
+def test_read_object_tells_nothing_there_from_no_answer():
+    obj = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "a", "namespace": "n"}}
+
+    def read(error):
+        def get(**_):
+            raise error
+
+        return k8s.read_object(obj, dyn=_dyn_with(SimpleNamespace(get=get)))
+
+    assert read(ApiException(status=404)) is None
+    with pytest.raises(ApiException):
+        read(ApiException(status=403))
+
+
+def test_read_object_of_an_unknown_kind_is_nothing():
+    def get(**_):
+        raise ResourceNotFoundError("no such kind")
+
+    dyn = SimpleNamespace(resources=SimpleNamespace(get=get))
+    obj = {"apiVersion": "x.io/v1", "kind": "Nope", "metadata": {"name": "a"}}
+    assert k8s.read_object(obj, dyn=dyn) is None
 
 
 def test_get_object_defaults_to_the_default_client(monkeypatch):
