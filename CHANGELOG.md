@@ -70,7 +70,7 @@ and start them again. Leave the new CRDs in place.
 
 ### Known limits
 - Function builds are checked end to end on kind clusters, with the Knative engine and
-  on volumes that belong to root. The disk of a cloud provider has not been tested.
+  on volumes that belong to root. The build also ran on a Google Cloud disk, no other.
 - A RabbitMQ password with other characters than letters, digits and `._~!*+,;=-` needs a
   task with `minReplicas` at 1 or more. The task says so.
 - A custom domain needs a right that Knative does not give by default, see the README.
