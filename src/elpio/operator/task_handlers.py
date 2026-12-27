@@ -37,7 +37,7 @@ from elpio.operator.common import (
     refuse,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
-from elpio.task import env_names, malformed_address, render_task, secret_keys
+from elpio.task import dispatcher_image, env_names, malformed_address, render_task, secret_keys
 
 # How long a dispatcher that is starting may leave a task Ready.
 _START_SECONDS = 90
@@ -73,6 +73,13 @@ def _secrets_state(namespace: str, spec: TaskSpec) -> Optional[State]:
     return None
 
 
+def _own_dispatcher(name: str, namespace: str) -> Optional[Dict[str, Any]]:
+    """The dispatcher that runs for the task, and no other Deployment of its name."""
+    found = get_object("apps/v1", "Deployment", name, namespace) or {}
+    labels = (found.get("metadata") or {}).get("labels") or {}
+    return found if labels.get("elpio.io/task") == name else None
+
+
 def _available(deployment: Optional[Dict[str, Any]], was_ready: bool) -> bool:
     """Whether the dispatcher runs, when at least one is asked for."""
     if not deployment:
@@ -97,8 +104,7 @@ def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> S
             "and a scheme and a user are accepted. Until it is corrected, no change to this task is applied"
         )
         # Not removed: its queue may still hold messages.
-        found = get_object("apps/v1", "Deployment", name, namespace) or {}
-        if ((found.get("metadata") or {}).get("labels") or {}).get("elpio.io/task") == name:
+        if _own_dispatcher(name, namespace):
             message += ", and its dispatcher still reads the queue at its previous address"
         return False, "InvalidAddress", message
     missing = _secrets_state(namespace, spec)
@@ -164,6 +170,10 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
     patch.status["queue"] = parsed.queue
     patch.status["scheduled"] = bool(parsed.schedule)
     patch.status["observedGeneration"] = meta.get("generation")
+    if objects:
+        patch.status["dispatcherImage"] = dispatcher_image(parsed)
+    elif kept := _own_dispatcher(name, namespace):
+        patch.status["dispatcherImage"] = kept["spec"]["template"]["spec"]["containers"][0]["image"]
     _write_state(patch, status, _task_state(name, namespace, parsed, bool(status.get("ready"))))
     _tell_unverified(patch, status, parsed, body)
     return {"queue": parsed.queue, "objects": len(objects)}

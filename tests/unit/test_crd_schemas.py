@@ -56,6 +56,13 @@ def test_the_check_refuses_what_the_api_server_refuses():
     assert _refused({**service, "spec": {"image": image}}) == ["spec.image.digest: not declared"]
 
 
+def test_the_api_server_writes_no_dispatcher_image():
+    """What it writes stays in the task, and outlives the version that wrote it."""
+    for version in CRDS["ElpioTask"]["spec"]["versions"]:
+        spec = version["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        assert "default" not in spec["dispatcherImage"]
+
+
 # With a digest is every generation of a function; without one is what an
 # earlier pipeline leaves.
 @pytest.mark.parametrize("digest", [DIGEST, None])
