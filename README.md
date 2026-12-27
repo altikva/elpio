@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/img/elpio-cli.svg" alt="The elpio CLI landing screen: banner, command list, and examples" width="760">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-cli.svg" alt="The elpio CLI landing screen: banner, command list, and examples" width="760">
 </p>
 
 **Turn any Kubernetes cluster into a private serverless platform.**
@@ -53,7 +53,7 @@ The operator renders the engine objects, owns them (so they garbage-collect with
 writes back `.status`:
 
 <p align="center">
-  <img src="assets/img/elpio-operator.svg" alt="elpio operator reconcile log: rendering Knative Services and reporting success" width="720">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-operator.svg" alt="elpio operator reconcile log: rendering Knative Services and reporting success" width="720">
 </p>
 
 | CRD | Equivalent | Engine |
@@ -155,7 +155,7 @@ elpio delete hello
 ```
 
 <p align="center">
-  <img src="assets/img/elpio-usage.svg" alt="elpio services and elpio status listing two ready ElpioServices with their engine and URL" width="800">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-usage.svg" alt="elpio services and elpio status listing two ready ElpioServices with their engine and URL" width="800">
 </p>
 
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
@@ -186,7 +186,7 @@ says otherwise. Set `broker.stream` when the stream is not named like the queue,
 when the server configures accounts.
 
 **Credentials and TLS** come from Secrets of the task's namespace
-([example](examples/task-secure-broker.yaml)):
+([example](https://github.com/altikva/elpio/blob/main/examples/task-secure-broker.yaml)):
 
 ```yaml
 apiVersion: elpio.io/v1alpha1
@@ -272,9 +272,9 @@ docs/          architecture & guides
 
 ## License
 
-Elpio is released under the [Apache License 2.0](./LICENSE), SPDX `Apache-2.0`.
-See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). The license does not grant rights to the
+Elpio is released under the [Apache License 2.0](https://github.com/altikva/elpio/blob/main/LICENSE), SPDX `Apache-2.0`.
+See [LICENSE](https://github.com/altikva/elpio/blob/main/LICENSE) and [NOTICE](https://github.com/altikva/elpio/blob/main/NOTICE). The license does not grant rights to the
 Elpio name or marks.
 
-Contributions are accepted under the [Contributor License Agreement](./CLA.md); see
-[CONTRIBUTING](./CONTRIBUTING.md).
+Contributions are accepted under the [Contributor License Agreement](https://github.com/altikva/elpio/blob/main/CLA.md); see
+[CONTRIBUTING](https://github.com/altikva/elpio/blob/main/CONTRIBUTING.md).
