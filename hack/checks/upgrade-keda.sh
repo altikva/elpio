@@ -110,7 +110,7 @@ start_traffic() {
     for name in steady busy; do
       (while [ ! -f /tmp/stop ]; do
         curl -s -o /dev/null -m 60 -w '%{http_code} %{time_total}\n' -H \"Host: \$name.$NS\" $PROXY >>/tmp/to-\$name; sleep 0.1
-      done) >/dev/null 2>&1 &
+      done; touch /tmp/to-\$name.over) >/dev/null 2>&1 &
     done"
   : >"$WORK/pods"
   (while :; do
@@ -127,6 +127,9 @@ stop_traffic() { # <when> [told]
   local judge=fail name floor least codes slowest reads
   [ "${2:-}" != told ] || judge=note
   kubectl exec -n "$NS" client -- touch /tmp/stop
+  # The last request too: one that hangs is written down only when it gives up.
+  until_ok 90 "the last requests are over" kubectl exec -n "$NS" client -- \
+    test -f /tmp/to-steady.over -a -f /tmp/to-busy.over
   sleep 2
   kill "$SAMPLER"; wait "$SAMPLER" 2>/dev/null || true
   reads=$(grep -c '^steady' "$WORK/pods" || true)
@@ -168,10 +171,16 @@ for name in later first $SLEEPERS; do until_ok 60 "$name rests at zero" at_rest 
 wakes first "on $OLD"
 
 told() { [ "$(field elpioservice/later '{.status.conditions[?(@.type=="SpecApplied")].reason}')" = "$1" ]; }
-untouched() { # <reason>
+# What a write would change: a wake-up does not.
+of_the_old() {
+  kubectl get httpscaledobject,scaledobject -n "$NS" -o jsonpath='{range .items[*]}{.kind}/{.metadata.name} {.metadata.uid} {.metadata.generation} {.metadata.ownerReferences[*].uid} {.metadata.annotations}{"\n"}{end}'
+}
+untouched() { # <reason> <what of_the_old gave before>
   until_ok 90 "the service tells $1" told "$1"
   field elpioservice/later '{.status.conditions[?(@.type=="SpecApplied")].message}'; echo
-  all_are is_old || fail "something was touched"
+  [ "$(of_the_old)" = "$2" ] || { of_the_old; echo "before: $2"; fail "something was touched"; }
+  # KEDA can say Unknown for a moment after a wake-up.
+  until_ok 60 "the objects of $OLD are ready" all_are is_old
   [ -z "$(kubectl get interceptorroute -n "$NS" -o name 2>/dev/null)" ] || fail "a route was made"
 }
 
@@ -181,8 +190,9 @@ upgrade() {
   helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --set engine=keda \
     --set webhook.enabled=false --set image.tag=candidate "$@" --wait --timeout 3m >/dev/null
 }
+before=$(of_the_old)
 upgrade
-untouched KedaVersion
+untouched KedaVersion "$before"
 cpu_service steadycpu | kubectl apply -n "$NS" -f -
 until_ok 120 "a service with a cpu metric is ready on KEDA $OLD_KEDA" is elpioservice/steadycpu '{.status.ready}' true
 applied steadycpu || fail "steadycpu is not applied"
@@ -208,8 +218,9 @@ for name in later first $SLEEPERS; do until_ok 480 "$name rests at zero" at_rest
 wakes first "on $OLD, after KEDA and the add-on"
 
 step "The code under test refuses another address of the scaler, and touches nothing"
+before=$(of_the_old)
 upgrade --set keda.httpScaler=elsewhere.keda:9090
-untouched ScalerAddress
+untouched ScalerAddress "$before"
 
 step "The take-over, with requests all along"
 wake_busy
