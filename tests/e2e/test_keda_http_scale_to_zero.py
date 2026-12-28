@@ -6,7 +6,8 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: e2e for the KEDA-engine request-driven scale-to-zero path: a
 #              request through the keda-http-add-on interceptor wakes a
-#              0-replica ElpioService, which then settles back to zero.
+#              0-replica ElpioService, which then settles back to zero. Then a
+#              change of its scaling metric leaves one autoscaler.
 """End-to-end request-driven scale-to-zero on the KEDA engine.
 
 Skipped unless ``ELPIO_E2E=1``. Prerequisites in the cluster:
@@ -20,8 +21,12 @@ The flow this asserts:
         -> idle: the Deployment sits at 0 replicas
         -> a request through the add-on interceptor wakes it: 0 -> N
         -> after the scaledown window, it settles back to 0.
+
+Then the metric goes to cpu and back to requests: each time the autoscaler of the
+other kind must leave, and the service must answer.
 """
 
+import json
 import os
 import subprocess
 import time
@@ -68,14 +73,80 @@ def _replicas() -> int:
     return int(out) if out.strip() else 0
 
 
-def _curl_through_interceptor() -> None:
-    # An in-cluster request to the add-on interceptor with the app's Host header
-    # is what wakes a scaled-to-zero HTTPScaledObject target.
-    _kubectl(
+def _curl(url: str) -> str:
+    return _kubectl(
         "run", "elpio-keda-curl", "-n", NS, "--rm", "-i", "--restart=Never",
         "--image=curlimages/curl:8.8.0", "--",
-        "-sS", "-m", "60", "-H", f"Host: {HOST}", f"http://{INTERCEPTOR}/",
+        "-sS", "-m", "60", "-H", f"Host: {HOST}", url,
     )
+
+
+def _curl_through_interceptor() -> str:
+    # An in-cluster request to the add-on interceptor with the app's Host header
+    # is what wakes a scaled-to-zero HTTPScaledObject target.
+    return _curl(f"http://{INTERCEPTOR}/")
+
+
+def _items(kind: str) -> list:
+    return json.loads(_kubectl("get", kind, "-n", NS, "-o", "json", "--show-managed-fields"))["items"]
+
+
+def _autoscalers() -> dict:
+    """What scales the service, by kind: the add-on makes a ScaledObject of its own."""
+    return {
+        "http": [o["metadata"]["name"] for o in _items("httpscaledobject")],
+        "triggers": [t["type"] for o in _items("scaledobject") for t in o["spec"]["triggers"]],
+        "hpa": [
+            o["metadata"]["name"]
+            for o in _items("hpa")
+            if o["spec"]["scaleTargetRef"]["name"] == NAME
+        ],
+    }
+
+
+def _tell(what: str) -> None:
+    """Show the state as annotations of the run, for a failure that is over when it is read."""
+    service = _items("elpioservice")
+    state = {
+        "autoscalers": _autoscalers(),
+        "status": [o.get("status") for o in service],
+        "scaledobjects": [
+            {k: o["metadata"].get(k) for k in ("name", "labels", "ownerReferences", "managedFields")}
+            for o in _items("scaledobject")
+        ],
+        "events": [
+            f"{e['involvedObject']['kind']} {e['reason']}: {e['message']}"
+            for e in _items("events")
+            if e["type"] == "Warning"
+        ][-8:],
+    }
+    for scaled in state["scaledobjects"]:
+        scaled["managedFields"] = [f["manager"] for f in scaled["managedFields"] or []]
+    for key, value in state.items():
+        print(f"::error::{what}: {key}: {json.dumps(value)[:3500]}")
+
+
+def _scale_on(metric: str, trigger: str, *, http: bool) -> None:
+    # KEDA refuses a cpu trigger on a container that requests no cpu.
+    spec = {"scaling": {"metric": metric, "target": 80}, "resources": {"requests": {"cpu": "50m"}}}
+    _kubectl("patch", "elpioservice", NAME, "-n", NS, "--type=merge", "-p", json.dumps({"spec": spec}))
+
+    def settled():
+        found = _autoscalers()
+        return (
+            found["http"] == ([NAME] if http else [])
+            and found["triggers"] == [trigger]
+            and len(found["hpa"]) == 1
+        )
+
+    try:
+        _wait(settled, timeout=90, interval=3, what=f"one autoscaler, on {metric}")
+        # The add-on could make its own again a moment later.
+        time.sleep(20)
+        assert settled(), f"more than the {metric} autoscaler: {_autoscalers()}"
+    except AssertionError:
+        _tell(f"metric {metric}")
+        raise
 
 
 @pytest.fixture(scope="module")
@@ -103,3 +174,14 @@ def test_request_wakes_then_scales_back_to_zero(deployed):
 
     # After the scaledown window it returns to zero.
     assert _wait(lambda: _replicas() == 0, timeout=420, what="scale back to zero")
+
+
+def test_changing_the_metric_leaves_one_autoscaler(deployed):
+    _scale_on("cpu", "cpu", http=False)
+    # A cpu trigger holds one replica at least, and nothing has to wake it.
+    _wait(lambda: _replicas() >= 1, timeout=90, what="a replica without a request")
+    _kubectl("rollout", "status", f"deploy/{NAME}", "-n", NS, "--timeout=90s")
+    assert "Hello" in _curl(f"http://{NAME}.{NS}:8080/")
+
+    _scale_on("rps", "external-push", http=True)
+    assert "Hello" in _curl_through_interceptor()
