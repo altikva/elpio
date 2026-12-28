@@ -16,13 +16,24 @@ per-CRD handlers only carry their own status/condition logic.
 
 from __future__ import annotations
 
+import functools
+import os
+import traceback
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
 import kopf
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
+from pydantic import ValidationError
 
-from elpio.k8s import ApiException, ApplyFailed, apply_object, delete_object, list_objects, read_object
+from elpio.k8s import (
+    ApiException,
+    ApplyFailed,
+    apply_object,
+    delete_object,
+    list_objects,
+    read_object,
+)
 from elpio.models.service import GROUP, VERSION
 from elpio.status import condition, merge_conditions, now_rfc3339
 
@@ -83,6 +94,46 @@ def _belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
         if key == "app.kubernetes.io/managed-by" or key.startswith("elpio.io/")
     }
     return bool(marks) and all(labels.get(key) == value for key, value in marks.items())
+
+
+def describe(exc: Exception) -> str:
+    """An error in a few words, without the text of the API server or of the spec."""
+    if isinstance(exc, (ApplyFailed, NameTaken)):
+        return str(exc)
+    if isinstance(exc, ValidationError):
+        fields = [".".join(map(str, e["loc"])) for e in exc.errors(include_input=False)]
+        return f"ValidationError on {', '.join(fields)}"
+    status = getattr(exc, "status", None)
+    return f"{type(exc).__name__} {status}" if isinstance(status, int) else type(exc).__name__
+
+
+def _calls(exc: Optional[BaseException]) -> Iterator[str]:
+    """The types and the calls of an error and of those behind it, without their text."""
+    while exc:
+        yield type(exc).__name__
+        for frame in traceback.extract_tb(exc.__traceback__):
+            yield f"  {os.path.basename(frame.filename)}:{frame.lineno} in {frame.name}"
+        exc = exc.__cause__ or exc.__context__
+
+
+def brief_errors(handler: Callable[..., Any]) -> Callable[..., Any]:
+    """Let only short errors out of a handler: kopf logs them and keeps them on the resource.
+
+    The calls that led to an unexpected one are logged here, without its text, and the
+    handler is tried again after the usual minute.
+    """
+
+    @functools.wraps(handler)
+    def run(*args: Any, logger: Any, **kwargs: Any) -> Any:
+        try:
+            return handler(*args, logger=logger, **kwargs)
+        except (kopf.TemporaryError, kopf.PermanentError) as exc:
+            raise exc from None
+        except Exception as exc:
+            logger.error("unexpected error, with its calls:\n%s", "\n".join(_calls(exc)))
+            raise kopf.TemporaryError(f"unexpected {describe(exc)}", delay=60) from None
+
+    return run
 
 
 @contextmanager
