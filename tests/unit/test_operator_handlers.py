@@ -567,6 +567,10 @@ def _merge(into, patch):
             into[key] = value
 
 
+class _Stop(BaseException):
+    """The operator is stopped: nothing in it can catch that."""
+
+
 class _Keda:
     """KEDA and its HTTP add-on, which act each time the operator sleeps."""
 
@@ -601,7 +605,7 @@ class _Keda:
         self.steps.append(what)
         if what == self.stop_after:
             self.stop_after = None
-            raise RuntimeError("the operator stops here")
+            raise _Stop
 
     def finalize(self, key):
         live = self.cluster.objects.pop(key)
@@ -690,7 +694,7 @@ def test_service_takes_over_the_autoscaler_of_the_add_on(keda):
 @pytest.mark.parametrize("acted", [True, False])
 def test_a_change_of_autoscaler_goes_on_after_a_stop(keda, stop, then, acted):
     keda.stop_after = stop
-    with pytest.raises(RuntimeError, match="stops here"):
+    with pytest.raises(_Stop):
         keda.scale_on("cpu")
     if acted:
         keda.act()
