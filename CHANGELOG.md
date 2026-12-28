@@ -82,6 +82,9 @@ All notable changes to Elpio are documented here. Format loosely follows
   that clients use changes: see "Changing the metric of a service" in the README first.
 - An object with the labels of Elpio that another controller made is no longer taken for one of
   ours: it is reported with `NameTaken`.
+- While the operator looked for a kind that the cluster does not have, its other handlers could fail with
+  a `KeyError` and wait a minute to try again. This is how it runs once the add-on 1.0 has removed
+  `HTTPScaledObject`.
 - Shorter operator logs: an unexpected error is given by its type and its calls.
   The operator needs kopf 1.44 or later.
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which

@@ -22,13 +22,36 @@ import json
 import logging
 import os
 import re
+import threading
 from typing import Any, Dict, List, Optional
 
 from kubernetes import config, dynamic
 from kubernetes.client import ApiException, api_client
+from kubernetes.dynamic.discovery import LazyDiscoverer
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
 logger = logging.getLogger("elpio.k8s")
+
+
+class _OneAtATime(LazyDiscoverer):
+    """The kinds of a cluster, looked up by one thread at a time.
+
+    The handlers share a client. To look for a kind that the cluster does not have, the
+    library empties what it knows and reads it again: another thread that looks up any kind
+    in the meantime fails with a ``KeyError``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._lock = threading.RLock()
+        super().__init__(*args, **kwargs)
+
+    def search(self, **kwargs: Any) -> Any:
+        with self._lock:
+            return super().search(**kwargs)
+
+
+def _dynamic(api: Any) -> "dynamic.DynamicClient":
+    return dynamic.DynamicClient(api, discoverer=_OneAtATime)
 
 
 @functools.lru_cache(maxsize=1)
@@ -38,7 +61,7 @@ def client() -> "dynamic.DynamicClient":
         config.load_incluster_config()
     except config.ConfigException:
         config.load_kube_config()
-    return dynamic.DynamicClient(api_client.ApiClient())
+    return _dynamic(api_client.ApiClient())
 
 
 @functools.lru_cache(maxsize=None)
@@ -52,7 +75,7 @@ def client_for(context: Optional[str] = None) -> "dynamic.DynamicClient":
     if context is None:
         return client()
     config.load_kube_config(context=context)
-    return dynamic.DynamicClient(api_client.ApiClient())
+    return _dynamic(api_client.ApiClient())
 
 
 def connection_kind(record: Optional[Dict[str, Any]]) -> str:
@@ -123,7 +146,7 @@ def _client_from_token(
     else:
         # No CA given: verify against the system trust store.
         cfg.verify_ssl = True
-    return dynamic.DynamicClient(api_client.ApiClient(cfg))
+    return _dynamic(api_client.ApiClient(cfg))
 
 
 def client_for_record(record: Optional[Dict[str, Any]]) -> "dynamic.DynamicClient":

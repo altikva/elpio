@@ -11,6 +11,8 @@ import json
 import os
 import stat
 import tempfile
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -43,7 +45,7 @@ def fake_kube(monkeypatch):
     """Replace kube config loading and client construction with mocks."""
     cfg = mock.Mock()
     cfg.ConfigException = kconfig.ConfigException
-    dyn = mock.Mock(side_effect=lambda api: ("dyn", api))
+    dyn = mock.Mock(side_effect=lambda api, **_: ("dyn", api))
     api_client = mock.Mock(side_effect=lambda *args: ("api", args))
     monkeypatch.setattr(k8s, "config", cfg)
     monkeypatch.setattr(k8s.dynamic, "DynamicClient", dyn)
@@ -316,6 +318,37 @@ def _real_client(monkeypatch, answers):
     config = kclient.Configuration(host="http://cluster.test")
     cache = {"cache_file": str(Path(tempfile.mkdtemp()) / "discovery.json")}
     return dynamic.DynamicClient(kclient.ApiClient(config), **cache), sent
+
+
+def test_a_missing_kind_does_not_disturb_the_other_handlers(monkeypatch, tmp_path):
+    # Each look-up of a missing kind makes the client forget all kinds and read them again.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    old, _ = _real_client(monkeypatch, (200, CONFIG_MAP))
+    answer = urllib3.PoolManager.request
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.001)
+        return answer(self, *args, **kwargs)
+
+    monkeypatch.setattr(urllib3.PoolManager, "request", slow)
+    dyn, failed = k8s._dynamic(old.client), []
+
+    def look_up(kind):
+        for _ in range(15):
+            try:
+                dyn.resources.get(api_version="v1", kind=kind)
+            except ResourceNotFoundError:
+                if kind != "Gone":
+                    failed.append(kind)
+            except Exception as exc:
+                failed.append(repr(exc))
+
+    threads = [threading.Thread(target=look_up, args=(k,)) for k in ["Gone", "ConfigMap"] * 4]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not failed
 
 
 @pytest.mark.parametrize("force", [True, False])
