@@ -15,17 +15,28 @@ keeps the real ``apply_object`` / ``get_object`` path under test, and
 """
 
 import base64
+import copy
+import itertools
+import json
 import logging
 from datetime import datetime, timezone
 
 import kopf
 import pytest
 from kubernetes.client import ApiException
+from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
 from elpio import k8s
-from elpio.operator import function_handlers, handlers, task_handlers, tenant_handlers
+from elpio.operator import (
+    autoscalers,
+    common,
+    function_handlers,
+    handlers,
+    task_handlers,
+    tenant_handlers,
+)
 
 LOG = logging.getLogger("test")
 NOW = "2026-01-02T03:04:05Z"
@@ -99,7 +110,7 @@ class _FakeResource:
             obj
             for (api_version, kind, _name), obj in self.cluster.objects.items()
             if (api_version, kind) == self.key
-            and obj.get("metadata", {}).get("labels", {}).get(key) == value
+            and (not key or obj.get("metadata", {}).get("labels", {}).get(key) == value)
         ]
         return _Found({"items": items})
 
@@ -117,14 +128,21 @@ class _FakeResource:
             self._raise("merge")
             self.cluster.merged.append((kwargs["name"], body))
             return
+        raise AssertionError(f"unexpected patch: {kwargs}")
+
+    def server_side_apply(self, body, **kwargs):
         if self.cluster.apply_error:
             raise self.cluster.apply_error
         assert self.key == (body["apiVersion"], body["kind"])
+        if kwargs.get("dry_run"):
+            return
         self.cluster.applied.append(body)
         self.cluster.patch_calls.append(kwargs)
 
 
 class FakeEngine:
+    replaceable = ()
+
     def __init__(self, name="knative", error=None):
         self.name = name
         self.error = error
@@ -145,6 +163,9 @@ class FakeEngine:
     def url_for(self, name, namespace):
         return f"http://{name}.{namespace}.test"
 
+    def domain_refs(self, spec):
+        return []
+
 
 @pytest.fixture
 def cluster(monkeypatch):
@@ -163,7 +184,7 @@ def events(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def frozen_now(monkeypatch):
-    for module in (handlers, function_handlers, task_handlers, tenant_handlers):
+    for module in (common, handlers, function_handlers, task_handlers, tenant_handlers):
         monkeypatch.setattr(module, "now_rfc3339", lambda: NOW)
 
 
@@ -243,9 +264,8 @@ def test_service_reconcile_applies_rendered_objects_and_writes_status(
         {
             "name": "hello",
             "namespace": "demo",
-            "content_type": "application/apply-patch+yaml",
             "field_manager": "elpio",
-            "force": True,
+            "force_conflicts": True,
         }
     ]
     assert patch.status["engine"] == "knative"
@@ -293,8 +313,8 @@ def test_service_reconcile_with_real_knative_engine(monkeypatch, cluster, events
     "engine_name, metric, api_version, kind",
     [
         ("knative", "concurrency", "serving.knative.dev/v1", "Service"),
-        ("keda", "concurrency", "http.keda.sh/v1alpha1", "HTTPScaledObject"),
-        ("keda", "rps", "http.keda.sh/v1alpha1", "HTTPScaledObject"),
+        ("keda", "concurrency", "keda.sh/v1alpha1", "ScaledObject"),
+        ("keda", "rps", "keda.sh/v1alpha1", "ScaledObject"),
         ("keda", "cpu", "keda.sh/v1alpha1", "ScaledObject"),
     ],
 )
@@ -322,12 +342,12 @@ def test_service_reconcile_error_is_counted_warned_and_reraised(
     patch = kopf.Patch()
     errors, successes = _reconciles("error"), _reconciles("success")
 
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(kopf.TemporaryError, match="^unexpected RuntimeError$"):
         _reconcile_service(patch)
 
     assert not patch.status
     assert events == [
-        {"type": "Warning", "reason": "ReconcileFailed", "message": "reconcile failed: boom"}
+        {"type": "Warning", "reason": "ReconcileFailed", "message": "reconcile failed: RuntimeError"}
     ]
     assert _reconciles("error") == errors + 1
     assert _reconciles("success") == successes
@@ -336,7 +356,7 @@ def test_service_reconcile_error_is_counted_warned_and_reraised(
 def test_service_reconcile_rejects_an_invalid_spec(cluster, events):
     patch = kopf.Patch()
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(kopf.TemporaryError, match="^unexpected ValidationError on image$"):
         _reconcile_service(patch, spec={})
 
     assert not cluster.applied
@@ -371,6 +391,789 @@ def test_service_settle_is_silent_when_readiness_is_unchanged(monkeypatch, clust
 
     assert not patch.status
     assert not events
+
+
+HOST = "api.example.com"
+MAPPING = ("serving.knative.dev/v1beta1", "DomainMapping", HOST)
+CERTIFICATE = ("cert-manager.io/v1", "Certificate", HOST)
+DOMAIN_SPEC = {**SERVICE_SPEC, "ingress": {"host": HOST, "tls": True}}
+
+
+def _ready(status, reason="", message=""):
+    cond = {"type": "Ready", "status": status, "reason": reason, "message": message}
+    return {"status": {"conditions": [cond]}}
+
+
+CLAIMED = _ready("False", "DomainAlreadyClaimed", "the domain is claimed")
+ISSUING = _ready("False", "DoesNotExist", "no secret yet")
+
+
+@pytest.mark.parametrize(
+    "mapping, certificate, status, reason, message",
+    [
+        (_ready("True"), _ready("True"), "True", "Ready", f"{HOST} is served"),
+        (
+            CLAIMED,
+            _ready("True"),
+            "False",
+            "DomainAlreadyClaimed",
+            f"DomainMapping {HOST}: the domain is claimed",
+        ),
+        (
+            _ready("Unknown", "Uninitialized", "waiting"),
+            ISSUING,
+            "False",
+            "DoesNotExist",
+            f"DomainMapping {HOST}: waiting; Certificate {HOST}: no secret yet",
+        ),
+        (
+            CLAIMED,
+            ISSUING,
+            "False",
+            "DomainAlreadyClaimed",
+            f"DomainMapping {HOST}: the domain is claimed; Certificate {HOST}: no secret yet",
+        ),
+        (
+            {},
+            {},
+            "False",
+            "Progressing",
+            f"DomainMapping {HOST}: not ready yet; Certificate {HOST}: not ready yet",
+        ),
+    ],
+)
+def test_service_shows_the_state_of_its_domain(
+    monkeypatch, cluster, events, mapping, certificate, status, reason, message
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child())
+    cluster.seed(*MAPPING, mapping)
+    cluster.seed(*CERTIFICATE, certificate)
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)
+    assert shown["Ready"]["status"] == "True"
+    assert patch.status["ready"] is True
+    assert shown["DomainReady"] == {
+        "type": "DomainReady",
+        "status": status,
+        "reason": reason,
+        "message": message,
+        "lastTransitionTime": NOW,
+    }
+
+
+def test_service_domain_without_tls_does_not_look_for_a_certificate(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.seed(*MAPPING, _ready("True"))
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec={**SERVICE_SPEC, "ingress": {"host": HOST}})
+
+    assert _conditions(patch)["DomainReady"]["status"] == "True"
+    assert "Certificate" not in {read[1] for read in cluster.reads}
+
+
+@pytest.mark.parametrize("engine_name", ["knative", "keda"])
+def test_service_without_a_domain_object_has_no_domain_condition(
+    monkeypatch, cluster, events, engine_name
+):
+    monkeypatch.setenv("ELPIO_ENGINE", engine_name)
+    spec = SERVICE_SPEC if engine_name == "knative" else DOMAIN_SPEC
+    old = {"type": "DomainReady", "status": "True", "lastTransitionTime": EARLIER}
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, status={"conditions": [old]}, spec=spec)
+
+    assert set(_conditions(patch)) == {"Ready", "SpecApplied"}
+
+
+def _settled_domain(monkeypatch, cluster, status=None):
+    """Settle a ready service with a domain, from the status of the last time."""
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child())
+    patch = kopf.Patch()
+    _settle_service(patch, status or {"ready": True}, spec=DOMAIN_SPEC)
+    return patch
+
+
+def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, cluster, events):
+    cluster.seed(*MAPPING, CLAIMED)
+    cluster.seed(*CERTIFICATE, _ready("True"))
+    first = _settled_domain(monkeypatch, cluster)
+    assert _conditions(first)["DomainReady"]["reason"] == "DomainAlreadyClaimed"
+    assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
+
+    status = {"ready": True, "conditions": first.status["conditions"]}
+    assert not _settled_domain(monkeypatch, cluster, status).status
+    assert len(events) == 1
+
+    # Another reason is shown, without an event for each step.
+    cluster.seed(*MAPPING, _ready("Unknown", "Uninitialized", "waiting"))
+    second = _settled_domain(monkeypatch, cluster, status)
+    assert _conditions(second)["DomainReady"]["reason"] == "Uninitialized"
+    assert "ready" not in second.status
+    assert len(events) == 1
+
+    cluster.seed(*MAPPING, _ready("True"))
+    status = {"ready": True, "conditions": second.status["conditions"]}
+    last = _settled_domain(monkeypatch, cluster, status)
+    assert _conditions(last)["DomainReady"]["status"] == "True"
+    assert _conditions(last)["Ready"]["status"] == "True"
+    assert [(e["type"], e["reason"]) for e in events[1:]] == [("Normal", "DomainReady")]
+
+
+def _left(uid=META["uid"], **meta):
+    labels = {"elpio.io/service": "hello"}
+    return {"metadata": {"labels": labels, "ownerReferences": [{"uid": uid}], **meta}}
+
+
+def _seed_left(cluster, api_version, kind, name, **kwargs):
+    cluster.seed(api_version, kind, name, _left(name=name, **kwargs))
+
+
+@pytest.mark.parametrize(
+    "ingress, deleted",
+    [
+        ({"host": HOST, "tls": True}, ["old.example.com", "old.example.com"]),
+        ({"host": HOST}, ["old.example.com", HOST, "old.example.com"]),
+        ({}, [HOST, "old.example.com", HOST, "old.example.com"]),
+    ],
+)
+def test_service_reconcile_removes_the_domain_of_an_earlier_spec(
+    monkeypatch, cluster, events, ingress, deleted
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    for api_version, kind, _ in (MAPPING, CERTIFICATE):
+        for name in (HOST, "old.example.com"):
+            _seed_left(cluster, api_version, kind, name)
+
+    _reconcile_service(kopf.Patch(), spec={**SERVICE_SPEC, "ingress": ingress})
+
+    assert sorted(cluster.deleted) == sorted(deleted)
+
+
+HTTP = ("http.keda.sh/v1alpha1", "HTTPScaledObject", "hello")
+SCALED = ("keda.sh/v1alpha1", "ScaledObject", "hello")
+ROUTE = ("http.keda.sh/v1beta1", "InterceptorRoute", "hello")
+SCALED_CRD = (
+    "apiextensions.k8s.io/v1", "CustomResourceDefinition", "scaledobjects.keda.sh"
+)
+SCALER = "keda-add-ons-http-external-scaler.keda:9090"
+CPU_SPEC = {
+    **SERVICE_SPEC, "scaling": {"metric": "cpu"}, "resources": {"requests": {"cpu": "50m"}}
+}
+
+
+def _keda_crd(*behaviors):
+    """The definition of ScaledObject, with what a fallback can do in this KEDA."""
+    fallback = {"behavior": {"enum": list(behaviors)}} if behaviors else {"replicas": {}}
+    spec = {"properties": {"fallback": {"properties": fallback}}}
+    schema = {"openAPIV3Schema": {"properties": {"spec": spec}}}
+    return {"spec": {"versions": [{"name": "v1alpha1", "schema": schema}]}}
+
+
+def _on_route(metric, target=100, scaler=SCALER):
+    return {"scalerAddress": scaler, "interceptorRoute": "hello",
+            "elpioMetric": metric, "elpioTarget": str(target)}
+
+
+def _merge(into, patch):
+    for key, value in patch.items():
+        if isinstance(value, dict):
+            _merge(into.setdefault(key, {}), value)
+        else:
+            into[key] = value
+
+
+class _Stop(BaseException):
+    """The operator is stopped: nothing in it can catch that."""
+
+
+class _Keda:
+    """KEDA and its HTTP add-on, which act each time the operator sleeps.
+
+    ``check`` runs after every write: the service always has an autoscaler that works.
+    """
+
+    def __init__(self, monkeypatch, cluster):
+        self.cluster, self.now, self.drops = cluster, 0.0, []
+        self.kind_removed = False
+        self.steps, self.stop_after, self.stuck, self.metric = [], None, False, "rps"
+        monkeypatch.setenv("ELPIO_ENGINE", "keda")
+        monkeypatch.delenv("ELPIO_KEDA_HTTP_SCALER", raising=False)
+        monkeypatch.setattr(autoscalers.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(autoscalers.time, "sleep", self.sleep)
+        for verb in ("patch", "server_side_apply", "delete"):
+            monkeypatch.setattr(_FakeResource, verb, self._call(verb))
+
+    def seed_old_service(self):
+        """What Elpio 0.2.0 and the HTTP add-on made for a request metric."""
+        http = _left(name="hello", namespace="demo", uid=META["uid"])
+        http["metadata"].update(uid="uid-http")
+        http["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "elpio"
+        self.cluster.objects[HTTP] = http
+        self.cluster.objects[SCALED_CRD] = _keda_crd("static", "scalingModifiers")
+        self.act()
+        assert self.trigger == {"scalerAddress": SCALER, "httpScaledObject": "hello"}
+
+    def _call(self, verb):
+        keda = self
+
+        def call(resource, body=None, name=None, **kwargs):
+            if kwargs.get("dry_run"):
+                return
+            objects, kind = keda.cluster.objects, resource.key[1]
+            key = (*resource.key, name)
+            if verb == "delete":
+                keda.finalize(key)
+            elif verb == "patch":
+                _merge(objects[key], json.loads(json.dumps(body)))
+            else:
+                live = objects.setdefault(key, {})
+                _merge(live, json.loads(json.dumps(body)))
+                live["metadata"].setdefault("uid", f"uid-{kind}")
+            keda.check()
+            keda.step(f"{verb} {kind}")
+
+        return call
+
+    def step(self, what):
+        self.steps.append(what)
+        if what == self.stop_after:
+            self.stop_after = None
+            raise _Stop
+
+    def check(self):
+        """The trigger of the ScaledObject always asks for an object that is there."""
+        if SCALED in self.cluster.objects:
+            asked = self.trigger
+            if "interceptorRoute" in asked:
+                assert ROUTE in self.cluster.objects
+            if "httpScaledObject" in asked and not self.kind_removed:
+                assert HTTP in self.cluster.objects
+
+    def finalize(self, key):
+        live = self.cluster.objects.pop(key)
+        if key == SCALED:
+            self.drops.append(live)
+
+    def sleep(self, seconds):
+        self.now += seconds
+        if not self.stuck:
+            self.act()
+
+    def act(self):
+        objects = self.cluster.objects
+        http, scaled = objects.get(HTTP), objects.get(SCALED)
+        if not http:
+            # The garbage collector: what the add-on still held goes with its object.
+            if any(ref["kind"] == HTTP[1] for ref in self.owners):
+                self.finalize(SCALED)
+        elif http["metadata"].get("annotations", {}).get(autoscalers.ORPHAN) == "true":
+            if scaled:
+                scaled["metadata"]["ownerReferences"] = [
+                    ref for ref in self.owners if ref["kind"] != HTTP[1]
+                ]
+        else:
+            owner = {"apiVersion": HTTP[0], "kind": HTTP[1], "name": "hello",
+                     "uid": http["metadata"]["uid"], "controller": True}
+            meta = {"name": "hello", "namespace": "demo", "ownerReferences": [owner],
+                    "labels": http["metadata"]["labels"]}
+            trigger = {"scalerAddress": SCALER, "httpScaledObject": "hello"}
+            _merge(objects.setdefault(SCALED, {}), {"metadata": meta, "spec": {
+                "advanced": {"restoreToOriginalReplicaCount": True},
+                "scaleTargetRef": {"name": "hello", "kind": "Deployment"},
+                "triggers": [{"type": "external-push", "metadata": trigger}],
+            }})
+
+    def scale_on(self, metric, status=None):
+        patch = kopf.Patch()
+        spec = {**CPU_SPEC, "scaling": {"metric": metric}}
+        _reconcile_service(patch, status=status or {}, spec=spec)
+        self.act()
+        return patch
+
+    @property
+    def owners(self):
+        scaled = self.cluster.objects.get(SCALED) or {"metadata": {}}
+        return scaled["metadata"].get("ownerReferences", [])
+
+    @property
+    def trigger(self):
+        [trigger] = self.cluster.objects[SCALED]["spec"]["triggers"]
+        return trigger["metadata"]
+
+
+@pytest.fixture
+def keda(monkeypatch, cluster, events):
+    made = _Keda(monkeypatch, cluster)
+    made.seed_old_service()
+    return made
+
+
+def _is_on(keda, metric):
+    """One autoscaler, ours, on this metric, and nothing left of the other one."""
+    objects = keda.cluster.objects
+    assert HTTP not in objects
+    assert [ref["kind"] for ref in keda.owners] == ["ElpioService"]
+    assert objects[SCALED]["spec"]["advanced"] == {"restoreToOriginalReplicaCount": False}
+    if metric == "cpu":
+        assert keda.trigger == {"value": "100"}
+        assert ROUTE not in objects
+    else:
+        assert keda.trigger == _on_route(metric)
+        assert ROUTE in objects
+    assert not keda.drops
+
+
+@pytest.mark.parametrize("metric", ["rps", "cpu"])
+def test_service_takes_over_the_autoscaler_of_the_add_on(keda, metric):
+    patch = keda.scale_on(metric)
+    _is_on(keda, metric)
+    assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    assert keda.steps[:2] == ["patch HTTPScaledObject", "patch ScaledObject"]
+    assert keda.steps[-1] == "delete HTTPScaledObject"
+
+
+def test_a_change_of_metric_keeps_the_same_autoscaler(keda):
+    keda.scale_on("rps")
+    for metric in ("cpu", "rps"):
+        keda.steps.clear()
+        keda.scale_on(metric)
+        _is_on(keda, metric)
+        assert not [step for step in keda.steps if step.startswith("patch")]
+
+
+@pytest.mark.parametrize("then", ["cpu", "rps"])
+@pytest.mark.parametrize(
+    "metric, stop",
+    [
+        *itertools.product(
+            ["cpu", "rps"],
+            [
+                "patch HTTPScaledObject",
+                "patch ScaledObject",
+                "server_side_apply Deployment",
+                "server_side_apply ScaledObject",
+                "delete HTTPScaledObject",
+            ],
+        ),
+        ("rps", "server_side_apply InterceptorRoute"),
+    ],
+)
+@pytest.mark.parametrize("acted", [True, False])
+def test_a_take_over_goes_on_after_a_stop(keda, stop, metric, then, acted):
+    keda.stop_after = stop
+    with pytest.raises(_Stop):
+        keda.scale_on(metric)
+    if acted:
+        keda.act()
+    keda.scale_on(then)
+    _is_on(keda, then)
+
+
+def test_nothing_is_applied_while_the_add_on_holds_the_autoscaler(keda, events):
+    events.clear()
+    keda.stuck, status = True, {}
+    for _ in range(2):
+        with pytest.raises(kopf.TemporaryError) as failed:
+            keda.scale_on("rps", status)
+        assert failed.value.delay == 10
+        status = {"conditions": [
+            {"type": "SpecApplied", "status": "False", "message": str(failed.value)}
+        ]}
+    assert "still scales the service" in str(failed.value)
+    assert {HTTP, SCALED, SCALED_CRD} == set(keda.cluster.objects)
+    assert set(keda.steps) == {"patch HTTPScaledObject"}
+    assert [e["reason"] for e in events] == ["AutoscalerLeaving"]
+
+    keda.stuck = False
+    keda.scale_on("rps")
+    _is_on(keda, "rps")
+
+
+def _nothing_touched(keda):
+    assert {HTTP, SCALED, SCALED_CRD} == set(keda.cluster.objects)
+    assert not keda.steps
+    assert "annotations" not in keda.cluster.objects[HTTP]["metadata"]
+
+
+def test_an_autoscaler_of_another_target_is_not_taken_over(keda):
+    target = {"name": "other", "kind": "Deployment"}
+    keda.cluster.objects[SCALED]["spec"]["scaleTargetRef"] = target
+    with pytest.raises(kopf.TemporaryError, match="ScaledObject hello already exists"):
+        keda.scale_on("cpu")
+    _nothing_touched(keda)
+
+
+def test_a_scaler_at_another_address_is_told_before_anything_is_touched(monkeypatch, keda):
+    keda.trigger["scalerAddress"] = "scaler.other:9090"
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec={**CPU_SPEC, "scaling": {"metric": "rps"}})
+    shown = _conditions(patch)["SpecApplied"]
+    assert shown["reason"] == "ScalerAddress"
+    assert "set ELPIO_KEDA_HTTP_SCALER to scaler.other:9090" in shown["message"]
+    _nothing_touched(keda)
+
+    # The cpu metric does not use it.
+    before = copy.deepcopy(keda.cluster.objects)
+    keda.scale_on("cpu")
+    _is_on(keda, "cpu")
+    keda.cluster.objects = before
+
+    monkeypatch.setenv("ELPIO_KEDA_HTTP_SCALER", "scaler.other:9090")
+    keda.scale_on("rps")
+    assert keda.trigger == _on_route("rps", scaler="scaler.other:9090")
+
+
+@pytest.mark.parametrize(
+    "behaviors", [(), ("static", "currentReplicas")], ids=["before 2.17", "2.17 to 2.19"]
+)
+def test_a_keda_that_cannot_wake_on_a_route_is_told_before_anything_is_touched(keda, behaviors):
+    objects = keda.cluster.objects
+    objects[SCALED_CRD] = _keda_crd(*behaviors)
+    objects[SCALED]["status"] = {
+        **_ready_child()["status"], "externalMetricNames": ["s0-http-demo_002Fhello"]
+    }
+    patch, spec = kopf.Patch(), {**CPU_SPEC, "scaling": {"metric": "rps"}}
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec=spec)
+    shown = _conditions(patch)["SpecApplied"]
+    assert shown["reason"] == "KedaVersion"
+    assert "KEDA has to be 2.20 or later" in shown["message"]
+    _nothing_touched(keda)
+    # What runs still wakes up, and is shown so.
+    _settle_service(patch, {"ready": False}, spec=spec)
+    assert patch.status["ready"] is True
+
+    # The cpu metric works with it.
+    before = copy.deepcopy(objects)
+    keda.scale_on("cpu")
+    _is_on(keda, "cpu")
+    # So a new service gets no object that would not work.
+    keda.cluster.objects = {SCALED_CRD: before[SCALED_CRD]}
+    with pytest.raises(kopf.TemporaryError):
+        keda.scale_on("rps")
+    assert set(keda.cluster.objects) == {SCALED_CRD}
+
+    keda.cluster.objects = {**before, SCALED_CRD: _keda_crd("static", "scalingModifiers")}
+    keda.scale_on("rps")
+    _is_on(keda, "rps")
+
+
+@pytest.mark.parametrize(
+    "metric, names, ready",
+    [
+        ("rps", None, False),
+        ("rps", [], False),
+        # Of the previous autoscaler, and of the previous metric.
+        ("rps", ["s0-http-demo_002Fhello"], False),
+        ("rps", ["s0-http_hello_concurrency"], False),
+        ("rps", ["s0-http_hello_rate"], True),
+        ("concurrency", ["s0-http_hello_rate"], False),
+        ("concurrency", ["s0-http_hello_concurrency"], True),
+        ("cpu", None, True),
+    ],
+)
+def test_a_service_is_ready_once_keda_measures_its_requests(keda, metric, names, ready):
+    keda.scale_on(metric)
+    status = _ready_child()["status"]
+    keda.cluster.objects[SCALED]["status"] = {**status, "externalMetricNames": names}
+    spec = {**CPU_SPEC, "scaling": {"metric": metric}}
+    patch = kopf.Patch()
+    _settle_service(patch, {"ready": not ready}, spec=spec)
+    assert patch.status["ready"] is ready
+    assert _reconcile_service(kopf.Patch(), spec=spec)["ready"] is ready
+
+
+def test_a_new_metric_or_target_changes_the_autoscaler(keda):
+    # KEDA does not see a change of the route alone.
+    seen = []
+    for metric, target in (("rps", 100), ("rps", 50), ("concurrency", 50)):
+        spec = {**CPU_SPEC, "scaling": {"metric": metric, "target": target}}
+        _reconcile_service(kopf.Patch(), spec=spec)
+        seen.append(copy.deepcopy(keda.trigger))
+    assert seen == [_on_route("rps"), _on_route("rps", 50), _on_route("concurrency", 50)]
+
+
+@pytest.mark.parametrize(
+    "refusal, told",
+    [
+        (ResourceNotFoundError("InterceptorRoute"), "HTTP add-on has to be 0.14 or later"),
+        (ApiException(status=403), "apply its chart or its manifests"),
+    ],
+)
+def test_an_old_add_on_or_a_missing_right_is_told_before_anything_is_touched(
+    monkeypatch, keda, refusal, told
+):
+    apply = _FakeResource.server_side_apply
+
+    def refuse_it(self, body, **kwargs):
+        if body["kind"] == "InterceptorRoute":
+            raise refusal
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_it)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec={**CPU_SPEC, "scaling": {"metric": "rps"}})
+    assert told in _conditions(patch)["SpecApplied"]["message"]
+    _nothing_touched(keda)
+
+
+def test_a_route_of_someone_else_is_told_before_anything_is_touched(keda):
+    keda.cluster.objects[ROUTE] = {"metadata": {"name": "hello"}}
+    with pytest.raises(kopf.TemporaryError, match="InterceptorRoute hello already exists"):
+        keda.scale_on("rps")
+    del keda.cluster.objects[ROUTE]
+    _nothing_touched(keda)
+
+
+@pytest.mark.parametrize("known_at_start", [True, False])
+@pytest.mark.parametrize("left", [True, False])
+def test_an_add_on_without_the_previous_kind_is_no_error(monkeypatch, keda, known_at_start, left):
+    # Version 1.0 removes the kind. Its ScaledObject can stay, with an owner that is gone.
+    keda.kind_removed = True
+    del keda.cluster.objects[HTTP]
+    if not left:
+        del keda.cluster.objects[SCALED]
+    get = _FakeResource.get
+
+    def removed(self, name=None, **kwargs):
+        if self.key == HTTP[:2]:
+            raise ApiException(status=404) if known_at_start else ResourceNotFoundError("gone")
+        return get(self, name=name, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "get", removed)
+    for metric in ("rps", "cpu", "rps"):
+        keda.scale_on(metric)
+        _is_on(keda, metric)
+
+
+def test_a_restored_service_removes_the_previous_object(keda):
+    # A backup gives the objects back with the uid that their owner had.
+    keda.cluster.objects[HTTP]["metadata"]["ownerReferences"] = [{"uid": "uid-before"}]
+    keda.scale_on("rps")
+    _is_on(keda, "rps")
+
+
+def test_a_refused_metric_says_that_the_previous_one_goes_on(monkeypatch, keda):
+    keda.scale_on("rps")
+    apply = _FakeResource.server_side_apply
+
+    def refuse_it(self, body, **kwargs):
+        if body["kind"] == "ScaledObject":
+            raise ApiException(status=403)
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_it)
+    with pytest.raises(kopf.TemporaryError, match="still follows the previous metric"):
+        keda.scale_on("cpu")
+    assert ROUTE in keda.cluster.objects
+
+
+def _seed_http_autoscaler(cluster, uid):
+    """The object of a request metric, and the one that the HTTP add-on makes from it."""
+    http = _left(name="hello", uid=uid)
+    http["metadata"]["uid"] = "uid-http"
+    cluster.objects[HTTP] = http
+    owner = {"apiVersion": HTTP[0], "kind": HTTP[1], "name": "hello", "uid": "uid-http",
+             "controller": True}
+    labels = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/service": "hello"}
+    cluster.objects[SCALED] = {"metadata": {
+        "name": "hello", "namespace": "demo", "labels": labels, "ownerReferences": [owner]
+    }}
+
+
+def test_service_does_not_touch_the_http_autoscaler_of_someone_else(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    _seed_http_autoscaler(cluster, uid="uid-2")
+    with pytest.raises(kopf.TemporaryError, match="ScaledObject hello already exists"):
+        _reconcile_service(kopf.Patch(), spec=CPU_SPEC)
+    assert not cluster.deleted
+    assert not cluster.applied
+
+
+@pytest.mark.parametrize(
+    "resources, told",
+    [
+        ({}, True),
+        ({"requests": {"memory": "1Mi"}}, True),
+        ({"requests": {"cpu": "50m"}}, False),
+        ({"limits": {"cpu": "50m"}}, False),
+    ],
+)
+def test_service_whose_autoscaler_is_refused_says_it_has_none(
+    monkeypatch, cluster, events, resources, told
+):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    apply = _FakeResource.server_side_apply
+
+    def refuse_it(self, body, **kwargs):
+        if body["kind"] == "ScaledObject":
+            raise ApiException(status=403)
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_it)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec={**CPU_SPEC, "resources": resources})
+    message = _conditions(patch)["SpecApplied"]["message"]
+    assert "The service has no autoscaler" in message
+    assert ("needs resources.requests.cpu" in message) is told
+
+
+def test_service_does_not_say_it_has_no_autoscaler_without_knowing(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    cluster.objects[SCALED] = _left(name="hello")
+    get = _FakeResource.get
+
+    def refuse_to_read_it(self, name=None, **kwargs):
+        if name and self.key[1] == "ScaledObject":
+            raise ApiException(status=403)
+        return get(self, name=name, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "get", refuse_to_read_it)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec=CPU_SPEC)
+    message = _conditions(patch)["SpecApplied"]["message"]
+    assert message.startswith("ScaledObject hello: HTTP403. ")
+    assert "no autoscaler" not in message
+    assert not cluster.deleted
+
+
+def test_service_reconcile_leaves_what_it_does_not_own(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _seed_left(cluster, *MAPPING[:2], "other.example.com", uid="uid-2")
+    _seed_left(cluster, *MAPPING[:2], "going.example.com", deletionTimestamp=NOW)
+
+    _reconcile_service(kopf.Patch())
+
+    assert not cluster.deleted
+
+
+def _left_certificate(cluster, name="old.example.com", secret="hello-tls", **kwargs):
+    left = {**_left(name=name, **kwargs), "spec": {"secretName": secret}}
+    cluster.seed(*CERTIFICATE[:2], name, left)
+
+
+def _steps(monkeypatch, fail_on=None):
+    """The applies and deletions, in order; the apply of ``fail_on`` is refused once."""
+    steps, refused = [], []
+
+    def spy(verb, call):
+        def run(self, *args, **kwargs):
+            body = kwargs.get("body")
+            step = (verb, self.key[1], body["metadata"]["name"] if body else kwargs["name"])
+            steps.append(step)
+            if step == fail_on and not refused:
+                refused.append(step)
+                raise ApiException(status=500)
+            return call(self, *args, **kwargs)
+
+        return run
+
+    apply = spy("apply", _FakeResource.server_side_apply)
+    monkeypatch.setattr(_FakeResource, "server_side_apply", apply)
+    monkeypatch.setattr(_FakeResource, "delete", spy("delete", _FakeResource.delete))
+    return steps
+
+
+def test_service_new_certificate_waits_for_the_old_one_to_leave_its_secret(
+    monkeypatch, cluster, events
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster)
+    _seed_left(cluster, *MAPPING[:2], "old.example.com")
+    steps = _steps(monkeypatch)
+
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert steps == [
+        ("apply", "Service", "hello"),
+        ("apply", "DomainMapping", HOST),
+        ("delete", "Certificate", "old.example.com"),
+        ("apply", "Certificate", HOST),
+        ("delete", "DomainMapping", "old.example.com"),
+    ]
+
+
+def test_service_certificate_of_another_secret_leaves_after_the_new_one(
+    monkeypatch, cluster, events
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster, secret="other-tls")
+    steps = _steps(monkeypatch)
+
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert steps[-2:] == [
+        ("apply", "Certificate", HOST),
+        ("delete", "Certificate", "old.example.com"),
+    ]
+
+
+def test_service_new_certificate_refused_is_applied_on_the_next_try(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster)
+    new = ("apply", "Certificate", HOST)
+    steps = _steps(monkeypatch, fail_on=new)
+
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert steps.count(new) == 2
+    assert [obj["kind"] for obj in cluster.applied].count("Certificate") == 1
+    assert cluster.deleted == ["old.example.com"]
+
+
+def test_service_same_domain_keeps_its_certificate(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster, name=HOST)
+    _seed_left(cluster, *MAPPING)
+
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert not cluster.deleted
+
+
+def test_service_names_the_certificate_of_someone_else_on_its_secret(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    # The label of the service does not make it one of its objects.
+    _left_certificate(cluster, name="theirs", uid="uid-2")
+    _left_certificate(cluster, name="elsewhere", secret="other-tls", uid="uid-2")
+    cluster.seed(*MAPPING, _ready("True"))
+    own = {**ISSUING, "spec": {"secretName": "hello-tls"}}
+    cluster.seed(*CERTIFICATE, own)
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)["DomainReady"]
+    assert not cluster.deleted
+    assert (shown["status"], shown["reason"]) == ("False", "SecretInUse")
+    assert shown["message"].startswith(f"Certificate {HOST}: the Certificate theirs, which")
+    assert "Secret hello-tls" in shown["message"]
+
+    del cluster.objects[(*CERTIFICATE[:2], "theirs")]
+    settled = _settled_domain(monkeypatch, cluster, {"ready": True, **patch.status})
+    assert _conditions(settled)["DomainReady"]["reason"] == "DoesNotExist"
+
+
+def test_service_reconcile_without_the_optional_kinds(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.errors["list"] = ResourceNotFoundError("no such kind")
+    patch = kopf.Patch()
+
+    _reconcile_service(patch)
+
+    assert patch.status["engine"] == "knative"
 
 
 def test_service_delete_only_logs(cluster, caplog):
@@ -460,7 +1263,7 @@ def test_function_reconcile_starts_the_build(cluster, events):
     assert patch.status["ready"] is False
     assert patch.status["failedBuild"] is None
     conditions = _conditions(patch)
-    assert set(conditions) == {"Ready", "BuildReady"}
+    assert set(conditions) == {"Ready", "BuildReady", "SpecApplied"}
     assert {c["status"] for c in conditions.values()} == {"False"}
     assert {c["reason"] for c in conditions.values()} == {"Building"}
     assert [e["reason"] for e in events] == ["BuildStarted"]
@@ -472,7 +1275,7 @@ def test_function_reconcile_error_leaves_status_unwritten(cluster, events, spec,
     cluster.apply_error = RuntimeError("boom")
     patch = kopf.Patch()
 
-    with pytest.raises(error):
+    with pytest.raises(kopf.TemporaryError, match=error.__name__):
         _reconcile_function(patch, spec=spec)
 
     assert not patch.status
@@ -527,7 +1330,7 @@ def test_function_settle_publishes_the_tag_without_a_digest(cluster, events, cap
 def test_function_settle_shows_a_failed_publish_and_recovers(cluster, events):
     _seed_build(cluster, "True")
     cluster.apply_error = ApiException(status=500, reason="Internal Server Error")
-    cluster.apply_error.body = '{"message": ".spec.image: expected map"}'
+    cluster.apply_error.body = '{"message": "s3cret", "reason": "InternalError"}'
     status = _built(phase="Building")
     for _ in range(2):
         patch = kopf.Patch()
@@ -539,7 +1342,8 @@ def test_function_settle_shows_a_failed_publish_and_recovers(cluster, events):
     assert "publishedGeneration" not in status
     ready = _conditions(patch)["Ready"]
     assert (ready["status"], ready["reason"]) == ("False", "PublishFailed")
-    assert ".spec.image: expected map" in ready["message"]
+    assert ready["message"].endswith("was not published: ElpioService hello: InternalError")
+    assert _conditions(patch)["SpecApplied"]["status"] == "False"
     assert _conditions(patch)["BuildReady"]["status"] == "True"
     assert [e["reason"] for e in events] == ["PublishFailed"]
 
@@ -611,7 +1415,10 @@ def test_function_reconcile_leaves_an_unchanged_generation_alone(cluster, events
 
     assert result is None
     assert not cluster.applied
-    assert not patch.status
+    if status.get("serviceApplied"):
+        assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    else:
+        assert not patch.status
     assert not events
 
 
@@ -813,7 +1620,7 @@ def test_function_reconcile_records_the_build_when_cleanup_fails(cluster, events
         _reconcile_function(patch)
 
     assert patch.status["build"] == "hello-build-3"
-    assert "forbidden" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_function_settle_reports_a_failure_once(cluster, events):
@@ -889,7 +1696,24 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert patch.status["observedGeneration"] == 3
     assert patch.status["ready"] is True
     assert _conditions(patch)["Ready"]["message"] == "dispatcher on queue jobs"
+    assert "dispatcherImage" not in patch.status, "at zero, its image has not run yet"
     assert result == {"queue": "jobs", "objects": len(kinds)}
+
+
+def test_task_reconcile_replaces_the_pull_policy_left_by_latest(monkeypatch, cluster):
+    """Kubernetes chose Always for latest, and keeps it for as long as nobody writes the field."""
+    image = "ghcr.io/altikva/elpio-dispatcher"
+    monkeypatch.setattr("elpio.task.__version__", "0.3.0")
+    old = {"name": "dispatcher", "image": f"{image}:latest", "imagePullPolicy": "Always"}
+    pod = {"spec": {"containers": [old]}}
+    cluster.seed("apps/v1", "Deployment", "hello", {"spec": {"replicas": 1, "template": pod}})
+
+    _reconcile_task(kopf.Patch(), spec={**TASK_SPEC, "dispatcherImage": f"{image}:latest"})
+
+    # Both in one write: two would replace the pod twice.
+    (deployment,) = [obj for obj in cluster.applied if obj["kind"] == "Deployment"]
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert (container["image"], container["imagePullPolicy"]) == (f"{image}:0.3.0", "IfNotPresent")
 
 
 MQ_SPEC = {
@@ -902,7 +1726,10 @@ MQ_SPEC = {
 }
 
 
-def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER):
+DISPATCHER_LABELS = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/task": "hello"}
+
+
+def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER, image="dispatcher:1"):
     cluster.seed(
         "keda.sh/v1alpha1",
         "ScaledObject",
@@ -914,8 +1741,12 @@ def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER):
         "Deployment",
         "hello",
         {
-            "spec": {"replicas": replicas},
+            "metadata": {"labels": DISPATCHER_LABELS, "generation": 1},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": [{"image": image}]}}},
             "status": {
+                "observedGeneration": 1,
+                "replicas": replicas,
+                "updatedReplicas": replicas,
                 "availableReplicas": available,
                 "conditions": [{"type": "Available", "status": "False", "lastTransitionTime": since}],
             },
@@ -953,6 +1784,233 @@ def test_task_that_keda_cannot_watch_says_what_to_change(cluster, events):
     assert _ready_reason(patch) == "QueueNotWatched"
     assert "minReplicas" in _conditions(patch)["Ready"]["message"]
     assert events[0]["reason"] == "QueueNotWatched"
+
+
+def _roll(cluster, image="dispatcher:2", old=1, new=1, available=1, stuck=False, seen=True):
+    """The Deployment of the task while Kubernetes replaces its pods."""
+    progress = {"type": "Progressing", "status": "False" if stuck else "True"}
+    progress["reason"] = "ProgressDeadlineExceeded" if stuck else "ReplicaSetUpdated"
+    obj = {
+        "metadata": {"labels": DISPATCHER_LABELS, "generation": 2},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"image": image}]}}},
+        "status": {
+            "observedGeneration": 2 if seen else 1,
+            "replicas": old + new,
+            "updatedReplicas": new,
+            "availableReplicas": available,
+            "conditions": [{"type": "Available", "status": "True", "lastTransitionTime": EARLIER}, progress],
+        },
+    }
+    cluster.seed("apps/v1", "Deployment", "hello", obj)
+
+
+class _Task:
+    """A task whose status goes from one look of the operator to the next."""
+
+    def __init__(self, cluster, image="dispatcher:1"):
+        _seed_task(cluster, replicas=1, available=1, image=image)
+        self.status = {}
+        self.look()
+
+    def look(self, act=None):
+        patch = kopf.Patch()
+        (act or _settle_task)(patch, status=self.status)
+        self.status = {**self.status, **patch.status}
+        return bool(patch.status)
+
+    @property
+    def rollout(self):
+        return next(c for c in self.status["conditions"] if c["type"] == "DispatcherUpdated")
+
+    def says(self):
+        return self.status["ready"], self.status.get("dispatcherImage"), self.rollout["reason"]
+
+
+def test_task_follows_a_replacement_until_the_new_dispatcher_runs(cluster, events):
+    task = _Task(cluster)
+    assert task.says() == (True, "dispatcher:1", "Updated")
+    events.clear()
+
+    # Applied, and Kubernetes has not looked at it yet: its counts are the old ones.
+    _roll(cluster, old=0, new=1, seen=False)
+    task.look(_reconcile_task)
+    assert task.says() == (True, "dispatcher:1", "Replacing")
+    since = task.rollout["lastTransitionTime"]
+    assert since in task.rollout["message"]
+    assert "dispatcher:1" in task.rollout["message"] and "dispatcher:2" in task.rollout["message"]
+
+    _roll(cluster)
+    assert not task.look(), "nothing changed, nothing is written"
+    assert not events
+
+    _roll(cluster, old=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:2", "Updated")
+    assert [(e["type"], e["reason"]) for e in events] == [("Normal", "DispatcherUpdated")]
+
+
+def test_task_says_why_to_look_when_the_new_dispatcher_does_not_start(cluster, events):
+    task = _Task(cluster)
+    _roll(cluster)
+    task.look()
+    since = task.rollout["lastTransitionTime"]
+    events.clear()
+
+    _roll(cluster, stuck=True)
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "ReplacementStuck")
+    message = task.rollout["message"]
+    assert "kubectl describe pods -n demo -l elpio.io/task=hello --show-events=true" in message
+    assert since in message and "still serves" in message
+    assert not task.look()
+    assert [(e["type"], e["reason"]) for e in events] == [("Warning", "ReplacementStuck")]
+
+    # The image is there after all.
+    _roll(cluster, old=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:2", "Updated")
+
+
+def test_task_that_goes_back_to_its_previous_dispatcher(cluster, events):
+    task = _Task(cluster)
+    _roll(cluster, stuck=True)
+    task.look()
+    # The pod that never started is still counted, then goes.
+    _roll(cluster, image="dispatcher:1")
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Replacing")
+    _roll(cluster, image="dispatcher:1", old=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Updated")
+
+
+def test_task_loses_its_previous_dispatcher_before_the_new_one_runs(cluster, events):
+    task = _Task(cluster)
+    _roll(cluster, stuck=True, available=0)
+    task.look()
+    assert task.says() == (False, "dispatcher:1", "ReplacementStuck")
+    assert "still serves" not in task.rollout["message"]
+
+
+def test_a_new_task_has_nothing_to_replace(cluster, events):
+    _seed_task(cluster, replicas=1, image="dispatcher:2")
+    patch = kopf.Patch()
+    _reconcile_task(patch)
+    assert _conditions(patch)["DispatcherUpdated"]["reason"] == "Starting"
+    assert "dispatcherImage" not in patch.status
+
+    _roll(cluster, old=0, available=0, stuck=True)
+    stuck = kopf.Patch()
+    _settle_task(stuck, status=dict(patch.status))
+    assert _conditions(stuck)["DispatcherUpdated"]["reason"] == "StartStuck"
+    assert "dispatcherImage" not in stuck.status
+
+    _roll(cluster, old=0)
+    up = kopf.Patch()
+    _settle_task(up, status=dict(patch.status))
+    assert _conditions(up)["DispatcherUpdated"]["reason"] == "Updated"
+    assert up.status["dispatcherImage"] == "dispatcher:2"
+
+
+def _at(monkeypatch, now):
+    monkeypatch.setattr(task_handlers, "now_rfc3339", lambda: now)
+
+
+def test_a_task_at_rest_wakes_without_an_event(cluster, events):
+    task = _Task(cluster)
+    _seed_task(cluster, replicas=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Idle")
+    assert task.rollout["status"] == "True"
+    assert "no dispatcher runs" in task.rollout["message"]
+    assert not task.look()
+    events.clear()
+
+    for available in (0, 1):
+        _roll(cluster, image="dispatcher:1", old=0, available=available, seen=bool(available))
+        task.look()
+        assert task.says()[1:] == ("dispatcher:1", "Updated")
+    # Only Ready may speak, about a start that lasts.
+    assert not {e["reason"] for e in events} - {"Ready", "DispatcherNotRunning"}
+
+
+def test_a_task_at_rest_does_not_vouch_for_an_image_that_never_ran(monkeypatch, cluster, events):
+    task = _Task(cluster)
+    _seed_task(cluster, replicas=0, image="dispatcher:2")
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Idle")
+    assert task.rollout["status"] == "Unknown"
+    assert "the next one will use dispatcher:2, which has not run" in task.rollout["message"]
+    events.clear()
+
+    # Woken. Kubernetes holds the Deployment for complete, and never says that it is late.
+    _at(monkeypatch, "2026-01-02T04:00:00Z")
+    _roll(cluster, old=0, available=0)
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "Replacing")
+    _at(monkeypatch, "2026-01-02T04:02:59Z")
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "Replacing")
+    _at(monkeypatch, "2026-01-02T04:03:00Z")
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "ReplacementStuck")
+    assert "since 2026-01-02T04:00:00Z" in task.rollout["message"]
+    assert "still serves" not in task.rollout["message"]
+
+    # Its messages expired: back to zero is not a success.
+    _seed_task(cluster, replicas=0, image="dispatcher:2")
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "Idle")
+    assert "DispatcherUpdated" not in {e["reason"] for e in events}
+
+    _roll(cluster, old=0)
+    task.look()
+    assert task.says()[1:] == ("dispatcher:2", "Updated")
+    assert [e["type"] for e in events if e["reason"] == "DispatcherUpdated"] == ["Normal"]
+
+
+def test_a_new_task_woken_with_an_image_that_does_not_start(monkeypatch, cluster, events):
+    _seed_task(cluster, image="dispatcher:2")
+    first = kopf.Patch()
+    _reconcile_task(first)
+    rollout = _conditions(first)["DispatcherUpdated"]
+    assert (rollout["status"], rollout["reason"]) == ("Unknown", "Idle")
+
+    _roll(cluster, old=0, available=0)
+    woken = kopf.Patch()
+    _settle_task(woken, status=dict(first.status))
+    assert _conditions(woken)["DispatcherUpdated"]["reason"] == "Starting"
+
+    _at(monkeypatch, "2026-01-02T03:07:05Z")
+    late = kopf.Patch()
+    _settle_task(late, status={**first.status, **woken.status})
+    assert _conditions(late)["DispatcherUpdated"]["reason"] == "StartStuck"
+    assert "dispatcherImage" not in late.status
+
+
+def test_task_changed_again_while_stuck_counts_from_the_last_change(monkeypatch, cluster, events):
+    task = _Task(cluster)
+    _roll(cluster, old=0, available=0, stuck=True)
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "ReplacementStuck")
+
+    later = "2026-01-02T05:00:00Z"
+    _at(monkeypatch, later)
+    third = lambda *args: _roll(cluster, image="dispatcher:3", old=1, available=0, seen=False)  # noqa: E731
+    monkeypatch.setattr(task_handlers, "apply_all", third)
+    task.look(_reconcile_task)
+    assert task.says()[1:] == ("dispatcher:1", "Replacing")
+    assert task.rollout["lastTransitionTime"] == later
+    assert f"to dispatcher:3 since {later}" in task.rollout["message"]
+
+
+def test_a_task_of_an_operator_that_did_not_say_shows_what_runs(cluster, events):
+    """0.2.0 wrote no image in the status: it is read before the new one is applied."""
+    _seed_task(cluster, replicas=1, available=1, image="dispatcher:latest")
+    patch = kopf.Patch()
+    seen = cluster.patch_calls
+    _reconcile_task(patch)
+    assert seen and patch.status["dispatcherImage"] == "dispatcher:latest"
 
 
 def test_task_with_a_replica_at_rest_does_not_depend_on_keda(cluster, events):
@@ -1012,13 +2070,20 @@ def test_task_stays_ready_while_a_woken_dispatcher_starts(cluster, events):
     _seed_task(cluster, replicas=1, since=now)
     ready = {
         "ready": True,
+        "dispatcherImage": "dispatcher:1",
         "conditions": [
             {
                 "type": "Ready",
                 "status": "True",
                 "reason": "Reconciled",
                 "message": "dispatcher on queue jobs",
-            }
+            },
+            {
+                "type": "DispatcherUpdated",
+                "status": "True",
+                "reason": "Updated",
+                "message": "a dispatcher starts with dispatcher:1, which ran before",
+            },
         ],
     }
     patch = kopf.Patch()
@@ -1046,7 +2111,7 @@ def test_task_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     cluster.apply_error = RuntimeError("boom")
     patch = kopf.Patch()
 
-    with pytest.raises(error):
+    with pytest.raises(kopf.TemporaryError, match=error.__name__):
         _reconcile_task(patch, spec=spec)
 
     assert not patch.status
@@ -1064,6 +2129,7 @@ def _assert_name_taken(cluster, events, reconcile, taken):
             reconcile(patch, status)
         assert _ready_reason(patch) == "NameTaken"
         assert taken in _conditions(patch)["Ready"]["message"]
+        assert _conditions(patch)["SpecApplied"]["reason"] == "NameTaken"
         status = {**status, **patch.status}
     assert cluster.applied == []
     assert [e["reason"] for e in events] == ["NameTaken"]
@@ -1145,9 +2211,20 @@ def test_task_with_an_address_that_is_more_than_a_server(cluster, kind, address,
 def test_task_with_a_wrong_address_says_that_its_dispatcher_goes_on(cluster, labels, told):
     """It keeps the address it had, and the state must not hide it."""
     if labels is not None:
-        cluster.seed("apps/v1", "Deployment", "hello", {"metadata": {"labels": labels}})
+        pod = {"containers": [{"image": "dispatcher:previous"}]}
+        cluster.seed(
+            "apps/v1",
+            "Deployment",
+            "hello",
+            {
+                "metadata": {"labels": labels},
+                "spec": {"replicas": 1, "template": {"spec": pod}},
+                "status": {"replicas": 1, "updatedReplicas": 1, "availableReplicas": 1},
+            },
+        )
     patch = kopf.Patch()
     _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": "redis", "address": "redis:6379/1"}})
+    assert patch.status.get("dispatcherImage") == ("dispatcher:previous" if told else None)
     assert _ready_reason(patch) == "InvalidAddress"
     message = _conditions(patch)["Ready"]["message"]
     assert "no change to this task is applied" in message
@@ -1180,18 +2257,69 @@ def test_task_says_that_the_broker_is_not_verified(cluster, events):
 
     patch = kopf.Patch()
     _settle_task(patch, spec=spec, status={**status, "ready": not status["ready"]})
-    assert set(_conditions(patch)) == {"Ready", "BrokerVerified"}
+    assert set(_conditions(patch)) == {"Ready", "BrokerVerified", "SpecApplied"}
 
     patch = kopf.Patch()
     _reconcile_task(patch, status=status)
-    assert set(_conditions(patch)) == {"Ready"}
+    assert set(_conditions(patch)) == {"Ready", "SpecApplied"}
 
 
 def test_nothing_is_applied_when_the_cluster_cannot_say_what_is_there(cluster, events):
     cluster.errors["get"] = ApiException(status=500)
-    with pytest.raises(ApiException):
+    with pytest.raises(kopf.TemporaryError, match="HTTP500"):
         _reconcile_task(kopf.Patch())
     assert not cluster.applied
+
+
+@pytest.mark.parametrize(
+    "reconcile, told",
+    [
+        (lambda p, s: _reconcile_service(p, status=s), "ConfigMap hello"),
+        (lambda p, s: _reconcile_task(p, status=s), "Deployment hello"),
+        (lambda p, s: _reconcile_function(p, status=s), "PipelineRun hello-build-3"),
+        (lambda p, s: _reconcile_tenant(p, {}, s), "Namespace acme"),
+    ],
+)
+def test_a_refused_object_is_shown_without_the_answer(
+    monkeypatch, cluster, events, reconcile, told
+):
+    _use_engine(monkeypatch, FakeEngine())
+    refusal = ApiException(status=422)
+    causes = [{"field": "spec.size", "message": "Invalid value: s3cret"}]
+    answer = {"message": "s3cret", "reason": "Invalid", "details": {"causes": causes}}
+    refusal.body = json.dumps(answer)
+    cluster.apply_error = refusal
+    ready = {"type": "Ready", "status": "True", "reason": "Reconciled", "message": ""}
+    status = {"ready": True, "conditions": [{**ready, "lastTransitionTime": EARLIER}]}
+    for _ in range(2):
+        patch = kopf.Patch()
+        with pytest.raises(kopf.TemporaryError):
+            reconcile(patch, status)
+        status = {**status, **patch.status}
+
+    shown = _conditions(patch)["SpecApplied"]
+    assert (shown["status"], shown["reason"]) == ("False", "ApplyFailed")
+    assert shown["message"].startswith(f"{told}: Invalid on spec.size. ")
+    # What an earlier spec made still runs.
+    assert status["ready"] is True
+    assert _conditions(patch)["Ready"]["status"] == "True"
+    assert [e["reason"] for e in events] == ["ApplyFailed"]
+    assert "s3cret" not in json.dumps([dict(patch), events])
+
+    cluster.apply_error = None
+    patch = kopf.Patch()
+    reconcile(patch, status)
+    # A function applies its service once the image is built.
+    applied = "False" if told.startswith("PipelineRun") else "True"
+    assert _conditions(patch)["SpecApplied"]["status"] == applied
+
+
+def test_a_task_with_a_wrong_address_is_not_applied(cluster, events):
+    broker = {**TASK_SPEC["broker"], "address": "redis"}
+    patch = kopf.Patch()
+    _reconcile_task(patch, spec={**TASK_SPEC, "broker": broker})
+    shown = _conditions(patch)["SpecApplied"]
+    assert (shown["status"], shown["reason"]) == ("False", "InvalidAddress")
 
 
 # -- ElpioTenant --------------------------------------------------------------
@@ -1259,7 +2387,59 @@ def test_tenant_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     cluster.apply_error = RuntimeError("boom")
     patch = kopf.Patch()
 
-    with pytest.raises(error):
+    with pytest.raises(kopf.TemporaryError, match=error.__name__):
         _reconcile_tenant(patch, spec)
 
     assert not patch.status
+
+
+# -- Errors -------------------------------------------------------------------
+
+CANARY = "c4nary-value"
+
+
+def _refusal():
+    refusal = ApiException(status=422, reason=f"bad {CANARY}")
+    causes = [{"field": "data.token", "message": f"Invalid value: {CANARY}"}]
+    refusal.body = json.dumps(
+        {"message": CANARY, "reason": "Invalid", "details": {"causes": causes}}
+    )
+    return refusal
+
+
+@pytest.mark.parametrize(
+    "error, data, told",
+    [
+        (_refusal(), CANARY, "Secret registry: Invalid on data.token"),
+        (ValueError(f"cannot send {CANARY}"), CANARY, "unexpected ValueError"),
+        # Refused by the model.
+        (None, {"nested": CANARY}, "unexpected ValidationError on secrets.0.data.token"),
+    ],
+)
+def test_an_error_on_a_tenant_never_quotes_the_spec_or_the_answer(
+    monkeypatch, cluster, events, caplog, error, data, told
+):
+    apply = _FakeResource.server_side_apply
+
+    def refuse_the_secret(self, body, **kwargs):
+        if body["kind"] == "Secret":
+            raise error from KeyError(CANARY)
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_the_secret)
+    patch = kopf.Patch()
+    spec = {"secrets": [{"name": "registry", "data": {"token": data}}]}
+    with pytest.raises(kopf.TemporaryError) as failed:
+        _reconcile_tenant(patch, spec)
+    # What kopf does with it: the log, with the trace, and an annotation with its text.
+    LOG.error("failed: %s", failed.value, exc_info=failed.value)
+    assert told in str(failed.value)
+    assert told in caplog.text
+    assert "Traceback" in caplog.text
+    if told.startswith("unexpected"):
+        assert " in reconcile_tenant\n" in caplog.text
+    if isinstance(error, ValueError):
+        assert "ValueError\n" in caplog.text and "KeyError" in caplog.text
+        assert " in refuse_the_secret\n" in caplog.text
+    for shown in (str(failed.value), caplog.text, json.dumps([dict(patch), events])):
+        assert CANARY not in shown

@@ -7,13 +7,22 @@
 # Description: Unit tests for the Kubernetes access layer, with the kubernetes
 #              clients mocked out (no cluster, no kubeconfig).
 
+import json
 import os
 import stat
+import tempfile
+import threading
+import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from urllib.parse import parse_qsl, urlsplit
 
 import pytest
+import urllib3
+from kubernetes import client as kclient
 from kubernetes import config as kconfig
+from kubernetes import dynamic
 from kubernetes.client import ApiException
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
@@ -36,7 +45,7 @@ def fake_kube(monkeypatch):
     """Replace kube config loading and client construction with mocks."""
     cfg = mock.Mock()
     cfg.ConfigException = kconfig.ConfigException
-    dyn = mock.Mock(side_effect=lambda api: ("dyn", api))
+    dyn = mock.Mock(side_effect=lambda api, **_: ("dyn", api))
     api_client = mock.Mock(side_effect=lambda *args: ("api", args))
     monkeypatch.setattr(k8s, "config", cfg)
     monkeypatch.setattr(k8s.dynamic, "DynamicClient", dyn)
@@ -269,42 +278,142 @@ def test_get_object_defaults_to_the_default_client(monkeypatch):
     api.get.assert_called_once_with(name="team-a", namespace=None)
 
 
-def test_apply_object_server_side_applies_with_force():
-    api = mock.Mock()
-    api.patch.return_value = "applied"
-    dyn = _dyn_with(api)
-    obj = {
-        "apiVersion": "elpio.dev/v1alpha1",
-        "kind": "ElpioService",
-        "metadata": {"name": "web", "namespace": "team-a"},
+CONFIG_MAP = {
+    "apiVersion": "v1",
+    "kind": "ConfigMap",
+    "metadata": {"name": "web", "namespace": "team-a"},
+}
+
+
+def _real_client(monkeypatch, answers):
+    """The real dynamic client, down to the HTTP requests it sends."""
+    sent = []
+    core = {
+        "kind": "APIResourceList",
+        "groupVersion": "v1",
+        "resources": [
+            {"name": "configmaps", "kind": "ConfigMap", "namespaced": True, "verbs": ["patch"]},
+            {"name": "namespaces", "kind": "Namespace", "namespaced": False, "verbs": ["patch"]},
+        ],
     }
-    assert k8s.apply_object(obj, dyn=dyn) == "applied"
-    dyn.resources.get.assert_called_once_with(api_version="elpio.dev/v1alpha1", kind="ElpioService")
-    api.patch.assert_called_once_with(
-        body=obj,
-        name="web",
-        namespace="team-a",
-        content_type="application/apply-patch+yaml",
-        field_manager="elpio",
-        force=True,
-    )
+    known = {
+        "/version": {"major": "1", "minor": "36"},
+        "/api": {"kind": "APIVersions", "versions": ["v1"]},
+        "/apis": {"kind": "APIGroupList", "groups": []},
+        "/api/v1": core,
+    }
+
+    def request(self, method, url, headers=None, body=None, **kwargs):
+        parts = urlsplit(url)
+        if method == "GET":
+            status, answer = 200, known[parts.path]
+        else:
+            sent.append((method, parts.path, dict(parse_qsl(parts.query)), headers))
+            status, answer = answers
+        return urllib3.HTTPResponse(
+            body=json.dumps(answer).encode(), status=status, preload_content=True
+        )
+
+    monkeypatch.setattr(urllib3.PoolManager, "request", request)
+    config = kclient.Configuration(host="http://cluster.test")
+    cache = {"cache_file": str(Path(tempfile.mkdtemp()) / "discovery.json")}
+    return dynamic.DynamicClient(kclient.ApiClient(config), **cache), sent
+
+
+def test_a_missing_kind_does_not_disturb_the_other_handlers(monkeypatch, tmp_path):
+    # Each look-up of a missing kind makes the client forget all kinds and read them again.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    old, _ = _real_client(monkeypatch, (200, CONFIG_MAP))
+    answer = urllib3.PoolManager.request
+
+    def slow(self, *args, **kwargs):
+        time.sleep(0.001)
+        return answer(self, *args, **kwargs)
+
+    monkeypatch.setattr(urllib3.PoolManager, "request", slow)
+    dyn, failed = k8s._dynamic(old.client), []
+
+    def look_up(kind):
+        for _ in range(15):
+            try:
+                dyn.resources.get(api_version="v1", kind=kind)
+            except ResourceNotFoundError:
+                if kind != "Gone":
+                    failed.append(kind)
+            except Exception as exc:
+                failed.append(repr(exc))
+
+    threads = [threading.Thread(target=look_up, args=(k,)) for k in ["Gone", "ConfigMap"] * 4]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not failed
+
+
+@pytest.mark.parametrize("force", [True, False])
+def test_apply_object_sends_the_force_that_was_asked(monkeypatch, force):
+    # Checked in the request itself: the client drops an argument it does not know.
+    dyn, sent = _real_client(monkeypatch, (200, CONFIG_MAP))
+    k8s.apply_object(CONFIG_MAP, dyn=dyn, force=force)
+    [(method, path, query, headers)] = sent
+    assert (method, path) == ("PATCH", "/api/v1/namespaces/team-a/configmaps/web")
+    assert query["force"].lower() == str(force).lower()
+    assert query["fieldManager"] == "elpio"
+    assert headers["Content-Type"] == "application/apply-patch+yaml"
 
 
 def test_apply_object_cluster_scoped_and_custom_field_manager(monkeypatch):
-    api = mock.Mock()
-    monkeypatch.setattr(k8s, "client", lambda: _dyn_with(api))
+    dyn, sent = _real_client(monkeypatch, (200, CONFIG_MAP))
+    monkeypatch.setattr(k8s, "client", lambda: dyn)
     obj = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "team-a"}}
     k8s.apply_object(obj, field_manager="elpio-tenant")
-    kwargs = api.patch.call_args.kwargs
-    assert kwargs["namespace"] is None
-    assert kwargs["field_manager"] == "elpio-tenant"
+    [(_method, path, query, _headers)] = sent
+    assert path == "/api/v1/namespaces/team-a"
+    assert query["fieldManager"] == "elpio-tenant"
 
 
-def test_apply_object_lets_api_errors_through():
-    from kubernetes.dynamic.exceptions import ConflictError
+def test_a_conflict_says_who_holds_the_fields_and_never_a_value(monkeypatch):
+    causes = [
+        {"message": 'conflict with "operator" using v1: s3cret', "field": ".data.a"},
+        {"message": 'conflict with "kubectl-edit" using v1', "field": '.data.b[="s3c]ret"]'},
+    ]
+    answer = {"reason": "Conflict", "message": "s3cret", "details": {"causes": causes}}
+    dyn, _sent = _real_client(monkeypatch, (409, answer))
+    with pytest.raises(k8s.ApplyFailed) as failed:
+        k8s.apply_object(CONFIG_MAP, dyn=dyn)
+    assert str(failed.value) == (
+        "ConfigMap web: Conflict on .data.a, .data.b[], held by kubectl-edit, operator"
+    )
 
-    api = mock.Mock()
-    api.patch.side_effect = ConflictError(mock.Mock(status=409, reason="Conflict", data=b""))
-    obj = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "n"}}
-    with pytest.raises(ConflictError):
-        k8s.apply_object(obj, dyn=_dyn_with(api))
+
+@pytest.mark.parametrize(
+    "answer, reason",
+    [
+        ({"reason": "Forbidden", "message": "s3cret"}, "Forbidden"),
+        ({"reason": "the value s3cret is refused"}, "HTTP403"),
+        ("s3cret", "HTTP403"),
+        ({}, "HTTP403"),
+    ],
+)
+def test_a_refusal_gives_its_reason_and_not_its_text(monkeypatch, answer, reason):
+    dyn, _sent = _real_client(monkeypatch, (403, answer))
+    with pytest.raises(k8s.ApplyFailed) as failed:
+        k8s.apply_object(CONFIG_MAP, dyn=dyn)
+    assert str(failed.value) == f"ConfigMap web: {reason}"
+
+
+def test_only_the_first_fields_of_a_refusal_are_listed():
+    exc = ApiException(status=422)
+    causes = [{"field": f"spec.f{n}"} for n in range(7)]
+    exc.body = json.dumps({"reason": "Invalid", "details": {"causes": causes}})
+    message = str(k8s.ApplyFailed(CONFIG_MAP, exc))
+    assert message.endswith("Invalid on spec.f0, spec.f1, spec.f2, spec.f3, spec.f4 and 2 more")
+
+
+def test_a_kind_the_cluster_does_not_have_is_a_refusal(monkeypatch):
+    dyn, sent = _real_client(monkeypatch, (200, CONFIG_MAP))
+    with pytest.raises(k8s.ApplyFailed, match="Widget web: KindNotInstalled"):
+        k8s.apply_object({**CONFIG_MAP, "kind": "Widget"}, dyn=dyn)
+    assert sent == []
+

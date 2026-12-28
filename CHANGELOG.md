@@ -5,6 +5,134 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Upgrading from 0.2.0
+In this order. The reasons are in the breaking changes below. From 0.1.0, go to 0.2.0 first: the
+upgrade straight to 0.3.0 has not been tried.
+
+1. List the changes made by hand on the objects of Elpio, with the command given below. Write each
+   value to keep in the Elpio resource.
+2. With services on the KEDA engine whose metric is `concurrency` or `rps`: upgrade KEDA to 2.20 or
+   later, then the KEDA HTTP add-on to 0.14 or later, at a quiet moment.
+3. Stop the dispatcher of each Redis task whose handler can take close to 30 seconds:
+   `kubectl annotate scaledobject/<task> -n <namespace> autoscaling.keda.sh/paused-replicas=0`, then
+   wait for its pod to go. Messages wait in the queue.
+4. Apply the CRDs by hand, from a clone at the tag `v0.3.0`: `kubectl apply -f deploy/crds`. Helm
+   does not upgrade the CRDs of an installed chart. `elpio install` applies its own.
+5. Upgrade the operator: `helm upgrade` with the chart of the same clone, or `elpio install` from the
+   0.3.0 package. With the services of step 2 and an add-on outside of the namespace `keda`, set its
+   address in the same upgrade: `keda.httpScaler` in the chart, or `ELPIO_KEDA_HTTP_SCALER` on the
+   operator. The dispatchers that name no image restart on 0.3.0.
+6. Start the dispatchers of step 3:
+   `kubectl annotate scaledobject/<task> -n <namespace> autoscaling.keda.sh/paused-replicas-`.
+
+To go back, run `helm rollback` and leave the new CRDs in place. For the services of step 2, the
+breaking changes give what to delete afterwards.
+
+### Breaking changes
+- **KEDA engine: a service with the metric `concurrency` or `rps` now needs KEDA 2.20 or later, and the
+  KEDA HTTP add-on 0.14 or later.** 0.2.0 worked with KEDA 2.15. Upgrade KEDA first, then the add-on,
+  then Elpio.
+  - **Requests can hang while the add-on is upgraded**, since they go through it. From 0.13.0, with one
+    client per service, a few requests per service got no answer before the client gave up at 60
+    seconds (up to five in our trials). Choose a quiet moment, and give the clients a timeout. In the
+    same trials, the upgrades of KEDA from 2.15.1 to 2.21.2 and of Elpio lost no request.
+  - Not concerned: the Knative engine, services with the metric `cpu`, and every `ElpioTask`. KEDA 2.15
+    still serves them.
+  - With an older KEDA or add-on, a request may not wake a service. So Elpio refuses it before it
+    touches anything: `SpecApplied` says which one to upgrade, the services go on with the objects of
+    0.2.0, and no change of their spec is applied until then. A new service gets no object.
+- **KEDA engine: the `HTTPScaledObject` of these services is replaced** by an `InterceptorRoute` and a
+  `ScaledObject` of Elpio: the add-on is to remove that kind in 1.0. When the new operator starts, it
+  takes over the `ScaledObject` of each service, then deletes the `HTTPScaledObject`. The address of
+  the services does not change.
+  - Upgrade the add-on to 1.0 only after Elpio, once no `HTTPScaledObject` is left:
+    `kubectl get httpscaledobjects -A`.
+  - If the add-on is not in the namespace `keda`, set `keda.httpScaler` in the Helm chart, or
+    `ELPIO_KEDA_HTTP_SCALER` on the operator. Otherwise `SpecApplied` gives the address to set.
+  - To go back to 0.2.0, wait after the rollback until each `HTTPScaledObject` is `Ready`, then delete
+    the routes, which 0.2.0 does not know and which come first:
+    `kubectl delete interceptorroutes -A -l app.kubernetes.io/managed-by=elpio`. Until then, a new
+    host or port of a service has no effect. This is no longer possible with the add-on 1.0.
+- `ElpioTask`: without `dispatcherImage`, the dispatcher has the version of the operator,
+  where it was `latest`. `ghcr.io/altikva/elpio-dispatcher:latest` counts as not set: 0.2.0
+  wrote it in every task that named no image. To choose another image, name its version or
+  its digest. An upgrade of the operator now restarts these dispatchers.
+- Before that upgrade, stop the dispatcher of a Redis task whose handler can take close to
+  30 seconds, as in the steps for 0.2.0: the dispatcher of 0.2.0 has 30 seconds to stop,
+  and Redis loses the message it has in hand if it is killed.
+- **A change made by hand on an object that Elpio renders is overwritten when the new operator
+  starts.** Up to 0.2.0, such a change blocked the resource instead: no change of its spec was
+  applied anymore. Before the upgrade, list who else wrote on these objects:
+
+  ```bash
+  kubectl get deployments,services,cronjobs,namespaces,serviceaccounts,resourcequotas,limitranges,networkpolicies,rolebindings,secrets \
+    -A -l app.kubernetes.io/managed-by=elpio --show-managed-fields -o go-template='{{range .items}}{{$o := .}}{{range .metadata.managedFields}}{{if not .subresource}}{{if ne .manager "elpio"}}{{$o.kind}} {{$o.metadata.namespace}}/{{$o.metadata.name}}: {{.manager}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}'
+  ```
+
+  Add the kinds of what is installed: `ksvc,domainmappings` with the Knative engine,
+  `httpscaledobjects` with the KEDA engine, `scaledobjects,triggerauthentications` with KEDA,
+  `certificates` with cert-manager, `externalsecrets` with the External Secrets Operator, and
+  `elpioservices` if you have functions: the service of a function goes back to its spec at its
+  next build. An object that lost its label `app.kubernetes.io/managed-by` is not listed.
+
+  A controller of the cluster can be in the list. A name such as `kubectl-edit` or `kubectl-patch`
+  is a change made by hand. Only the fields that Elpio writes go back: `kubectl get <object> -o yaml
+  --show-managed-fields` tells which ones were changed. Write the value in the Elpio resource, or
+  accept to lose it. On a cluster, the command was tried with a Knative service only.
+- `ElpioTenant`: a quota raised by hand on `elpio-quota` goes back to the one of the tenant, and new
+  pods can then be refused. Write the value in the `ElpioTenant` **before** the upgrade.
+- Fleet API: a service whose field was changed with another tool gets a 409, which names the field
+  and that tool, where it got a 500.
+
+### Added
+- A `SpecApplied` condition on every Elpio resource: whether the objects of its last spec are in
+  the cluster. When one is refused, it gives the object, the fields and the reason, and the
+  operator tries again every minute. `Ready` does not change: it is about what runs.
+- `ElpioTask`: `status.dispatcherImage`, the image of the last dispatcher seen available. It is
+  absent as long as none was.
+- `ElpioTask`: a `DispatcherUpdated` condition. While a new dispatcher replaces the one that
+  runs, it says so and since when, and `status.dispatcherImage` keeps the previous image.
+  `Ready` does not change: the previous dispatcher still serves the queue. After 180 seconds
+  without progress, it gives the command that shows why. Nothing is rolled back. At zero
+  replicas its reason is `Idle`, and its status `Unknown` when the image has not run yet.
+- `ElpioService`: a `DomainReady` condition for a service with `ingress.host` on the Knative
+  engine. It follows the `DomainMapping` and, with TLS, the `Certificate`, and gives their
+  reason when the domain is not served. `Ready` does not change: it is about the service.
+
+### Changed
+- Helm chart: the role of Spero, off by default, no longer reads the objects of the KEDA HTTP
+  add-on. Spero does not use them. It still reads the Elpio resources and the `ScaledObject`.
+
+### Fixed
+- A field changed by hand on a rendered object made every later change of the resource fail, without
+  a word in its status. The spec now decides on the fields that Elpio writes.
+- `ElpioTenant`: a key removed from `secrets` stayed in the `Secret`. It is now removed. One that was
+  removed before the upgrade stays: delete it from the `Secret` yourself.
+- `ElpioService` on the KEDA engine: a change of `scaling.metric` from a request metric to `cpu` was
+  refused at each try, without a word in the status. Now the pods stay, both ways. The address
+  that clients use changes: see "Changing the metric of a service" in the README first.
+- An object with the labels of Elpio that another controller made is no longer taken for one of
+  ours: it is reported with `NameTaken`.
+- While the operator looked for a kind that the cluster does not have, its other handlers could fail with
+  a `KeyError` and wait a minute to try again. This is how it runs once the add-on 1.0 has removed
+  `HTTPScaledObject`.
+- Shorter operator logs: an unexpected error is given by its type and its calls.
+  The operator needs kopf 1.44 or later.
+- `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
+  can take 30, and to settle the message in hand.
+- `ElpioTask`: a dispatcher created with `latest` kept pulling its image at every start after
+  it moved to a version, and did not start when the registry was away. The operator now
+  writes the pull policy: `Always` for `latest` or no version, `IfNotPresent` for a version
+  or a digest. The upgrade corrects the dispatchers that 0.2.0 created.
+- `ElpioService`: a changed or removed `ingress.host` left the old `DomainMapping` and its
+  `Certificate`, and the old domain kept answering. What an
+  earlier spec left behind is removed, also when the upgraded operator starts. The old
+  `Certificate` goes just before the new one is applied: both write to the same Secret, and
+  cert-manager issues nothing while the two exist. When a `Certificate` that the service did
+  not make uses that Secret, it is left alone and `DomainReady` names it (`SecretInUse`).
+
 ## [0.2.0] - 2026-12-27
 
 First release under the Apache License 2.0.
@@ -229,6 +357,7 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/altikva/elpio/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/altikva/elpio/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/altikva/elpio/releases/tag/v0.1.0

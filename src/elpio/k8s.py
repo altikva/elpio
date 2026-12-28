@@ -21,13 +21,37 @@ import hashlib
 import json
 import logging
 import os
+import re
+import threading
 from typing import Any, Dict, List, Optional
 
 from kubernetes import config, dynamic
-from kubernetes.client import api_client
+from kubernetes.client import ApiException, api_client
+from kubernetes.dynamic.discovery import LazyDiscoverer
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
 logger = logging.getLogger("elpio.k8s")
+
+
+class _OneAtATime(LazyDiscoverer):
+    """The kinds of a cluster, looked up by one thread at a time.
+
+    The handlers share a client. To look for a kind that the cluster does not have, the
+    library empties what it knows and reads it again: another thread that looks up any kind
+    in the meantime fails with a ``KeyError``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        self._lock = threading.RLock()
+        super().__init__(*args, **kwargs)
+
+    def search(self, **kwargs: Any) -> Any:
+        with self._lock:
+            return super().search(**kwargs)
+
+
+def _dynamic(api: Any) -> "dynamic.DynamicClient":
+    return dynamic.DynamicClient(api, discoverer=_OneAtATime)
 
 
 @functools.lru_cache(maxsize=1)
@@ -37,7 +61,7 @@ def client() -> "dynamic.DynamicClient":
         config.load_incluster_config()
     except config.ConfigException:
         config.load_kube_config()
-    return dynamic.DynamicClient(api_client.ApiClient())
+    return _dynamic(api_client.ApiClient())
 
 
 @functools.lru_cache(maxsize=None)
@@ -51,7 +75,7 @@ def client_for(context: Optional[str] = None) -> "dynamic.DynamicClient":
     if context is None:
         return client()
     config.load_kube_config(context=context)
-    return dynamic.DynamicClient(api_client.ApiClient())
+    return _dynamic(api_client.ApiClient())
 
 
 def connection_kind(record: Optional[Dict[str, Any]]) -> str:
@@ -122,7 +146,7 @@ def _client_from_token(
     else:
         # No CA given: verify against the system trust store.
         cfg.verify_ssl = True
-    return dynamic.DynamicClient(api_client.ApiClient(cfg))
+    return _dynamic(api_client.ApiClient(cfg))
 
 
 def client_for_record(record: Optional[Dict[str, Any]]) -> "dynamic.DynamicClient":
@@ -188,15 +212,6 @@ def list_objects(
     return api.get(namespace=namespace, label_selector=label_selector).to_dict().get("items") or []
 
 
-def error_message(exc: Exception) -> str:
-    """One line saying why a call failed: the API server's own message if any."""
-    try:
-        message = json.loads(getattr(exc, "body", None) or "")["message"]
-    except (KeyError, TypeError, ValueError):
-        message = str(exc) or type(exc).__name__
-    return " ".join(str(message).split())[:500]
-
-
 def merge_object(
     api_version: str,
     kind: str,
@@ -209,7 +224,11 @@ def merge_object(
     dyn = dyn or client()
     api = dyn.resources.get(api_version=api_version, kind=kind)
     return api.patch(
-        body=body, name=name, namespace=namespace, content_type="application/merge-patch+json"
+        body=body,
+        name=name,
+        namespace=namespace,
+        content_type="application/merge-patch+json",
+        field_manager="elpio",
     )
 
 
@@ -226,24 +245,64 @@ def delete_object(
     return api.delete(name=name, namespace=namespace, propagation_policy="Background")
 
 
+class ApplyFailed(Exception):
+    """The API server refused to write an object.
+
+    Its text can quote a value of the object, so it is not repeated: only the object,
+    the reason, the fields and, for a conflict, who holds them.
+    """
+
+    def __init__(self, obj: Dict[str, Any], exc: Exception) -> None:
+        try:
+            answer = json.loads(getattr(exc, "body", None) or "")
+            causes = (answer.get("details") or {}).get("causes") or []
+        except (AttributeError, TypeError, ValueError):
+            answer, causes = {}, []
+        code = str(answer.get("reason") or "")
+        if isinstance(exc, ResourceNotFoundError):
+            code = "KindNotInstalled"
+        # An admission webhook can write a sentence there.
+        self.reason = code if code.isalpha() else f"HTTP{getattr(exc, 'status', None) or 'Error'}"
+        # An entry of a plain list is named by its value: [="value"].
+        named = (re.sub(r'\[=.*\]', "[]", c["field"]) for c in causes if c.get("field"))
+        self.fields = list(dict.fromkeys(named))
+        held = (re.match(r'conflict with "([^"]+)"', c.get("message") or "") for c in causes)
+        self.managers = sorted({found.group(1) for found in held if found})
+        self.kind = obj["kind"]
+        meta = obj["metadata"]
+        message = f"{obj['kind']} {meta['name']}: {self.reason}"
+        if self.fields:
+            more = f" and {len(self.fields) - 5} more" if len(self.fields) > 5 else ""
+            message += f" on {', '.join(self.fields[:5])}{more}"
+        if self.managers:
+            message += f", held by {', '.join(self.managers)}"
+        super().__init__(message)
+
+
 def apply_object(
     obj: Dict[str, Any],
     field_manager: str = "elpio",
     dyn: Optional["dynamic.DynamicClient"] = None,
+    force: bool = False,
+    dry_run: bool = False,
 ) -> Any:
     """Server-side apply an arbitrary Kubernetes object (CR or built-in).
 
-    ``dyn`` lets a caller target a specific cluster's client; it defaults to the
-    in-cluster/default client.
+    ``force`` takes the fields that someone else changed; without it they are a
+    conflict. ``dry_run`` asks whether the cluster would accept it, and writes nothing.
+    ``dyn`` lets a caller target a specific cluster's client; it defaults
+    to the in-cluster/default client.
     """
     dyn = dyn or client()
-    api = dyn.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
-    namespace = obj.get("metadata", {}).get("namespace")
-    return api.patch(
-        body=obj,
-        name=obj["metadata"]["name"],
-        namespace=namespace,
-        content_type="application/apply-patch+yaml",
-        field_manager=field_manager,
-        force=True,
-    )
+    try:
+        api = dyn.resources.get(api_version=obj["apiVersion"], kind=obj["kind"])
+        return api.server_side_apply(
+            body=obj,
+            name=obj["metadata"]["name"],
+            namespace=obj["metadata"].get("namespace"),
+            field_manager=field_manager,
+            force_conflicts=force,
+            **({"dry_run": "All"} if dry_run else {}),
+        )
+    except (ApiException, ResourceNotFoundError) as exc:
+        raise ApplyFailed(obj, exc) from exc

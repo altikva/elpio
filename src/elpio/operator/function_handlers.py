@@ -28,14 +28,24 @@ from elpio.function import (
     superseded_builds,
 )
 from elpio.k8s import (
+    ApplyFailed,
     delete_object,
-    error_message,
     get_object,
     list_objects,
     merge_object,
 )
 from elpio.models.function import GROUP, PLURAL, VERSION, FunctionSpec
-from elpio.operator.common import apply_owned, owner_reference
+from elpio.operator.common import (
+    SPEC_APPLIED,
+    NameTaken,
+    apply_owned,
+    brief_errors,
+    describe,
+    owner_reference,
+    refuse,
+    show_applied,
+    show_not_applied,
+)
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -45,6 +55,7 @@ def _build_conditions(status, ok: bool, reason: str, message: str):
         [
             condition("Ready", ok, reason=reason, message=message),
             condition("BuildReady", ok, reason=reason, message=message),
+            condition(SPEC_APPLIED, ok, reason=reason, message=message),
         ],
         now_rfc3339(),
     )
@@ -55,7 +66,7 @@ def _publish_failed(status, patch, body, logger, function: str, exc: Exception) 
 
     The timer tries again at its next tick, so the event is raised only once.
     """
-    message = f"the image is built, but its ElpioService was not published: {error_message(exc)}"
+    message = f"the image is built, but its ElpioService was not published: {describe(exc)}"
     logger.error("%s: %s", function, message)
     if status.get("phase") != "PublishFailed":
         kopf.warn(body, reason="PublishFailed", message=message)
@@ -66,6 +77,7 @@ def _publish_failed(status, patch, body, logger, function: str, exc: Exception) 
         [
             condition("Ready", False, reason="PublishFailed", message=message),
             condition("BuildReady", True, reason="BuildSucceeded", message="image built"),
+            condition(SPEC_APPLIED, False, reason="PublishFailed", message=message),
         ],
         now_rfc3339(),
     )
@@ -85,7 +97,7 @@ def _tidy_builds(name: str, namespace: str, uid: str, current: str, generation, 
     try:
         runs = list_objects("tekton.dev/v1", "PipelineRun", namespace, f"elpio.io/function={name}")
     except Exception as exc:
-        logger.warning("could not list the builds of %s/%s: %s", namespace, name, exc)
+        logger.warning("could not list the builds of %s/%s: %s", namespace, name, describe(exc))
         return
     delete, cancel = superseded_builds(runs, current, generation, uid)
     for run_name in cancel:
@@ -97,13 +109,13 @@ def _tidy_builds(name: str, namespace: str, uid: str, current: str, generation, 
             merge_object("tekton.dev/v1", "PipelineRun", run_name, namespace, body)
             logger.info("cancelled superseded build %s/%s", namespace, run_name)
         except Exception as exc:
-            logger.warning("could not cancel build %s/%s: %s", namespace, run_name, exc)
+            logger.warning("could not cancel build %s/%s: %s", namespace, run_name, describe(exc))
     for run_name in delete:
         try:
             delete_object("tekton.dev/v1", "PipelineRun", run_name, namespace)
             logger.info("deleted old build %s/%s", namespace, run_name)
         except Exception as exc:
-            logger.warning("could not delete build %s/%s: %s", namespace, run_name, exc)
+            logger.warning("could not delete build %s/%s: %s", namespace, run_name, describe(exc))
 
 
 def _published(status, generation) -> bool:
@@ -135,6 +147,7 @@ def _already_handled(status, generation, namespace: str) -> bool:
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
+@brief_errors
 def reconcile_function(spec, meta, name, namespace, patch, logger, status, body, **_):
     """Kick off the build. The ElpioService is created later, once it succeeds."""
     generation = meta.get("generation")
@@ -143,6 +156,8 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
         # A resume after an upgrade finds the runs an earlier version left.
         if status.get("build"):
             _tidy_builds(name, namespace, meta["uid"], status["build"], generation, logger)
+        if _published(status, generation):
+            show_applied(patch, status)
         return None
 
     parsed = FunctionSpec.from_cr(dict(spec))
@@ -150,7 +165,12 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
     run = render_pipeline_run(name, namespace, parsed, owner=owner, generation=generation)
     run_name = run["metadata"]["name"]
 
-    apply_owned(run)
+    try:
+        apply_owned(run)
+    except NameTaken as exc:
+        raise refuse(exc, status, patch, body) from exc
+    except ApplyFailed as exc:
+        raise show_not_applied(exc, status, patch, body) from exc
     logger.info("started build %s for function %s/%s", run_name, namespace, name)
     kopf.event(body, type="Normal", reason="BuildStarted", message=f"building image {parsed.image}")
     _tidy_builds(name, namespace, meta["uid"], run_name, generation, logger)
@@ -168,6 +188,7 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
 
 
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
+@brief_errors
 def settle_function(spec, status, meta, name, namespace, patch, logger, body, **_):
     """Poll the build; publish the ElpioService only once it has succeeded."""
     generation = meta.get("generation")

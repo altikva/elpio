@@ -38,9 +38,10 @@ jobs:
             echo "::error::tag v$tag does not match pyproject version $pkg"
             exit 1
           fi
+      # A release installs from the index, never from a cache another run wrote.
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Lint + test
         run: |
           uv sync --locked --all-extras
@@ -53,6 +54,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: false
       - name: Build sdist + wheel
         run: uv build
       - name: Check metadata
@@ -68,7 +71,8 @@ jobs:
           path: dist/
 
   pypi:
-    needs: build
+    # The package installs the operator of its version: the images come first.
+    needs: [build, images]
     runs-on: ubuntu-latest
     environment: pypi
     permissions:
@@ -96,12 +100,19 @@ jobs:
       packages: write
       id-token: write # keyless cosign signing (OIDC)
     strategy:
+      # One at a time, the dispatcher first: an operator starts the dispatcher of its own
+      # version, which must be there before anyone can pull that operator.
+      max-parallel: 1
       matrix:
         include:
-          - image: ghcr.io/altikva/elpio
-            dockerfile: Dockerfile
           - image: ghcr.io/altikva/elpio-dispatcher
             dockerfile: Dockerfile.dispatcher
+            # Stays on 0.2.0, whose operator starts this tag: moving it would change
+            # the dispatcher of clusters nobody upgraded.
+            latest: false
+          - image: ghcr.io/altikva/elpio
+            dockerfile: Dockerfile
+            latest: true
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
 
@@ -120,10 +131,12 @@ jobs:
         uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
         with:
           images: ${{ matrix.image }}
+          # Without this, a version tag moves latest by itself.
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ matrix.latest }}
 
       - id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
@@ -143,7 +156,7 @@ jobs:
         run: cosign sign --yes ${{ matrix.image }}@${{ steps.build.outputs.digest }}
 
       - name: Generate SBOM (SPDX JSON)
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           image: ${{ matrix.image }}@${{ steps.build.outputs.digest }}
           format: spdx-json

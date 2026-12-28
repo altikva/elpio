@@ -93,7 +93,8 @@ class TaskSpec(BaseModel):
     schedule: Optional[str] = None
     minReplicas: int = 0
     maxReplicas: int = 10
-    dispatcherImage: str = "ghcr.io/altikva/elpio-dispatcher:latest"
+    # Unset: the dispatcher of the version of the operator, see elpio.task.
+    dispatcherImage: Optional[str] = None
 
     @classmethod
     def from_cr(cls, spec: Optional[dict]) -> "TaskSpec":

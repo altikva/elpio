@@ -17,19 +17,25 @@ on:
       product_ref:
         description: "Branch, tag or commit of the code under trial."
         required: false
-        default: "release/0.2.0"
+        default: develop
         type: string
       checks:
         description: "Trials to run, space separated."
         required: false
         default: "upgrade addons root-volume current-e2e current-addons"
         type: string
+      runner:
+        description: "Machine for the trials: x86-64, or arm64 to try the arm64 images."
+        required: false
+        default: ubuntu-latest
+        type: choice
+        options: [ubuntu-latest, ubuntu-24.04-arm]
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-checks-${{ github.ref }}-${{ inputs.product_ref }}
+  group: release-checks-${{ github.ref }}-${{ inputs.product_ref }}-${{ inputs.runner }}
   cancel-in-progress: false
 
 env:
@@ -49,12 +55,12 @@ jobs:
           ASKED: ${{ inputs.checks }}
         run: |
           set -f
-          known=" upgrade addons root-volume current-e2e current-addons "
+          known=" upgrade addons root-volume current-e2e current-addons queues published upgrade-dispatcher "
           list=""
           for name in $ASKED; do
             case "$known" in
               *" $name "*) list="$list\"$name\"," ;;
-              *) echo "::error::unknown trial: only upgrade, addons, root-volume, current-e2e, current-addons"; exit 1 ;;
+              *) echo "::error::unknown trial: only upgrade, addons, root-volume, current-e2e, current-addons, queues, published, upgrade-dispatcher"; exit 1 ;;
             esac
           done
           if [ -z "$list" ]; then echo "::error::no trial asked for"; exit 1; fi
@@ -62,7 +68,7 @@ jobs:
 
   check:
     needs: pick
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -90,6 +96,7 @@ jobs:
 
       - name: Tool versions
         run: |
+          uname -m
           kind version
           kubectl version --client
           helm version --short

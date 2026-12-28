@@ -1,5 +1,5 @@
 # A scale-to-zero ElpioService on the KEDA engine (ELPIO_ENGINE=keda).
-# Concurrency metric => the operator renders an HTTPScaledObject (keda-http-add-on),
+# Concurrency metric => the operator renders an InterceptorRoute (keda-http-add-on),
 # so it genuinely scales 0 <-> N on request load through the add-on interceptor.
 #   task keda-http-install            # install the add-on first
 #   ELPIO_ENGINE=keda elpio operator  # run the operator on the keda engine
@@ -21,4 +21,4 @@ spec:
     minScale: 0          # scale to zero when idle
     maxScale: 10
     target: 100          # 100 concurrent requests per replica
-    metric: concurrency  # request-driven => HTTPScaledObject
+    metric: concurrency  # request-driven => InterceptorRoute

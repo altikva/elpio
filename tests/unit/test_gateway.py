@@ -11,7 +11,7 @@ import os
 
 import pytest
 
-from elpio.api.gateway import FleetRegistry, KubeCRGateway, resolve_secrets
+from elpio.api.gateway import ApplyRefused, FleetRegistry, KubeCRGateway, resolve_secrets
 from elpio.k8s import _ca_cert_path, connection_kind
 
 
@@ -19,7 +19,8 @@ class FakeApi:
     def __init__(self, dyn):
         self.dyn = dyn
 
-    def patch(self, *, body, name, namespace, content_type, field_manager, force):
+    def server_side_apply(self, *, body, name, namespace, field_manager, force_conflicts):
+        assert force_conflicts is False
         self.dyn.applied.append((namespace, name, body))
         return body
 
@@ -205,3 +206,24 @@ def test_materialize_ca_writes_private_and_verifies_on_reuse(tmp_path, monkeypat
         fh.write("ATTACKER-CA")
     with pytest.raises(RuntimeError, match="does not match"):
         k8s._materialize_ca(ca)
+
+
+def test_a_refused_service_is_told_to_the_caller():
+    from kubernetes.client import ApiException
+
+    refusal = ApiException(status=409)
+    refusal.body = (
+        '{"reason": "Conflict", "details": {"causes": '
+        '[{"message": "conflict with \\"kubectl-edit\\" using v1", "field": ".spec.image"}]}}'
+    )
+
+    class Refusing(FakeApi):
+        def server_side_apply(self, **kwargs):
+            raise refusal
+
+    dyn = FakeDyn({})
+    dyn.resources.get = lambda api_version, kind: Refusing(dyn)
+    gateway = KubeCRGateway(FleetRegistry(), client_factory=lambda record: dyn)
+    with pytest.raises(ApplyRefused, match="on .spec.image, held by kubectl-edit") as refused:
+        gateway.apply_service("edge-1", "api", "demo", {"image": "x"})
+    assert refused.value.conflict

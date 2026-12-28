@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/img/elpio-cli.svg" alt="The elpio CLI landing screen: banner, command list, and examples" width="760">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-cli.svg" alt="The elpio CLI landing screen: banner, command list, and examples" width="760">
 </p>
 
 **Turn any Kubernetes cluster into a private serverless platform.**
@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.2.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -53,7 +53,7 @@ The operator renders the engine objects, owns them (so they garbage-collect with
 writes back `.status`:
 
 <p align="center">
-  <img src="assets/img/elpio-operator.svg" alt="elpio operator reconcile log: rendering Knative Services and reporting success" width="720">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-operator.svg" alt="elpio operator reconcile log: rendering Knative Services and reporting success" width="720">
 </p>
 
 | CRD | Equivalent | Engine |
@@ -75,7 +75,8 @@ Each `ElpioService` also supports:
   Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
   `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
   `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
-  `ClusterDomainClaim` for each host.
+  `ClusterDomainClaim` for each host. The `DomainReady` condition of the service tells whether
+  the domain is served and, when it is not, why; `Ready` is about the service itself.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml
@@ -90,6 +91,66 @@ spec:
     - { latestRevision: true, percent: 20 }
 ```
 
+### Changing the domain of a service
+
+A change of `ingress.host` cuts the previous domain at once: its `DomainMapping` and its
+`Certificate` are removed. The new domain is served when `DomainReady` is `True`. With TLS, this
+takes the time that the authority needs to issue the certificate. Until then the new domain can
+answer with the certificate of the previous one, which a browser refuses.
+
+To change without an interruption, point the DNS of the new host to the cluster, create a second
+`ElpioService` with the same spec and the new host, wait until its `DomainReady` is `True`, move
+your clients to the new domain, then delete the first service.
+
+The certificate and its private key are in the Secret `<service>-tls`, in the namespace of the
+service. Its name comes from the service, so two services do not share it, and the next certificate
+of the service replaces its content: do not use this name for something else. cert-manager keeps the
+Secret by default when the domain, `ingress.tls` or the service is removed. Once nothing uses it:
+
+```bash
+kubectl delete secret <service>-tls -n <namespace>
+```
+
+### Changing the metric of a service (KEDA engine)
+
+**Between a request metric (`concurrency`, `rps`) and `cpu`, clients have to change address.** With a
+request metric they go through the interceptor of the HTTP add-on, which wakes a service at zero.
+With `cpu` the interceptor no longer knows the service and answers with an error: clients call the
+service itself, which keeps one pod at least.
+
+| `scaling.metric` | Address for clients in the cluster |
+|------------------|------------------------------------|
+| `concurrency`, `rps` | the interceptor, `keda-add-ons-http-interceptor-proxy.keda:8080`, with the header `Host: <ingress.host>`, or `Host: <service>.<namespace>` without one |
+| `cpu` | `<service>.<namespace>:<port>` |
+
+While clients call the address that the current metric does not count, the service sees no load and
+goes down to `scaling.minScale`. So hold the pods with it during the whole change, in both directions.
+
+To go to `cpu` without an interruption:
+
+1. Set `scaling.minScale` to the number of pods that the load needs, with `scaling.maxScale` at
+   least as high, and set `resources.requests.cpu`: KEDA refuses a `cpu` metric without it. Wait
+   until these pods are ready.
+2. Move the clients to the address of the service.
+3. Set `scaling.metric` to `cpu`.
+4. Once `SpecApplied` is `True` and the service is `Ready`, lower `scaling.minScale` again.
+
+To go back:
+
+1. Set `scaling.minScale` and `scaling.maxScale` in the same way, and wait until these pods are ready.
+2. Set the request metric.
+3. Once `SpecApplied` is `True` and the service is `Ready`, move the clients to the interceptor.
+4. Lower `scaling.minScale` again, to 0 if the service can rest.
+
+The service keeps the same `ScaledObject` during the change: only what it measures is replaced.
+
+### HTTP add-on in another namespace (KEDA engine)
+
+KEDA asks the HTTP add-on for the load of a service at the address that the add-on's chart gives it in
+the namespace `keda`: `keda-add-ons-http-external-scaler.keda:9090`. If yours is elsewhere, give the
+operator its address as `<service>.<namespace>:<port>`, with `keda.httpScaler` in the Helm chart or
+`ELPIO_KEDA_HTTP_SCALER` in its environment. With a wrong address, a service at zero does not wake up.
+
 ## Versions
 
 Elpio drives tools that you install in the cluster. These are the versions its checks ran with;
@@ -98,11 +159,22 @@ others may work and have not been tried.
 | Tool | Checked with | Known limit |
 |------|--------------|-------------|
 | Knative Serving | 1.15, 1.24 | |
-| KEDA | 2.15, 2.21 | |
-| KEDA HTTP add-on (`keda` engine) | 0.16.0 | older than 1.0, which is to remove `HTTPScaledObject` |
+| KEDA | 2.15, 2.20, 2.21 | 2.20 or later for a service with a request metric (`concurrency`, `rps`) on the `keda` engine |
+| KEDA HTTP add-on (`keda` engine) | 0.14.0, 0.16.0 | 0.14 or later |
 | Tekton Pipelines | 1.18 | |
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |
+
+## Changes made by hand
+
+The spec decides. A field that Elpio writes and that someone changes on the `Deployment`, the
+Knative `Service` or another object goes back to the spec the next time the operator applies the
+resource: when the resource changes, and when the operator starts. Change the resource itself. A
+field that Elpio does not write is left alone. The number of replicas is left to the autoscaler.
+
+The fleet API does not take a field from someone else. When a field of an `ElpioService` was changed
+with another tool, a request that gives it another value gets a 409, which names the field and that
+tool.
 
 ## Observability
 
@@ -112,7 +184,9 @@ exposes **Prometheus** metrics on `:9095` (`ELPIO_METRICS_PORT` to change it):
 `elpio_services_ready`. An `ElpioService` only reports `Ready` once its rendered child (Knative
 Service or KEDA `ScaledObject`) is itself Ready. An object that already
 exists under the name a CR needs, and that the CR did not make, is left as it is: the CR reports
-`NameTaken` with the name of the object. Because every CR exposes `status.conditions`, you
+`NameTaken` with the name of the object. The `SpecApplied` condition tells whether the objects of
+the last spec are in the cluster. When it is `False`, it names the object and the fields that the
+cluster refused, while `Ready` still tells whether what runs does. Because every CR exposes `status.conditions`, you
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
@@ -155,7 +229,7 @@ elpio delete hello
 ```
 
 <p align="center">
-  <img src="assets/img/elpio-usage.svg" alt="elpio services and elpio status listing two ready ElpioServices with their engine and URL" width="800">
+  <img src="https://raw.githubusercontent.com/altikva/elpio/main/assets/img/elpio-usage.svg" alt="elpio services and elpio status listing two ready ElpioServices with their engine and URL" width="800">
 </p>
 
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
@@ -186,7 +260,7 @@ says otherwise. Set `broker.stream` when the stream is not named like the queue,
 when the server configures accounts.
 
 **Credentials and TLS** come from Secrets of the task's namespace
-([example](examples/task-secure-broker.yaml)):
+([example](https://github.com/altikva/elpio/blob/main/examples/task-secure-broker.yaml)):
 
 ```yaml
 apiVersion: elpio.io/v1alpha1
@@ -272,9 +346,9 @@ docs/          architecture & guides
 
 ## License
 
-Elpio is released under the [Apache License 2.0](./LICENSE), SPDX `Apache-2.0`.
-See [LICENSE](./LICENSE) and [NOTICE](./NOTICE). The license does not grant rights to the
+Elpio is released under the [Apache License 2.0](https://github.com/altikva/elpio/blob/main/LICENSE), SPDX `Apache-2.0`.
+See [LICENSE](https://github.com/altikva/elpio/blob/main/LICENSE) and [NOTICE](https://github.com/altikva/elpio/blob/main/NOTICE). The license does not grant rights to the
 Elpio name or marks.
 
-Contributions are accepted under the [Contributor License Agreement](./CLA.md); see
-[CONTRIBUTING](./CONTRIBUTING.md).
+Contributions are accepted under the [Contributor License Agreement](https://github.com/altikva/elpio/blob/main/CLA.md); see
+[CONTRIBUTING](https://github.com/altikva/elpio/blob/main/CONTRIBUTING.md).

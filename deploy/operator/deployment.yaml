@@ -21,13 +21,16 @@ spec:
         - name: operator
           # The version of this checkout, never "latest": applying the manifests of
           # another version must change the Deployment, or the old operator stays.
-          image: ghcr.io/altikva/elpio:0.2.0
+          image: ghcr.io/altikva/elpio:0.3.0
           imagePullPolicy: IfNotPresent
           command: ["elpio", "operator"]
           env:
             # Serving engine: "knative" (default) or "keda".
             - name: ELPIO_ENGINE
               value: "knative"
+            # With "keda", when the HTTP add-on is not in the namespace "keda":
+            # - name: ELPIO_KEDA_HTTP_SCALER
+            #   value: "keda-add-ons-http-external-scaler.<namespace>:9090"
           resources:
             requests:
               cpu: "50m"

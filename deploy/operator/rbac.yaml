@@ -64,8 +64,12 @@ rules:
     resources: ["triggerauthentications"]
     verbs: ["get", "create", "patch"]
   - apiGroups: ["http.keda.sh"]
+    resources: ["interceptorroutes"]
+    verbs: ["get", "list", "create", "patch", "delete"]
+  # What Elpio 0.2.0 made in its place: taken over, then deleted
+  - apiGroups: ["http.keda.sh"]
     resources: ["httpscaledobjects"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "list", "patch", "delete"]
   # External Secrets Operator: sync secret env from an external store
   - apiGroups: ["external-secrets.io"]
     resources: ["externalsecrets"]

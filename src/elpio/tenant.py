@@ -16,6 +16,7 @@ the serving engines, so it is unit-testable without a cluster. The reconciler in
 
 from __future__ import annotations
 
+from base64 import b64encode
 from typing import Any, Dict, List, Optional
 
 from elpio.models.tenant import TenantSpec
@@ -152,7 +153,8 @@ def _secrets(
                 "apiVersion": "v1",
                 "kind": "Secret",
                 "metadata": meta,
-                "stringData": s.data,
+                # Not stringData: a key removed from the spec would stay in the Secret.
+                "data": {k: b64encode(v.encode()).decode() for k, v in s.data.items()},
             }
         )
     return out

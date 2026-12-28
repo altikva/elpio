@@ -15,7 +15,7 @@ traffic splitting and request buffering during cold start out of the box.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.engines.base import (
     ServingEngine,
@@ -43,6 +43,10 @@ def _traffic_target(t: TrafficTarget) -> Dict[str, Any]:
 
 class KnativeEngine(ServingEngine):
     name = "knative"
+    replaceable = (
+        ("serving.knative.dev/v1beta1", "DomainMapping"),
+        ("cert-manager.io/v1", "Certificate"),
+    )
 
     def render(
         self,
@@ -168,3 +172,12 @@ class KnativeEngine(ServingEngine):
         # The authoritative URL comes from the KnativeService status; this is a
         # cluster-local fallback for status before the route is provisioned.
         return f"http://{name}.{namespace}.svc.cluster.local"
+
+    def domain_refs(self, spec: ElpioServiceSpec) -> List[Tuple[str, str, str]]:
+        host = spec.ingress.host
+        if not host:
+            return []
+        refs = [("serving.knative.dev/v1beta1", "DomainMapping", host)]
+        if spec.ingress.tls:
+            refs.append(("cert-manager.io/v1", "Certificate", host))
+        return refs

@@ -42,3 +42,15 @@ section 4 of the agreement).
 
 New Python files start with the Altikva header block; `task headers` applies
 it.
+
+## Change the version
+
+A release pull request changes the version in `pyproject.toml`, `src/elpio/version.py`,
+`deploy/helm/elpio/Chart.yaml` (`version` and `appVersion`) and the image of
+`deploy/operator/deployment.yaml`. Then run `uv lock`: the lock holds the version too, and the
+checks and the release refuse a lock that does not match.
+
+Before the tag, run the `upgrade-keda` workflow by hand on the exact commit that will get it, that is
+on `main` once the release pull request is merged. Both versions of the HTTP add-on must pass. Put the
+link of the run in the request for the tag. If a later commit changes `src/elpio/` or the Helm chart,
+run it again. On a pull request, it only starts for some of the files that can break an upgrade.
