@@ -57,6 +57,10 @@ All notable changes to Elpio are documented here. Format loosely follows
   a word in its status. The spec now decides on the fields that Elpio writes.
 - `ElpioTenant`: a key removed from `secrets` stayed in the `Secret`. It is now removed. One that was
   removed before the upgrade stays: delete it from the `Secret` yourself.
+- `ElpioService` on the KEDA engine: a change of `scaling.metric` from a request metric to `cpu` was
+  refused at each try, without a word in the status. The operator now removes the previous
+  autoscaler, waits until it is gone, then applies the next one, both ways. The pods stay. The
+  address that clients use changes: see "Changing the metric of a service" in the README first.
 - An object with the labels of Elpio that another controller made is no longer taken for one of
   ours: it is reported with `NameTaken`.
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
@@ -66,9 +70,8 @@ All notable changes to Elpio are documented here. Format loosely follows
   writes the pull policy: `Always` for `latest` or no version, `IfNotPresent` for a version
   or a digest. The upgrade corrects the dispatchers that 0.2.0 created.
 - `ElpioService`: a changed or removed `ingress.host` left the old `DomainMapping` and its
-  `Certificate`, and the old domain kept answering. On the KEDA engine, a change of
-  `scaling.metric` between `cpu` and a request metric left two autoscalers on one service.
-  What an earlier spec left behind is removed, also when the upgraded operator starts. The old
+  `Certificate`, and the old domain kept answering. What an
+  earlier spec left behind is removed, also when the upgraded operator starts. The old
   `Certificate` goes just before the new one is applied: both write to the same Secret, and
   cert-manager issues nothing while the two exist. When a `Certificate` that the service did
   not make uses that Secret, it is left alone and `DomainReady` names it (`SecretInUse`).

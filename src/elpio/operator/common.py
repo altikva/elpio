@@ -16,6 +16,7 @@ per-CRD handlers only carry their own status/condition logic.
 
 from __future__ import annotations
 
+import time
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
@@ -28,6 +29,8 @@ from elpio.status import condition, merge_conditions, now_rfc3339
 
 # Reason of a resource whose objects cannot be made under their name.
 NAME_TAKEN = "NameTaken"
+# How long a pass waits for the previous autoscaler to go, before the next pass does.
+LEAVING_SECONDS = 20.0
 # Whether the objects of the last spec are in the cluster. Ready is about what runs.
 SPEC_APPLIED = "SpecApplied"
 
@@ -199,6 +202,83 @@ def release_secret(
             _delete_stale(api_version, kind, name, namespace, logger)
 
 
+class AutoscalerLeaving(Exception):
+    """The previous autoscaler of a service takes its time to go."""
+
+
+def _is_leaving(live: Dict[str, Any], kinds: Iterable[Tuple[str, str]]) -> bool:
+    """Whether an object is being deleted, or is about to be with the one that made it."""
+    meta = live["metadata"]
+    if meta.get("deletionTimestamp"):
+        return True
+    for ref in meta.get("ownerReferences") or []:
+        if not ref.get("controller") or (ref.get("apiVersion"), ref.get("kind")) not in kinds:
+            continue
+        maker = {
+            "apiVersion": ref["apiVersion"],
+            "kind": ref["kind"],
+            "metadata": {"name": ref["name"], "namespace": meta.get("namespace")},
+        }
+        with _refusals_of(ref["kind"], ref["name"]):
+            found = (read_object(maker) or {}).get("metadata") or {}
+        return found.get("uid") != ref["uid"] or bool(found.get("deletionTimestamp"))
+    return False
+
+
+def change_autoscaler(
+    kinds: Iterable[Tuple[str, str]],
+    objects: Iterable[Dict[str, Any]],
+    namespace: str,
+    label_selector: str,
+    uid: str,
+    logger: Any,
+) -> None:
+    """Before ``objects`` are applied, remove the autoscaler of the other kind and wait.
+
+    Only one that the resource ``uid`` made is deleted, and only when nothing else keeps
+    the objects from being applied. The pods stay: nothing scales them in between.
+    """
+    objects, kinds = list(objects), tuple(kinds)
+    if not kinds:
+        return
+    wanted = {(obj["apiVersion"], obj["kind"], obj["metadata"]["name"]) for obj in objects}
+    names = {name for api_version, kind, name in wanted if (api_version, kind) in kinds}
+    stale = [
+        (api_version, kind, live["metadata"])
+        for api_version, kind in kinds
+        for live in _made_by(api_version, kind, namespace, label_selector, uid)
+        if (api_version, kind, live["metadata"]["name"]) not in wanted
+    ]
+    if stale:
+        going = {meta.get("uid") for _, _, meta in stale}
+        for obj in objects:
+            with _refusals_of(obj["kind"], obj["metadata"]["name"]):
+                live = read_object(obj)
+            if not live or _belongs(live, obj) or owner_uids(live) & going:
+                continue
+            if not _is_leaving(live, kinds):
+                raise NameTaken(obj)
+    for api_version, kind, meta in stale:
+        _delete_stale(api_version, kind, meta["name"], namespace, logger)
+
+    deadline = time.monotonic() + LEAVING_SECONDS
+    for api_version, kind in kinds:
+        for name in names | {meta["name"] for _, _, meta in stale}:
+            obj = {
+                "apiVersion": api_version,
+                "kind": kind,
+                "metadata": {"name": name, "namespace": namespace},
+            }
+            while True:
+                with _refusals_of(kind, name):
+                    live = read_object(obj)
+                if not live or not _is_leaving(live, kinds):
+                    break
+                if time.monotonic() >= deadline:
+                    raise AutoscalerLeaving(f"{kind} {name}")
+                time.sleep(1)
+
+
 def remove_stale(
     kinds: Iterable[Tuple[str, str]],
     objects: Iterable[Dict[str, Any]],
@@ -243,15 +323,36 @@ def show_applied(patch: Any, status: Any) -> None:
     show_spec(patch, status, True, "Applied", "the objects of the spec are applied")
 
 
-def show_not_applied(exc: ApplyFailed, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:
+def _warn_once(status: Any, body: Any, reason: str, message: str) -> None:
+    shown = [c for c in status.get("conditions") or [] if c.get("type") == SPEC_APPLIED]
+    if not shown or shown[0].get("message") != message:
+        kopf.warn(body, reason=reason, message=message)
+
+
+def show_leaving(
+    exc: AutoscalerLeaving, status: Any, patch: Any, body: Any
+) -> kopf.TemporaryError:
+    """Show that a service waits for its next autoscaler, and give the error that tries again."""
+    message = (
+        f"the service has no autoscaler for now: the previous one is not gone yet ({exc}). Its "
+        "number of pods does not follow the load. The operator tries again every 10 seconds"
+    )
+    _warn_once(status, body, "AutoscalerLeaving", message)
+    show_spec(patch, status, False, "AutoscalerLeaving", message)
+    return kopf.TemporaryError(message, delay=10)
+
+
+def show_not_applied(
+    exc: ApplyFailed, status: Any, patch: Any, body: Any, more: str = ""
+) -> kopf.TemporaryError:
     """Show on the resource what was refused, and give the error that tries again.
 
     ``Ready`` is left as it is: what an earlier spec made goes on.
     """
-    message = f"{exc}. The rest of the spec is not applied, and this is tried again every minute"
-    shown = [c for c in status.get("conditions") or [] if c.get("type") == SPEC_APPLIED]
-    if not shown or shown[0].get("message") != message:
-        kopf.warn(body, reason="ApplyFailed", message=message)
+    message = (
+        f"{exc}. {more}The rest of the spec is not applied, and this is tried again every minute"
+    )
+    _warn_once(status, body, "ApplyFailed", message)
     show_spec(patch, status, False, "ApplyFailed", message)
     return kopf.TemporaryError(message, delay=60)
 

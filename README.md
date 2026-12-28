@@ -111,6 +111,35 @@ Secret by default when the domain, `ingress.tls` or the service is removed. Once
 kubectl delete secret <service>-tls -n <namespace>
 ```
 
+### Changing the metric of a service (KEDA engine)
+
+**Between a request metric (`concurrency`, `rps`) and `cpu`, clients have to change address.** With a
+request metric they go through the interceptor of the HTTP add-on, which wakes a service at zero.
+With `cpu` the interceptor no longer knows the service and answers with an error: clients call the
+service itself, which keeps one pod at least.
+
+| `scaling.metric` | Address for clients in the cluster |
+|------------------|------------------------------------|
+| `concurrency`, `rps` | the interceptor, `keda-add-ons-http-interceptor-proxy.keda:8080`, with the header `Host: <ingress.host>`, or `Host: <service>.<namespace>` without one |
+| `cpu` | `<service>.<namespace>:<port>` |
+
+To go to `cpu` without an interruption:
+
+1. Set `scaling.minScale` to 1 or more, and `resources.requests.cpu`: KEDA refuses a `cpu` metric
+   without it. Wait until a pod is ready.
+2. Move the clients to the address of the service.
+3. Set `scaling.metric` to `cpu`.
+
+To go back:
+
+1. Keep `scaling.minScale` at 1 or more, and set the request metric.
+2. Wait until `SpecApplied` is `True` and the service is `Ready`, then move the clients to the
+   interceptor.
+3. Set `scaling.minScale` to 0 if the service can rest.
+
+One autoscaler has to be gone before the next is made. In between the pods stay, and their number
+does not follow the load. If this lasts, `SpecApplied` says so with the reason `AutoscalerLeaving`.
+
 ## Versions
 
 Elpio drives tools that you install in the cluster. These are the versions its checks ran with;

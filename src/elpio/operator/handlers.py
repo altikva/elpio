@@ -38,8 +38,10 @@ from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
 from elpio.operator.common import (
     NAME_TAKEN,
+    AutoscalerLeaving,
     NameTaken,
     apply_all,
+    change_autoscaler,
     child_ready,
     owner_reference,
     owner_uids,
@@ -49,6 +51,7 @@ from elpio.operator.common import (
     release_secret,
     remove_stale,
     show_applied,
+    show_leaving,
     show_not_applied,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
@@ -140,6 +143,24 @@ def _readiness_conditions(
     return merge_conditions(existing, [update, domain] if domain else [update], now_rfc3339())
 
 
+def _without_autoscaler(
+    exc: ApplyFailed, engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str
+) -> str:
+    """What a refused autoscaler means for the service, and the usual cause with ``cpu``."""
+    refused = [(version, kind) for version, kind in engine.autoscalers if kind == exc.kind]
+    if not refused:
+        return ""
+    said = ""
+    if not get_object(*refused[0], name, namespace):
+        said = "The service has no autoscaler: its number of pods does not follow the load. "
+    resources = spec.resources
+    # Kubernetes takes a limit for the request that is not written.
+    asked = resources and (resources.requests, resources.limits) or ()
+    if spec.scaling.metric == "cpu" and not any(units and units.cpu for units in asked):
+        said += "The cpu metric needs resources.requests.cpu. "
+    return said
+
+
 def _shown_domain(status) -> Optional[Dict[str, Any]]:
     """The ``DomainReady`` condition of a status, without its timestamp."""
     for cond in status.get("conditions") or []:
@@ -172,6 +193,7 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
             "uid": meta["uid"],
             "logger": logger,
         }
+        change_autoscaler(engine.autoscalers, objects, **mine)
         apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
         remove_stale(engine.replaceable, objects, **mine)
 
@@ -188,7 +210,11 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         show_applied(patch, status)
     except ApplyFailed as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
-        raise show_not_applied(exc, status, patch, body) from exc
+        more = _without_autoscaler(exc, engine, parsed, name, namespace)
+        raise show_not_applied(exc, status, patch, body, more) from exc
+    except AutoscalerLeaving as exc:
+        metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
+        raise show_leaving(exc, status, patch, body) from exc
     except NameTaken as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
         raise refuse(exc, status, patch, body) from exc

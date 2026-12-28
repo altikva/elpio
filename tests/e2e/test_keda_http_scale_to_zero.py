@@ -29,6 +29,7 @@ other kind must leave, and the service must answer.
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -126,27 +127,66 @@ def _tell(what: str) -> None:
         print(f"::error::{what}: {key}: {json.dumps(value)[:3500]}")
 
 
-def _scale_on(metric: str, trigger: str, *, http: bool) -> None:
-    # KEDA refuses a cpu trigger on a container that requests no cpu.
-    spec = {"scaling": {"metric": metric, "target": 80}, "resources": {"requests": {"cpu": "50m"}}}
+class _Pods(threading.Thread):
+    """The fewest ready pods seen while a change goes on."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.over = threading.Event()
+        self.counts = []
+
+    def run(self):
+        while not self.over.is_set():
+            path = "jsonpath={.spec.replicas} {.status.readyReplicas}"
+            out = _kubectl("get", "deploy", NAME, "-n", NS, "-o", path, check=False).split()
+            self.counts.append(min(map(int, out)) if len(out) == 2 else 0)
+            self.over.wait(0.5)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.over.set()
+        self.join()
+
+
+def _patch(spec: dict) -> None:
     _kubectl("patch", "elpioservice", NAME, "-n", NS, "--type=merge", "-p", json.dumps({"spec": spec}))
 
+
+def _applied() -> bool:
+    [live] = _items("elpioservice")
+    status = live.get("status") or {}
+    shown = {c["type"]: c["status"] for c in status.get("conditions") or []}
+    current = status.get("observedGeneration") == live["metadata"]["generation"]
+    return current and shown.get("SpecApplied") == "True"
+
+
+def _scale_on(metric: str, trigger: str, *, http: bool) -> None:
     def settled():
         found = _autoscalers()
         return (
             found["http"] == ([NAME] if http else [])
             and found["triggers"] == [trigger]
             and len(found["hpa"]) == 1
+            and _applied()
         )
 
-    try:
-        _wait(settled, timeout=90, interval=3, what=f"one autoscaler, on {metric}")
-        # The add-on could make its own again a moment later.
-        time.sleep(20)
-        assert settled(), f"more than the {metric} autoscaler: {_autoscalers()}"
-    except AssertionError:
-        _tell(f"metric {metric}")
-        raise
+    started = time.time()
+    with _Pods() as pods:
+        _patch({"scaling": {"metric": metric, "target": 80}})
+        try:
+            _wait(settled, timeout=120, interval=1, what=f"one autoscaler, on {metric}")
+            took = time.time() - started
+            # The add-on could make its own again a moment later.
+            time.sleep(20)
+            assert settled(), f"more than the {metric} autoscaler: {_autoscalers()}"
+        except AssertionError:
+            _tell(f"metric {metric}")
+            raise
+    assert min(pods.counts) >= 2, f"fewer pods during the change to {metric}: {pods.counts}"
+    print(f"::notice::to {metric} in {took:.0f} s, pods seen: {sorted(set(pods.counts))}")
 
 
 @pytest.fixture(scope="module")
@@ -176,12 +216,21 @@ def test_request_wakes_then_scales_back_to_zero(deployed):
     assert _wait(lambda: _replicas() == 0, timeout=420, what="scale back to zero")
 
 
-def test_changing_the_metric_leaves_one_autoscaler(deployed):
-    _scale_on("cpu", "cpu", http=False)
-    # A cpu trigger holds one replica at least, and nothing has to wake it.
-    _wait(lambda: _replicas() >= 1, timeout=90, what="a replica without a request")
-    _kubectl("rollout", "status", f"deploy/{NAME}", "-n", NS, "--timeout=90s")
-    assert "Hello" in _curl(f"http://{NAME}.{NS}:8080/")
+def test_changing_the_metric_keeps_the_pods_and_one_autoscaler(deployed, capsys):
+    # The order of the README. Two pods, to see one go.
+    _patch({"scaling": {"minScale": 2}, "resources": {"requests": {"cpu": "50m"}}})
+    _wait(_applied, timeout=60, interval=1, what="the new minimum")
+    _wait(lambda: _replicas() == 2, timeout=120, what="two pods without a request")
+    _kubectl("rollout", "status", f"deploy/{NAME}", "-n", NS, "--timeout=120s")
+    direct = f"http://{NAME}.{NS}:8080/"
+    assert "Hello" in _curl(direct)
 
-    _scale_on("rps", "external-push", http=True)
+    with capsys.disabled():
+        _scale_on("cpu", "cpu", http=False)
+    assert "Hello" in _curl(direct)
+    # The address of before no longer answers for the service.
+    _wait(lambda: "Hello" not in _curl_through_interceptor(), timeout=60, what="the cut")
+
+    with capsys.disabled():
+        _scale_on("rps", "external-push", http=True)
     assert "Hello" in _curl_through_interceptor()

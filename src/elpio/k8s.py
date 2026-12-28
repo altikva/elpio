@@ -241,6 +241,7 @@ class ApplyFailed(Exception):
         self.fields = list(dict.fromkeys(named))
         held = (re.match(r'conflict with "([^"]+)"', c.get("message") or "") for c in causes)
         self.managers = sorted({found.group(1) for found in held if found})
+        self.kind = obj["kind"]
         meta = obj["metadata"]
         message = f"{obj['kind']} {meta['name']}: {self.reason}"
         if self.fields:

@@ -43,6 +43,8 @@ class KedaEngine(ServingEngine):
         ("http.keda.sh/v1alpha1", "HTTPScaledObject"),
         ("keda.sh/v1alpha1", "ScaledObject"),
     )
+    # The HTTP add-on makes a ScaledObject of its own, with the name of the service.
+    autoscalers = replaceable
 
     def render(
         self,
