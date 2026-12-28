@@ -142,8 +142,12 @@ To go back:
 3. Once `SpecApplied` is `True` and the service is `Ready`, move the clients to the interceptor.
 4. Lower `scaling.minScale` again, to 0 if the service can rest.
 
-One autoscaler has to be gone before the next is made. In between the pods stay, and their number
-does not follow the load. If this lasts, `SpecApplied` says so with the reason `AutoscalerLeaving`.
+To go to `cpu`, the operator takes over the `ScaledObject` that the HTTP add-on made, then deletes the
+`HTTPScaledObject`: removing both would put the service back to its first number of pods, often zero. To
+go back, it deletes its own `ScaledObject` and the add-on makes the next. If a step lasts,
+`SpecApplied` has the reason `AutoscalerLeaving`, and its message says whether the previous
+autoscaler still works. This change relies on how the HTTP add-on lets go of its `ScaledObject`: it
+was tried with version 0.16.0 only.
 
 ## Versions
 

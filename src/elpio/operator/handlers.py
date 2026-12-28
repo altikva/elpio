@@ -36,12 +36,11 @@ from elpio.engines.base import ServingEngine, get_engine
 from elpio.k8s import ApplyFailed, get_object, list_objects, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
+from elpio.operator.autoscalers import AutoscalerLeaving, change_autoscaler, show_leaving
 from elpio.operator.common import (
     NAME_TAKEN,
-    AutoscalerLeaving,
     NameTaken,
     apply_all,
-    change_autoscaler,
     child_ready,
     owner_reference,
     owner_uids,
@@ -51,7 +50,6 @@ from elpio.operator.common import (
     release_secret,
     remove_stale,
     show_applied,
-    show_leaving,
     show_not_applied,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
@@ -150,20 +148,25 @@ def _without_autoscaler(
     refused = [(version, kind) for version, kind in engine.autoscalers if kind == exc.kind]
     if not refused:
         return ""
-    said = ""
+    said, cpu = "", spec.scaling.metric == "cpu"
     api_version, kind = refused[0]
     wanted = {"name": name, "namespace": namespace}
     try:
-        gone = not read_object({"apiVersion": api_version, "kind": kind, "metadata": wanted})
+        live = read_object({"apiVersion": api_version, "kind": kind, "metadata": wanted})
+        if not live:
+            said = "The service has no autoscaler: its number of pods does not follow the load. "
+        elif cpu and all(t.get("type") != "cpu" for t in live["spec"]["triggers"]):
+            said = (
+                "Its autoscaler still has the previous metric, which no longer counts: the number "
+                "of pods does not follow the load. "
+            )
     except Exception:
         # Not known: say nothing about it.
-        gone = False
-    if gone:
-        said = "The service has no autoscaler: its number of pods does not follow the load. "
+        said = ""
     resources = spec.resources
     # Kubernetes takes a limit for the request that is not written.
     asked = resources and (resources.requests, resources.limits) or ()
-    if spec.scaling.metric == "cpu" and not any(units and units.cpu for units in asked):
+    if cpu and not any(units and units.cpu for units in asked):
         said += "The cpu metric needs resources.requests.cpu. "
     return said
 

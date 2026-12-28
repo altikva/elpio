@@ -58,8 +58,9 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioTenant`: a key removed from `secrets` stayed in the `Secret`. It is now removed. One that was
   removed before the upgrade stays: delete it from the `Secret` yourself.
 - `ElpioService` on the KEDA engine: a change of `scaling.metric` from a request metric to `cpu` was
-  refused at each try, without a word in the status. The operator now removes the previous
-  autoscaler, waits until it is gone, then applies the next one, both ways. The pods stay. The
+  refused at each try, without a word in the status. To go to `cpu`, the operator now
+  takes over the autoscaler that the HTTP add-on made. To go back, it removes its own, waits until
+  it is gone, then applies the next one. The pods stay. Tried with the HTTP add-on 0.16.0 only. The
   address that clients use changes: see "Changing the metric of a service" in the README first.
 - An object with the labels of Elpio that another controller made is no longer taken for one of
   ours: it is reported with `NameTaken`.

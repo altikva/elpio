@@ -27,7 +27,14 @@ from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
 from elpio import k8s
-from elpio.operator import common, function_handlers, handlers, task_handlers, tenant_handlers
+from elpio.operator import (
+    autoscalers,
+    common,
+    function_handlers,
+    handlers,
+    task_handlers,
+    tenant_handlers,
+)
 
 LOG = logging.getLogger("test")
 NOW = "2026-01-02T03:04:05Z"
@@ -545,22 +552,6 @@ def test_service_reconcile_removes_the_domain_of_an_earlier_spec(
     assert sorted(cluster.deleted) == sorted(deleted)
 
 
-@pytest.mark.parametrize(
-    "metric, left, kept",
-    [("cpu", "HTTPScaledObject", "ScaledObject"), ("rps", "ScaledObject", "HTTPScaledObject")],
-)
-def test_service_reconcile_leaves_one_autoscaler(monkeypatch, cluster, events, metric, left, kept):
-    monkeypatch.setenv("ELPIO_ENGINE", "keda")
-    versions = {"HTTPScaledObject": "http.keda.sh/v1alpha1", "ScaledObject": "keda.sh/v1alpha1"}
-    for kind, api_version in versions.items():
-        _seed_left(cluster, api_version, kind, "hello")
-
-    _reconcile_service(kopf.Patch(), spec={**SERVICE_SPEC, "scaling": {"metric": metric}})
-
-    assert (versions[left], left, "hello") not in cluster.objects
-    assert (versions[kept], kept, "hello") in cluster.objects
-
-
 HTTP = ("http.keda.sh/v1alpha1", "HTTPScaledObject", "hello")
 SCALED = ("keda.sh/v1alpha1", "ScaledObject", "hello")
 CPU_SPEC = {
@@ -568,90 +559,197 @@ CPU_SPEC = {
 }
 
 
-def _seed_http_autoscaler(cluster, uid=META["uid"], http_uid="uid-http"):
-    """The object of a request metric, and the one that the HTTP add-on makes from it."""
-    http = _left(name="hello", uid=uid)
-    http["metadata"]["uid"] = http_uid
-    cluster.objects[HTTP] = http
-    owner = {"apiVersion": HTTP[0], "kind": HTTP[1], "name": "hello", "uid": http_uid,
-             "controller": True}
-    labels = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/service": "hello"}
-    cluster.objects[SCALED] = {"metadata": {
-        "name": "hello", "namespace": "demo", "labels": labels, "ownerReferences": [owner]
-    }}
+def _merge(into, patch):
+    for key, value in patch.items():
+        if isinstance(value, dict):
+            _merge(into.setdefault(key, {}), value)
+        else:
+            into[key] = value
 
 
-def _clock(monkeypatch, on_sleep=lambda: None):
-    """A clock that only moves when the operator sleeps."""
-    now = [0.0]
+class _Keda:
+    """KEDA and its HTTP add-on, which act each time the operator sleeps."""
 
-    def sleep(seconds):
-        now[0] += seconds
-        on_sleep()
+    def __init__(self, monkeypatch, cluster):
+        self.cluster, self.now, self.pods, self.drops = cluster, 0.0, 2, []
+        self.steps, self.stop_after, self.stuck = [], None, False
+        monkeypatch.setenv("ELPIO_ENGINE", "keda")
+        monkeypatch.setattr(autoscalers.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(autoscalers.time, "sleep", self.sleep)
+        for verb in ("patch", "server_side_apply", "delete"):
+            monkeypatch.setattr(_FakeResource, verb, self._call(verb))
 
-    monkeypatch.setattr(common.time, "monotonic", lambda: now[0])
-    monkeypatch.setattr(common.time, "sleep", sleep)
-    return now
+    def _call(self, verb):
+        keda = self
 
+        def call(resource, body=None, name=None, **kwargs):
+            objects, kind = keda.cluster.objects, resource.key[1]
+            key = (*resource.key, name)
+            if verb == "delete":
+                keda.finalize(key)
+            elif verb == "patch":
+                _merge(objects[key], json.loads(json.dumps(body)))
+            else:
+                live = objects.setdefault(key, {})
+                _merge(live, json.loads(json.dumps(body)))
+                live["metadata"].setdefault("uid", f"uid-{kind}")
+            keda.step(f"{verb} {kind}")
 
-def test_service_waits_for_the_autoscaler_of_the_add_on_to_go(monkeypatch, cluster, events):
-    monkeypatch.setenv("ELPIO_ENGINE", "keda")
-    _seed_http_autoscaler(cluster)
-    left = [3]
+        return call
 
-    def pass_time():
-        # Nothing is applied while the other one is there.
-        assert not cluster.applied
-        left[0] -= 1
-        if not left[0]:
-            del cluster.objects[SCALED]
+    def step(self, what):
+        self.steps.append(what)
+        if what == self.stop_after:
+            self.stop_after = None
+            raise RuntimeError("the operator stops here")
 
-    now = _clock(monkeypatch, pass_time)
-    patch = kopf.Patch()
-    _reconcile_service(patch, spec=CPU_SPEC)
-    assert now[0] == 3
-    assert cluster.deleted == ["hello"]
-    assert [o["kind"] for o in cluster.applied] == ["Deployment", "Service", "ScaledObject"]
-    assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    def finalize(self, key):
+        live = self.cluster.objects.pop(key)
+        if key == SCALED and live["spec"]["advanced"]["restoreToOriginalReplicaCount"]:
+            self.pods = 0
+            self.drops.append("KEDA put the first number of pods back")
 
+    def sleep(self, seconds):
+        self.now += seconds
+        if not self.stuck:
+            self.act()
 
-def test_service_says_that_its_autoscaler_does_not_go(monkeypatch, cluster, events):
-    monkeypatch.setenv("ELPIO_ENGINE", "keda")
-    _seed_http_autoscaler(cluster)
-    _clock(monkeypatch)
-    status = {}
-    for _ in range(2):
+    def act(self):
+        objects = self.cluster.objects
+        http, scaled = objects.get(HTTP), objects.get(SCALED)
+        if http and http["metadata"]["annotations"][autoscalers.ORPHAN] == "true":
+            owners = [r for r in scaled["metadata"]["ownerReferences"] if r["kind"] != HTTP[1]]
+            scaled["metadata"]["ownerReferences"] = owners
+        elif http:
+            owner = {"apiVersion": HTTP[0], "kind": HTTP[1], "name": "hello",
+                     "uid": http["metadata"]["uid"], "controller": True}
+            meta = {"name": "hello", "namespace": "demo", "ownerReferences": [owner],
+                    "labels": http["metadata"]["labels"]}
+            _merge(objects.setdefault(SCALED, {}), {"metadata": meta, "spec": {
+                "advanced": {"restoreToOriginalReplicaCount": True},
+                "scaleTargetRef": {"name": "hello", "kind": "Deployment"},
+                "triggers": [{"type": "external-push"}],
+            }})
+        elif scaled and scaled["metadata"]["ownerReferences"][0:1]:
+            if scaled["metadata"]["ownerReferences"][0]["kind"] == HTTP[1]:
+                self.finalize(SCALED)
+
+    def scale_on(self, metric, status=None):
         patch = kopf.Patch()
+        spec = {**CPU_SPEC, "scaling": {"metric": metric}}
+        _reconcile_service(patch, status=status or {}, spec=spec)
+        self.act()
+        return patch
+
+    @property
+    def trigger(self):
+        [trigger] = self.cluster.objects[SCALED]["spec"]["triggers"]
+        return trigger["type"]
+
+
+@pytest.fixture
+def keda(monkeypatch, cluster, events):
+    made = _Keda(monkeypatch, cluster)
+    made.scale_on("rps")
+    assert made.trigger == "external-push"
+    made.steps.clear()
+    return made
+
+
+def _on_cpu(keda):
+    owner = keda.cluster.objects[SCALED]["metadata"]["ownerReferences"]
+    assert keda.trigger == "cpu"
+    assert HTTP not in keda.cluster.objects
+    assert [ref["kind"] for ref in owner] == ["ElpioService"]
+
+
+def test_service_takes_over_the_autoscaler_of_the_add_on(keda):
+    patch = keda.scale_on("cpu")
+    _on_cpu(keda)
+    assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    assert keda.steps[:3] == ["patch HTTPScaledObject", "patch ScaledObject", "delete HTTPScaledObject"]
+
+    keda.scale_on("rps")
+    assert keda.trigger == "external-push"
+    keda.scale_on("cpu")
+    _on_cpu(keda)
+    assert not keda.drops
+
+
+@pytest.mark.parametrize("then", ["cpu", "rps"])
+@pytest.mark.parametrize(
+    "stop",
+    [
+        "patch HTTPScaledObject",
+        "patch ScaledObject",
+        "delete HTTPScaledObject",
+        "server_side_apply Deployment",
+        "server_side_apply ScaledObject",
+    ],
+)
+@pytest.mark.parametrize("acted", [True, False])
+def test_a_change_of_autoscaler_goes_on_after_a_stop(keda, stop, then, acted):
+    keda.stop_after = stop
+    with pytest.raises(RuntimeError, match="stops here"):
+        keda.scale_on("cpu")
+    if acted:
+        keda.act()
+    keda.scale_on(then)
+    if then == "cpu":
+        _on_cpu(keda)
+    else:
+        assert keda.trigger == "external-push"
+        assert keda.cluster.objects[HTTP]["metadata"]["annotations"][autoscalers.ORPHAN] == "false"
+    assert not keda.drops
+
+
+def test_nothing_is_deleted_while_the_add_on_holds_the_autoscaler(keda, events):
+    events.clear()
+    keda.stuck, status = True, {}
+    for _ in range(2):
         with pytest.raises(kopf.TemporaryError) as failed:
-            _reconcile_service(patch, status=status, spec=CPU_SPEC)
+            keda.scale_on("cpu", status)
         assert failed.value.delay == 10
-        shown = _conditions(patch)["SpecApplied"]
-        assert (shown["status"], shown["reason"]) == ("False", "AutoscalerLeaving")
-        assert "no autoscaler for now" in shown["message"]
-        status = {**status, **patch.status}
-    assert not cluster.applied
+        status = {"conditions": [
+            {"type": "SpecApplied", "status": "False", "message": str(failed.value)}
+        ]}
+    assert "still scales the service" in str(failed.value)
+    assert "no autoscaler" not in str(failed.value)
+    assert {HTTP, SCALED} <= set(keda.cluster.objects)
+    assert set(keda.steps) == {"patch HTTPScaledObject"}
     assert [e["reason"] for e in events] == ["AutoscalerLeaving"]
 
-    del cluster.objects[SCALED]
-    patch = kopf.Patch()
-    _reconcile_service(patch, status=status, spec=CPU_SPEC)
-    assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    keda.stuck = False
+    keda.scale_on("cpu")
+    _on_cpu(keda)
+    assert not keda.drops
 
 
-def test_service_goes_back_to_a_request_metric(monkeypatch, cluster, events):
-    monkeypatch.setenv("ELPIO_ENGINE", "keda")
-    cluster.objects[SCALED] = _left(name="hello")
+def test_an_autoscaler_of_another_target_is_not_taken_over(keda):
+    target = {"name": "other", "kind": "Deployment"}
+    act = keda.act
 
-    def delete(api_version, kind, name, namespace):
-        # KEDA has a finalizer on it.
-        cluster.objects[(api_version, kind, name)]["metadata"]["deletionTimestamp"] = NOW
-        cluster.deleted.append(kind)
+    def act_on_another():
+        act()
+        keda.cluster.objects[SCALED]["spec"]["scaleTargetRef"] = target
 
-    monkeypatch.setattr(common, "delete_object", delete)
-    _clock(monkeypatch, lambda: cluster.objects.pop(SCALED, None))
-    _reconcile_service(kopf.Patch(), spec={**SERVICE_SPEC, "scaling": {"metric": "rps"}})
-    assert cluster.deleted == ["ScaledObject"]
-    assert cluster.applied[-1]["kind"] == "HTTPScaledObject"
+    keda.act = act_on_another
+    with pytest.raises(kopf.TemporaryError, match="ScaledObject hello already exists"):
+        keda.scale_on("cpu")
+    assert {HTTP, SCALED} <= set(keda.cluster.objects)
+
+
+def test_a_refused_metric_says_that_the_previous_one_no_longer_counts(monkeypatch, keda):
+    apply = _FakeResource.server_side_apply
+
+    def refuse_it(self, body, **kwargs):
+        if body["kind"] == "ScaledObject":
+            raise ApiException(status=403)
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_it)
+    with pytest.raises(kopf.TemporaryError, match="still has the previous metric"):
+        keda.scale_on("cpu")
 
 
 def test_service_keeps_its_autoscaler_when_the_next_name_is_taken(monkeypatch, cluster, events):
@@ -664,6 +762,19 @@ def test_service_keeps_its_autoscaler_when_the_next_name_is_taken(monkeypatch, c
         _reconcile_service(patch, spec={**SERVICE_SPEC, "scaling": {"metric": "rps"}})
     assert not cluster.deleted
     assert not cluster.applied
+
+
+def _seed_http_autoscaler(cluster, uid):
+    """The object of a request metric, and the one that the HTTP add-on makes from it."""
+    http = _left(name="hello", uid=uid)
+    http["metadata"]["uid"] = "uid-http"
+    cluster.objects[HTTP] = http
+    owner = {"apiVersion": HTTP[0], "kind": HTTP[1], "name": "hello", "uid": "uid-http",
+             "controller": True}
+    labels = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/service": "hello"}
+    cluster.objects[SCALED] = {"metadata": {
+        "name": "hello", "namespace": "demo", "labels": labels, "ownerReferences": [owner]
+    }}
 
 
 def test_service_does_not_touch_the_http_autoscaler_of_someone_else(monkeypatch, cluster, events):

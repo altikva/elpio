@@ -37,6 +37,11 @@ from elpio.models.service import ElpioServiceSpec
 _HTTP_METRICS = ("concurrency", "rps")
 
 
+# On an HTTPScaledObject, "true" makes the HTTP add-on let go of the ScaledObject it made.
+# Deleted, that one would put the Deployment back to its first number of pods, often zero.
+ORPHAN = "httpscaledobject.keda.sh/orphan-scaledobject"
+
+
 class KedaEngine(ServingEngine):
     name = "keda"
     replaceable = (
@@ -139,7 +144,13 @@ class KedaEngine(ServingEngine):
         return {
             "apiVersion": "http.keda.sh/v1alpha1",
             "kind": "HTTPScaledObject",
-            "metadata": {"name": name, "namespace": namespace, "labels": labels},
+            "metadata": {
+                "name": name,
+                "namespace": namespace,
+                "labels": labels,
+                # Written out: a change to the cpu metric given up halfway left "true".
+                "annotations": {ORPHAN: "false"},
+            },
             "spec": {
                 "hosts": [host],
                 "scaleTargetRef": {
@@ -165,6 +176,8 @@ class KedaEngine(ServingEngine):
                 # A cpu/memory trigger cannot scale to zero; KEDA rejects min 0.
                 "minReplicaCount": max(spec.scaling.minScale, 1),
                 "maxReplicaCount": spec.scaling.maxScale or 10,
+                # Written out: this can be the object that the HTTP add-on made.
+                "advanced": {"restoreToOriginalReplicaCount": False},
                 "triggers": [
                     {
                         "type": "cpu",

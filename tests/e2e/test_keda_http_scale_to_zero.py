@@ -133,13 +133,21 @@ class _Pods(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True)
         self.over = threading.Event()
-        self.counts = []
+        self.counts, self.failed = [], 0
 
     def run(self):
         while not self.over.is_set():
             path = "jsonpath={.spec.replicas} {.status.readyReplicas}"
-            out = _kubectl("get", "deploy", NAME, "-n", NS, "-o", path, check=False).split()
-            self.counts.append(min(map(int, out)) if len(out) == 2 else 0)
+            command = ["kubectl", "get", "deploy", NAME, "-n", NS, "-o", path]
+            got = subprocess.run(command, capture_output=True, text=True)
+            # A read that fails says nothing about the pods. No ready pod is an empty field.
+            if got.returncode == 0:
+                counts = got.stdout.split()
+                self.counts.append(min(map(int, counts)) if len(counts) == 2 else 0)
+            elif "NotFound" in got.stderr:
+                self.counts.append(0)
+            else:
+                self.failed += 1
             self.over.wait(0.5)
 
     def __enter__(self):
@@ -185,6 +193,7 @@ def _scale_on(metric: str, trigger: str, *, http: bool) -> None:
         except AssertionError:
             _tell(f"metric {metric}")
             raise
+    assert len(pods.counts) > 10 * pods.failed, f"too many failed reads: {pods.failed}"
     assert min(pods.counts) >= 2, f"fewer pods during the change to {metric}: {pods.counts}"
     print(f"::notice::to {metric} in {took:.0f} s, pods seen: {sorted(set(pods.counts))}")
 

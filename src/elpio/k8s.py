@@ -201,7 +201,11 @@ def merge_object(
     dyn = dyn or client()
     api = dyn.resources.get(api_version=api_version, kind=kind)
     return api.patch(
-        body=body, name=name, namespace=namespace, content_type="application/merge-patch+json"
+        body=body,
+        name=name,
+        namespace=namespace,
+        content_type="application/merge-patch+json",
+        field_manager="elpio",
     )
 
 
