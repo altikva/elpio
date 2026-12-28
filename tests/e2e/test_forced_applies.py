@@ -226,34 +226,50 @@ def test_a_quota_changed_by_hand_goes_back_to_the_spec():
         _kubectl("delete", *target, "--wait=false", check=False)
 
 
-@pytest.mark.parametrize("form", ["stringData", "data"])
-def test_what_a_forced_apply_does_to_a_secret(web, tell, form):
-    """How a Secret has to be written for the spec to decide on its keys."""
-    values = {"a": "MQ==", "b": "Mg=="} if form == "data" else {"a": "1", "b": "2"}
-    name = f"probe-{form.lower()}"
-    target = ("secret", name, "-n", NS)
+def test_the_keys_of_a_tenant_secret_follow_the_spec():
+    target = ("elpiotenant", "forced-secret")
+    secret = ("secret", "registry", "-n", "forced-secret")
 
-    def write(keys):
-        secret = {
-            "apiVersion": "v1",
-            "kind": "Secret",
-            "metadata": {"name": name, "namespace": NS},
-            form: {key: values[key] for key in keys},
-        }
+    def write(**data):
+        spec = {"secrets": [{"name": "registry", "data": data}]}
+        tenant = {**TENANT, "metadata": {"name": "forced-secret"}, "spec": spec}
+        _kubectl("apply", "-f", "-", stdin=json.dumps(tenant))
+
+    write(a="1", b="2")
+    try:
+        _wait(lambda: _condition(_get(*target), "SpecApplied") == "True", "the tenant")
+        _pass(*target)
+        before = _get(*secret)
+        assert before["data"] == {"a": "MQ==", "b": "Mg=="}
+        _pass(*target)
+        assert _get(*secret)["metadata"]["resourceVersion"] == before["metadata"]["resourceVersion"]
+
+        change = json.dumps({"data": {"a": "OQ=="}})
+        _kubectl("patch", *secret, "--type=merge", "--field-manager=by-hand", "-p", change)
+        _pass(*target)
+        assert _get(*secret)["data"] == {"a": "MQ==", "b": "Mg=="}
+
+        write(a="1")
+        _pass(*target)
+        assert _get(*secret)["data"] == {"a": "MQ=="}
+    finally:
+        _kubectl("delete", *target, "--wait=false", check=False)
+
+
+def test_a_secret_of_an_earlier_version_follows_the_spec_too(web):
+    """Up to 0.2.0 the keys were written through stringData."""
+    target = ("secret", "earlier", "-n", NS)
+
+    def write(**keys):
+        meta = {"name": "earlier", "namespace": NS}
+        secret = {"apiVersion": "v1", "kind": "Secret", "metadata": meta, **keys}
         _kubectl(
-            "apply", "--server-side", "--force-conflicts", "--field-manager=probe",
+            "apply", "--server-side", "--force-conflicts", "--field-manager=elpio",
             "-f", "-", stdin=json.dumps(secret),
         )
-        return _get(*target)
+        return _get(*target)["data"]
 
-    first = write("ab")
-    again = write("ab")
-    quiet = again["metadata"]["resourceVersion"] == first["metadata"]["resourceVersion"]
-    change = json.dumps({"data": {"a": "OQ=="}})
-    _kubectl("patch", *target, "--type=merge", "--field-manager=by-hand", "-p", change)
-    restored = write("ab")["data"]["a"] == "MQ=="
-    removed = "b" not in write("a")["data"]
-    found = {"changed key restored": restored, "removed key gone": removed, "quiet": quiet}
-    tell(f"secret written with {form}", json.dumps(found))
-    if form == "data":
-        assert all(found.values()), found
+    both = {"a": "MQ==", "b": "Mg=="}
+    assert write(stringData={"a": "1", "b": "2"}) == both
+    assert write(data=both) == both
+    assert write(data={"a": "MQ=="}) == {"a": "MQ=="}

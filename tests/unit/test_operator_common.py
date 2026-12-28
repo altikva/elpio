@@ -122,7 +122,7 @@ def test_the_objects_of_the_spec_are_forced(monkeypatch):
     )
     for kind in ("ConfigMap", "Secret"):
         common.apply_owned({"kind": kind, "metadata": {"name": "a"}})
-    assert forced == {"ConfigMap": True, "Secret": False}
+    assert forced == {"ConfigMap": True, "Secret": True}
 
 
 def _with_conditions(conditions):

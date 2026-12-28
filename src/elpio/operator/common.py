@@ -117,9 +117,8 @@ def _keep_replicas(obj: Dict[str, Any], live: Optional[Dict[str, Any]]) -> Dict[
 
 
 def _apply(obj: Dict[str, Any], live: Optional[Dict[str, Any]]) -> None:
-    # The spec decides, whoever changed the object since. A Secret is written through
-    # stringData, whose fields Kubernetes does not follow as the others.
-    apply_object(_keep_replicas(obj, live), force=obj["kind"] != "Secret")
+    # The spec decides, whoever changed the object since.
+    apply_object(_keep_replicas(obj, live), force=True)
 
 
 def apply_owned(obj: Dict[str, Any]) -> None:

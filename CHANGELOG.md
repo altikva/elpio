@@ -18,7 +18,7 @@ All notable changes to Elpio are documented here. Format loosely follows
   applied anymore. Before the upgrade, list who else wrote on these objects:
 
   ```bash
-  kubectl get deployments,services,ingresses,networkpolicies,resourcequotas,limitranges,rolebindings \
+  kubectl get deployments,services,ingresses,networkpolicies,resourcequotas,limitranges,rolebindings,secrets \
     -A -l app.kubernetes.io/managed-by=elpio --show-managed-fields -o go-template='{{range .items}}{{$o := .}}{{range .metadata.managedFields}}{{if not .subresource}}{{if ne .manager "elpio"}}{{$o.kind}} {{$o.metadata.namespace}}/{{$o.metadata.name}}: {{.manager}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}'
   ```
 
@@ -48,6 +48,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 ### Fixed
 - A field changed by hand on a rendered object made every later change of the resource fail, without
   a word in its status. The spec now decides on the fields that Elpio writes.
+- `ElpioTenant`: a key removed from `secrets` stayed in the `Secret`. It is now removed. One that was
+  removed before the upgrade stays: delete it from the `Secret` yourself.
 - An object with the labels of Elpio that another controller made is no longer taken for one of
   ours: it is reported with `NameTaken`.
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
