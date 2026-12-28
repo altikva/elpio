@@ -142,6 +142,20 @@ until_ok 90 "the secret follows" secret_is second
 until_ok 240 "the old pod is gone" no_pod
 until_ok 120 "the next pod reads the new value" says second
 
+step "The service changes its domain, then takes the first one back"
+moves_to() { # <new host> <old host>
+  kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"ingress\":{\"host\":\"$1\"}}}"
+  kubectl wait --for=create "domainmapping/$1" "certificate/$1" -n "$NS" --timeout=60s
+  until_ok 60 "the mapping of $2 is removed" gone "domainmapping/$2"
+  until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
+  kubectl wait "domainmapping/$1" -n "$NS" --for=condition=Ready --timeout=5m
+  until_ok 60 "the service says that $1 is served" is esvc/hello "$domain.status}" True
+}
+moves_to "other.$HOST" "$HOST"
+moves_to "$HOST" "other.$HOST"
+until_ok 120 "HTTPS answers at the first domain" says second
+note "a domain that the service leaves is removed, with its certificate"
+
 step "Deleting the service"
 kubectl delete esvc hello -n "$NS"
 until_ok 120 "the certificate goes with it" gone "certificate/$HOST"
