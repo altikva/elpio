@@ -36,6 +36,7 @@ from elpio.engines.base import ServingEngine, get_engine
 from elpio.k8s import ApplyFailed, get_object, list_objects, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
+from elpio.operator.autoscalers import AutoscalerLeaving, change_autoscaler, show_leaving
 from elpio.operator.common import (
     NAME_TAKEN,
     NameTaken,
@@ -141,6 +142,36 @@ def _readiness_conditions(
     return merge_conditions(existing, [update, domain] if domain else [update], now_rfc3339())
 
 
+def _without_autoscaler(
+    exc: ApplyFailed, engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str
+) -> str:
+    """What a refused autoscaler means for the service, and the usual cause with ``cpu``."""
+    refused = [(version, kind) for version, kind in engine.autoscalers if kind == exc.kind]
+    if not refused:
+        return ""
+    said, cpu = "", spec.scaling.metric == "cpu"
+    api_version, kind = refused[0]
+    wanted = {"name": name, "namespace": namespace}
+    try:
+        live = read_object({"apiVersion": api_version, "kind": kind, "metadata": wanted})
+        if not live:
+            said = "The service has no autoscaler: its number of pods does not follow the load. "
+        elif cpu and all(t.get("type") != "cpu" for t in live["spec"]["triggers"]):
+            said = (
+                "Its autoscaler still has the previous metric, which no longer counts: the number "
+                "of pods does not follow the load. "
+            )
+    except Exception:
+        # Not known: say nothing about it.
+        said = ""
+    resources = spec.resources
+    # Kubernetes takes a limit for the request that is not written.
+    asked = resources and (resources.requests, resources.limits) or ()
+    if cpu and not any(units and units.cpu for units in asked):
+        said += "The cpu metric needs resources.requests.cpu. "
+    return said
+
+
 def _shown_domain(status) -> Optional[Dict[str, Any]]:
     """The ``DomainReady`` condition of a status, without its timestamp."""
     for cond in status.get("conditions") or []:
@@ -174,6 +205,7 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
             "uid": meta["uid"],
             "logger": logger,
         }
+        change_autoscaler(engine.autoscalers, objects, **mine)
         apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
         remove_stale(engine.replaceable, objects, **mine)
 
@@ -190,7 +222,11 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         show_applied(patch, status)
     except ApplyFailed as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
-        raise show_not_applied(exc, status, patch, body) from exc
+        more = _without_autoscaler(exc, engine, parsed, name, namespace)
+        raise show_not_applied(exc, status, patch, body, more) from exc
+    except AutoscalerLeaving as exc:
+        metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
+        raise show_leaving(exc, status, patch, body) from exc
     except NameTaken as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
         raise refuse(exc, status, patch, body) from exc

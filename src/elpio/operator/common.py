@@ -67,7 +67,7 @@ class NameTaken(Exception):
         )
 
 
-def _belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
+def belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
     """Whether ``live`` was rendered for the same resource as ``obj``.
 
     The owner reference says so. The labels do too, for an object restored from a
@@ -137,7 +137,7 @@ def brief_errors(handler: Callable[..., Any]) -> Callable[..., Any]:
 
 
 @contextmanager
-def _refusals_of(kind: str, name: str) -> Iterator[None]:
+def refusals_of(kind: str, name: str) -> Iterator[None]:
     """A refusal to read or delete keeps the spec from being applied as well."""
     try:
         yield
@@ -146,9 +146,9 @@ def _refusals_of(kind: str, name: str) -> Iterator[None]:
 
 
 def _live(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    with _refusals_of(obj["kind"], obj["metadata"]["name"]):
+    with refusals_of(obj["kind"], obj["metadata"]["name"]):
         live = read_object(obj)
-    if live and not _belongs(live, obj):
+    if live and not belongs(live, obj):
         raise NameTaken(obj)
     return live
 
@@ -207,7 +207,7 @@ def owner_uids(live: Dict[str, Any]) -> set:
     return {ref.get("uid") for ref in live["metadata"].get("ownerReferences") or []}
 
 
-def _made_by(
+def made_by(
     api_version: str, kind: str, namespace: str, label_selector: str, uid: str
 ) -> Iterator[Dict[str, Any]]:
     """The objects of a kind that the resource ``uid`` made, without those that are going.
@@ -216,7 +216,7 @@ def _made_by(
     the cluster does not know has none.
     """
     try:
-        with _refusals_of(kind, "(all)"):
+        with refusals_of(kind, "(all)"):
             found = list_objects(api_version, kind, namespace, label_selector)
     except ResourceNotFoundError:
         return
@@ -225,8 +225,8 @@ def _made_by(
             yield live
 
 
-def _delete_stale(api_version: str, kind: str, name: str, namespace: str, logger: Any) -> None:
-    with _refusals_of(kind, name):
+def delete_stale(api_version: str, kind: str, name: str, namespace: str, logger: Any) -> None:
+    with refusals_of(kind, name):
         delete_object(api_version, kind, name, namespace)
     logger.info("deleted %s %s/%s, no longer in the spec", kind, namespace, name)
 
@@ -243,11 +243,11 @@ def release_secret(
     if obj["kind"] != "Certificate":
         return
     api_version, kind = obj["apiVersion"], obj["kind"]
-    for live in _made_by(api_version, kind, namespace, label_selector, uid):
+    for live in made_by(api_version, kind, namespace, label_selector, uid):
         name = live["metadata"]["name"]
         same_secret = (live.get("spec") or {}).get("secretName") == obj["spec"]["secretName"]
         if same_secret and name != obj["metadata"]["name"]:
-            _delete_stale(api_version, kind, name, namespace, logger)
+            delete_stale(api_version, kind, name, namespace, logger)
 
 
 def remove_stale(
@@ -261,10 +261,10 @@ def remove_stale(
     """Delete the objects of ``kinds`` that an earlier spec made and this one does not."""
     wanted = {(obj["apiVersion"], obj["kind"], obj["metadata"]["name"]) for obj in objects}
     for api_version, kind in kinds:
-        for live in _made_by(api_version, kind, namespace, label_selector, uid):
+        for live in made_by(api_version, kind, namespace, label_selector, uid):
             name = live["metadata"]["name"]
             if (api_version, kind, name) not in wanted:
-                _delete_stale(api_version, kind, name, namespace, logger)
+                delete_stale(api_version, kind, name, namespace, logger)
 
 
 def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:
@@ -294,15 +294,23 @@ def show_applied(patch: Any, status: Any) -> None:
     show_spec(patch, status, True, "Applied", "the objects of the spec are applied")
 
 
-def show_not_applied(exc: ApplyFailed, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:
+def warn_once(status: Any, body: Any, reason: str, message: str) -> None:
+    shown = [c for c in status.get("conditions") or [] if c.get("type") == SPEC_APPLIED]
+    if not shown or shown[0].get("message") != message:
+        kopf.warn(body, reason=reason, message=message)
+
+
+def show_not_applied(
+    exc: ApplyFailed, status: Any, patch: Any, body: Any, more: str = ""
+) -> kopf.TemporaryError:
     """Show on the resource what was refused, and give the error that tries again.
 
     ``Ready`` is left as it is: what an earlier spec made goes on.
     """
-    message = f"{exc}. The rest of the spec is not applied, and this is tried again every minute"
-    shown = [c for c in status.get("conditions") or [] if c.get("type") == SPEC_APPLIED]
-    if not shown or shown[0].get("message") != message:
-        kopf.warn(body, reason="ApplyFailed", message=message)
+    message = (
+        f"{exc}. {more}The rest of the spec is not applied, and this is tried again every minute"
+    )
+    warn_once(status, body, "ApplyFailed", message)
     show_spec(patch, status, False, "ApplyFailed", message)
     return kopf.TemporaryError(message, delay=60)
 

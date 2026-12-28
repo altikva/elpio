@@ -111,6 +111,44 @@ Secret by default when the domain, `ingress.tls` or the service is removed. Once
 kubectl delete secret <service>-tls -n <namespace>
 ```
 
+### Changing the metric of a service (KEDA engine)
+
+**Between a request metric (`concurrency`, `rps`) and `cpu`, clients have to change address.** With a
+request metric they go through the interceptor of the HTTP add-on, which wakes a service at zero.
+With `cpu` the interceptor no longer knows the service and answers with an error: clients call the
+service itself, which keeps one pod at least.
+
+| `scaling.metric` | Address for clients in the cluster |
+|------------------|------------------------------------|
+| `concurrency`, `rps` | the interceptor, `keda-add-ons-http-interceptor-proxy.keda:8080`, with the header `Host: <ingress.host>`, or `Host: <service>.<namespace>` without one |
+| `cpu` | `<service>.<namespace>:<port>` |
+
+While clients call the address that the current metric does not count, the service sees no load and
+goes down to `scaling.minScale`. So hold the pods with it during the whole change, in both directions.
+
+To go to `cpu` without an interruption:
+
+1. Set `scaling.minScale` to the number of pods that the load needs, with `scaling.maxScale` at
+   least as high, and set `resources.requests.cpu`: KEDA refuses a `cpu` metric without it. Wait
+   until these pods are ready.
+2. Move the clients to the address of the service.
+3. Set `scaling.metric` to `cpu`.
+4. Once `SpecApplied` is `True` and the service is `Ready`, lower `scaling.minScale` again.
+
+To go back:
+
+1. Set `scaling.minScale` and `scaling.maxScale` in the same way, and wait until these pods are ready.
+2. Set the request metric.
+3. Once `SpecApplied` is `True` and the service is `Ready`, move the clients to the interceptor.
+4. Lower `scaling.minScale` again, to 0 if the service can rest.
+
+To go to `cpu`, the operator takes over the `ScaledObject` that the HTTP add-on made, then deletes the
+`HTTPScaledObject`: removing both would put the service back to its first number of pods, often zero. To
+go back, it deletes its own `ScaledObject` and the add-on makes the next. If a step lasts,
+`SpecApplied` has the reason `AutoscalerLeaving`, and its message says whether the previous
+autoscaler still works. This change relies on how the HTTP add-on lets go of its `ScaledObject`: it
+was tried with version 0.16.0 only.
+
 ## Versions
 
 Elpio drives tools that you install in the cluster. These are the versions its checks ran with;
