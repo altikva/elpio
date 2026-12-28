@@ -30,9 +30,9 @@ fi
 
 image_of() { field "deploy/$1" '{.spec.template.spec.containers[0].image}'; }
 queues() { from_tools "$WORK/queues.py" "$@"; }
-# What the handler began and finished under a prefix: "<distinct> <total>".
+# What the handler finished under a prefix, "<distinct> <total>", and who brought what
+# it began, "<message>:<address of the pod> ...".
 handler() { ask "http://slow.$NS.svc.cluster.local/$1/$2"; }
-began() { [ "$(handler began "$1" | cut -d' ' -f1)" = 1 ]; }
 finished() { [ "$(handler finished "$1")" = "$2" ]; }
 
 cat >"$WORK/queues.py" <<'E2'
@@ -125,19 +125,21 @@ metadata: { name: slow }
 data:
   slow.py: |
     import collections, http.server, json, time
-    seen = {"began": collections.Counter(), "finished": collections.Counter()}
+    finished, began = collections.Counter(), []
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_POST(self):
             name = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))["id"]
-            seen["began"][name] += 1
+            began.append((name, self.client_address[0]))
             if name.startswith("slow"): time.sleep(25)
-            seen["finished"][name] += 1
+            finished[name] += 1
             self.send_response(200); self.end_headers()
         def do_GET(self):
             _, when, prefix = self.path.split("/")
-            hits = [n for i, n in seen[when].items() if i.startswith(prefix)]
+            hits = [n for i, n in finished.items() if i.startswith(prefix)]
+            told = {"finished": f"{len(hits)} {sum(hits)}",
+                    "began": " ".join(f"{i}:{pod}" for i, pod in began if i.startswith(prefix))}
             self.send_response(200); self.end_headers()
-            self.wfile.write(f"{len(hits)} {sum(hits)}".encode())
+            self.wfile.write(told[when].encode())
         def log_message(self, *args): pass
     http.server.ThreadingHTTPServer(("", 8080), Handler).serve_forever()
 ---
@@ -204,38 +206,67 @@ step "The operator goes to $VERSION, with a message in hand"
 kubectl apply -f "$PRODUCT_DIR/deploy/crds"
 helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values --wait --timeout 5m &
 upgrade=$!
+handled() { [ "$(handler finished "$1" | cut -d' ' -f1)" = 1 ]; }
+# held_by <prefix> <address>: the message that the pod at this address brought.
+held_by() {
+  local pair
+  for pair in $(handler began "$1"); do
+    if [ "${pair##*:}" = "$2" ]; then echo "${pair%:*}"; return 0; fi
+  done
+  return 1
+}
 # One watch per task: the dispatchers change within seconds of each other.
 switch() {
-  local kind=$1 old hand
-  old=$(kubectl get pods -n "$NS" -l "elpio.io/task=$kind" -o jsonpath='{.items[0].metadata.name}')
+  local kind=$1 old address hand end
+  read -r old address <<<"$(kubectl get pods -n "$NS" -l "elpio.io/task=$kind" -o jsonpath='{.items[0].metadata.name} {.items[0].status.podIP}')"
   until_ok 240 "the $kind dispatcher goes to $VERSION" is "deploy/$kind" '{.spec.template.spec.containers[0].image}' "$IMAGE:$VERSION"
-  # The new one counts as up after ten seconds at least: the old one takes this.
-  queues publish "$kind" "slow-$kind"
-  until_ok 20 "the handler works for $kind" began "slow-$kind"
+  # The new one reads the queue as soon as it runs, ten seconds before the old one is
+  # told to stop. Each holds one message at a time: with two, the old one has one.
+  queues publish "$kind" "slow-$kind-1" "slow-$kind-2"
+  until_ok 20 "the old $kind dispatcher has a message" held_by "slow-$kind-" "$address"
+  hand=$(held_by "slow-$kind-" "$address")
   until_ok 60 "the old $kind dispatcher is told to stop" eval "! kubectl get pod $old -n $NS || [ -n \"\$(kubectl get pod $old -n $NS -o jsonpath='{.metadata.deletionTimestamp}')\" ]"
-  hand=$(handler finished "slow-$kind")
-  [ "$hand" = "0 0" ] || fail "$kind: the message was done before the old dispatcher had to stop, so this proves nothing"
-  # One with nothing in hand is gone by then: the new one would have the message.
-  sleep 4
-  kubectl get pod "$old" -n "$NS" >/dev/null || fail "$kind: the message was not in the hands of the old dispatcher, so this proves nothing"
-  note "$kind: the old dispatcher was told to stop with a message in hand"
+  finished "$hand" "0 0" || fail "$kind: $hand was done before the old dispatcher had to stop, so this proves nothing"
+  # It has to stay until the message is done. One that dies before leaves no other trace:
+  # the handler goes on to the end, and the count is right.
+  end=$((SECONDS + 60))
+  until handled "$hand"; do
+    if ! kubectl get pod "$old" -n "$NS" >/dev/null; then
+      # It may have finished between the two looks.
+      handled "$hand" || fail "$kind: the old dispatcher is gone before $hand was done"
+      break
+    fi
+    [ "$SECONDS" -lt "$end" ] || fail "$kind: $hand is not done 60s after the order to stop"
+    sleep 2
+  done
+  note "$kind: the old dispatcher ($address) was told to stop with $hand in hand, and stayed until it was done"
 }
-pids=""
-for kind in $KINDS; do switch "$kind" & pids="$pids $!"; done
-wait "$upgrade" || fail "helm upgrade to $VERSION fails"
-for pid in $pids; do wait "$pid" || fail "a dispatcher did not change as expected, see above"; done
-for kind in $KINDS; do
+settled() {
+  local kind=$1
   kubectl rollout status "deploy/$kind" -n "$NS" --timeout=4m
-  until_ok 90 "the $kind message in hand is handled" eval "[ \"\$(handler finished slow-$kind | cut -d' ' -f1)\" = 1 ]"
+  until_ok 90 "the slow $kind messages are handled" eval "[ \"\$(handler finished slow-$kind- | cut -d' ' -f1)\" = 2 ]"
   queues publish "$kind" "after-$kind"
   until_ok 60 "$VERSION delivers on $kind" finished "after-$kind" "1 1"
   is "elpiotask/$kind" '{.status.dispatcherImage}' "$IMAGE:$VERSION" || fail "the state of $kind says $(field "elpiotask/$kind" '{.status.dispatcherImage}')"
-done
+}
+# A step that fails does not end the check: the messages are counted in all cases.
+bad=0
+each() { # <step>: for the three tasks at once
+  local kind pid pids=""
+  for kind in $KINDS; do "$1" "$kind" & pids="$pids $!"; done
+  for pid in $pids; do wait "$pid" || bad=1; done
+}
+each switch
+wait "$upgrade" || { echo "::error::helm upgrade to $VERSION fails"; bad=1; }
+each settled
 # Long enough for a message given back by a broker to come again.
 sleep 45
 for kind in $KINDS; do
-  [ "$(handler finished "slow-$kind")" = "1 1" ] || fail "$kind: the message in hand was handled more than once: $(handler finished "slow-$kind")"
+  count=$(handler finished "slow-$kind-") || count="unknown"
+  note "$kind: 2 slow messages sent, handled (distinct, total): $count; brought by $(handler began "slow-$kind-" || echo unknown)"
+  [ "$count" = "2 2" ] || { echo "::error::$kind: a message was lost or handled more than once: $count instead of 2 2"; bad=1; }
 done
+[ "$bad" = 0 ] || fail "a step failed, see above; the messages are counted"
 note "from $OLD to $VERSION: each dispatcher follows the operator, the message in hand is handled once on Redis, RabbitMQ and NATS"
 
 [ "$(image_of pinned)" = "$IMAGE:$OLD" ] || fail "the image written in a task was replaced by $(image_of pinned)"
