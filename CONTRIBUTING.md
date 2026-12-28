@@ -50,7 +50,13 @@ A release pull request changes the version in `pyproject.toml`, `src/elpio/versi
 `deploy/operator/deployment.yaml`. Then run `uv lock`: the lock holds the version too, and the
 checks and the release refuse a lock that does not match.
 
-Before the tag, run the `upgrade-keda` workflow by hand on the exact commit that will get it, that is
-on `main` once the release pull request is merged. Both versions of the HTTP add-on must pass. Put the
-link of the run in the request for the tag. If a later commit changes `src/elpio/` or the Helm chart,
-run it again. On a pull request, it only starts for some of the files that can break an upgrade.
+Before the tag, run two trials by hand on the exact commit that will get it, that is on `main` once the
+release pull request is merged:
+
+- the `upgrade-keda` workflow, with both versions of the HTTP add-on;
+- the `upgrade-dispatcher` trial of the `release-checks` workflow, with that commit as `product_ref`. It
+  is the one that runs `helm upgrade --reuse-values` from the published version and counts the messages.
+
+Both must pass. Put the links of the runs in the request for the tag. If a later commit changes
+`src/elpio/`, a Dockerfile or the Helm chart, run them again. On a pull request, the first one only
+starts for some of the files that can break an upgrade, and the second one never does.
