@@ -1,0 +1,44 @@
+name: upgrade-keda
+
+# From the published version to this commit on the KEDA engine, with requests all
+# along. Half an hour on a cluster of its own: only when that engine changes.
+on:
+  pull_request:
+    paths:
+      - src/elpio/engines/keda.py
+      - src/elpio/operator/autoscalers.py
+      - hack/checks/upgrade-keda.sh
+      - .github/workflows/upgrade-keda.yml
+  workflow_dispatch:
+
+concurrency:
+  group: upgrade-keda-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  upgrade:
+    name: upgrade (HTTP add-on ${{ matrix.http-add-on }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version that the operator accepts, and the latest.
+        http-add-on: ["0.14.0", "0.16.1"]
+    steps:
+      # The script takes the chart of the published version from its tag.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: helm/kind-action@ea822c7bf1874f08e5a491df991c228edffc3376 # v1.15.2
+        with:
+          install_only: true
+      - name: Upgrade, roll back, and run without the previous kind
+        env:
+          PRODUCT_DIR: .
+          KEDA_HTTP_VERSION: ${{ matrix.http-add-on }}
+        run: bash hack/checks/upgrade-keda.sh
