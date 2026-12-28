@@ -5,6 +5,31 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-28
+
+### Upgrading from 0.2.0
+In this order. The reasons are in the breaking changes below. From 0.1.0, go to 0.2.0 first: the
+upgrade straight to 0.3.0 has not been tried.
+
+1. List the changes made by hand on the objects of Elpio, with the command given below. Write each
+   value to keep in the Elpio resource.
+2. With services on the KEDA engine whose metric is `concurrency` or `rps`: upgrade KEDA to 2.20 or
+   later, then the KEDA HTTP add-on to 0.14 or later, at a quiet moment.
+3. Stop the dispatcher of each Redis task whose handler can take close to 30 seconds:
+   `kubectl annotate scaledobject/<task> -n <namespace> autoscaling.keda.sh/paused-replicas=0`, then
+   wait for its pod to go. Messages wait in the queue.
+4. Apply the CRDs by hand, from a clone at the tag `v0.3.0`: `kubectl apply -f deploy/crds`. Helm
+   does not upgrade the CRDs of an installed chart. `elpio install` applies its own.
+5. Upgrade the operator: `helm upgrade` with the chart of the same clone, or `elpio install` from the
+   0.3.0 package. With the services of step 2 and an add-on outside of the namespace `keda`, set its
+   address in the same upgrade: `keda.httpScaler` in the chart, or `ELPIO_KEDA_HTTP_SCALER` on the
+   operator. The dispatchers that name no image restart on 0.3.0.
+6. Start the dispatchers of step 3:
+   `kubectl annotate scaledobject/<task> -n <namespace> autoscaling.keda.sh/paused-replicas-`.
+
+To go back, run `helm rollback` and leave the new CRDs in place. For the services of step 2, the
+breaking changes give what to delete afterwards.
+
 ### Breaking changes
 - **KEDA engine: a service with the metric `concurrency` or `rps` now needs KEDA 2.20 or later, and the
   KEDA HTTP add-on 0.14 or later.** 0.2.0 worked with KEDA 2.15. Upgrade KEDA first, then the add-on,
@@ -332,6 +357,7 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/altikva/elpio/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/altikva/elpio/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/altikva/elpio/releases/tag/v0.1.0
