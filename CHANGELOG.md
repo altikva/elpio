@@ -10,7 +10,7 @@ All notable changes to Elpio are documented here. Format loosely follows
   KEDA HTTP add-on 0.14 or later.** 0.2.0 worked with KEDA 2.15. Upgrade KEDA first, then the add-on,
   then Elpio.
   - **Requests can hang while the add-on is upgraded**, since they go through it. From 0.13.0, with one
-    client per service, one to three requests per service got no answer before the client gave up at 60
+    client per service, one to five requests per service got no answer before the client gave up at 60
     seconds. Choose a quiet moment, and give the clients a timeout. In the same trial, the upgrades of
     KEDA from 2.15.1 to 2.21.2 and of Elpio lost no request.
   - Not concerned: the Knative engine, services with the metric `cpu`, and every `ElpioTask`. KEDA 2.15
@@ -75,6 +75,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioService`: a `DomainReady` condition for a service with `ingress.host` on the Knative
   engine. It follows the `DomainMapping` and, with TLS, the `Certificate`, and gives their
   reason when the domain is not served. `Ready` does not change: it is about the service.
+
+### Changed
+- Helm chart: the role of Spero, off by default, no longer reads the objects of the KEDA HTTP
+  add-on. Spero does not use them. It still reads the Elpio resources and the `ScaledObject`.
 
 ### Fixed
 - A field changed by hand on a rendered object made every later change of the resource fail, without
