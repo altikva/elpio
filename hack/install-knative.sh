@@ -11,7 +11,7 @@
 set -euo pipefail
 
 KNATIVE_VERSION="${KNATIVE_VERSION:-v1.15.0}"
-KEDA_VERSION="${KEDA_VERSION:-2.15.1}"
+KEDA_VERSION="${KEDA_VERSION:-2.20.2}"
 KN="https://github.com/knative/serving/releases/download/knative-${KNATIVE_VERSION}"
 KOURIER="https://github.com/knative/net-kourier/releases/download/knative-${KNATIVE_VERSION}/kourier.yaml"
 

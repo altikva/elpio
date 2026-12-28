@@ -5,9 +5,10 @@
 # __copyright__ = "Copyright 2026 ALTIKVA."
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# Description: Services of the published 0.2.0 on the KEDA engine, taken over
-#              by the code under test while requests go on, then rolled back,
-#              then without the kind that the HTTP add-on 1.0 removes.
+# Description: Services of the published 0.2.0 on the KEDA engine, with the KEDA
+#              of its README. KEDA, then the HTTP add-on, then Elpio are
+#              upgraded while requests go on. Then Elpio is rolled back, and
+#              last runs without the kind that the HTTP add-on 1.0 removes.
 #
 #   PRODUCT_DIR=. KEDA_HTTP_VERSION=0.16.0 hack/checks/upgrade-keda.sh
 #
@@ -16,6 +17,10 @@ set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 
 OLD=0.2.0
+OLD_KEDA=2.15.1
+# Before InterceptorRoute.
+OLD_KEDA_HTTP=0.13.0
+KEDA_VERSION="${KEDA_VERSION:-2.21.2}"
 KEDA_HTTP_VERSION="${KEDA_HTTP_VERSION:-0.16.0}"
 PROXY=http://keda-add-ons-http-interceptor-proxy.keda:8080
 NEW_IMAGE=ghcr.io/altikva/elpio:candidate
@@ -36,13 +41,42 @@ spec:
   scaling: { minScale: $2, maxScale: 5, target: 100, metric: concurrency }
 EOF
 }
+# With a cpu metric: no part of it asks for a newer KEDA.
+cpu_service() { # <name>
+  cat <<EOF
+---
+apiVersion: elpio.io/v1alpha1
+kind: ElpioService
+metadata: { name: $1 }
+spec:
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
+  port: 8080
+  resources: { requests: { cpu: 50m } }
+  scaling: { minScale: 1, maxScale: 3, target: 80, metric: cpu }
+EOF
+}
+install_keda() { # <version>
+  # KEDA writes its certificate in objects of this file.
+  kubectl apply --server-side --force-conflicts \
+    -f "https://github.com/kedacore/keda/releases/download/v$1/keda-$1.yaml" >/dev/null
+  local deploy
+  for deploy in $(kubectl get deploy -n keda -o name); do
+    kubectl rollout status "$deploy" -n keda --timeout=5m
+  done
+}
+install_http() { # <version>
+  helm upgrade --install keda-add-ons-http keda-add-ons-http --repo https://kedacore.github.io/charts \
+    --version "$1" -n keda --wait --timeout 5m >"$WORK/helm" || { cat "$WORK/helm"; fail "HTTP add-on $1"; }
+}
 operator_logs() { kubectl logs -n elpio-system deploy/elpio-operator --tail="${1:-40}"; }
 applied() { is "elpioservice/$1" '{.status.conditions[?(@.type=="SpecApplied")].status}' True; }
 trigger() { field "scaledobject/$1" "{.spec.triggers[0].metadata.$2}"; }
 owner() { field "scaledobject/$1" '{.metadata.ownerReferences[*].kind}'; }
 is_new() {
   [ "$(trigger "$1" interceptorRoute)" = "$1" ] && [ "$(owner "$1")" = ElpioService ] &&
-    [ -z "$(field "httpscaledobject/$1" '{.metadata.name}')" ] && is "scaledobject/$1" "$READY" True
+    [ -z "$(field "httpscaledobject/$1" '{.metadata.name}')" ] && is "scaledobject/$1" "$READY" True &&
+    is "scaledobject/$1" '{.status.externalMetricNames[*]}' "s0-http_$1_concurrency" &&
+    is "elpioservice/$1" '{.status.ready}' true
 }
 is_old() {
   [ "$(trigger "$1" httpScaledObject)" = "$1" ] && [ "$(owner "$1")" = HTTPScaledObject ] &&
@@ -88,8 +122,10 @@ start_traffic() {
   done) &
   SAMPLER=$!
 }
-stop_traffic() { # <when>
-  local name floor least codes slowest reads
+# "told": an interruption is written, not judged. It is not one of Elpio.
+stop_traffic() { # <when> [told]
+  local judge=fail name floor least codes slowest reads
+  [ "${2:-}" != told ] || judge=note
   kubectl exec -n "$NS" client -- touch /tmp/stop
   sleep 2
   kill "$SAMPLER"; wait "$SAMPLER" 2>/dev/null || true
@@ -101,19 +137,21 @@ stop_traffic() { # <when>
     floor=1; [ "$name" = busy ] || floor=2
     least=$(awk -v n="$name" '$1 == n { v = ($3 == "" ? 0 : $3); if ($2 < v) v = $2; if (m == "" || v < m) m = v } END { print m }' "$WORK/pods")
     note "$1: $name: requests $codes, slowest $slowest s, fewest ready pods $least in $reads reads"
-    [[ "$codes" =~ ^[0-9]+\ x\ 200$ ]] || fail "$1: $name lost requests"
-    [ "$least" -ge "$floor" ] || fail "$1: $name went down to $least pods"
+    [[ "$codes" =~ ^[0-9]+\ x\ 200$ ]] || "$judge" "$1: $name lost requests"
+    [ "$least" -ge "$floor" ] || "$judge" "$1: $name went down to $least pods"
   done
 }
 
-step "Cluster, KEDA and its HTTP add-on $KEDA_HTTP_VERSION"
+# Requests need a pod of busy: it goes to rest when no traffic comes.
+wake_busy() {
+  wake busy >/dev/null
+  until_ok 60 "busy runs" is deploy/busy '{.status.readyReplicas}' 1
+}
+
+step "Cluster, KEDA $OLD_KEDA and its HTTP add-on $OLD_KEDA_HTTP"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
-KEDA_VERSION="${KEDA_VERSION:-2.21.2}"
-kubectl apply --server-side \
-  -f "https://github.com/kedacore/keda/releases/download/v$KEDA_VERSION/keda-$KEDA_VERSION.yaml" >/dev/null
-kubectl wait --for=condition=Available deployment --all -n keda --timeout=5m
-helm upgrade --install keda-add-ons-http keda-add-ons-http --repo https://kedacore.github.io/charts \
-  --version "$KEDA_HTTP_VERSION" -n keda --wait --timeout 5m >/dev/null
+install_keda "$OLD_KEDA"
+install_http "$OLD_KEDA_HTTP"
 docker build -q -t "$NEW_IMAGE" -f "$PRODUCT_DIR/Dockerfile" "$PRODUCT_DIR"
 kind load docker-image "$NEW_IMAGE" --name "$CLUSTER"
 
@@ -127,23 +165,54 @@ start_client
 until_ok 180 "every service has the objects of $OLD" all_are is_old
 kubectl rollout status deploy/steady -n "$NS" --timeout=3m
 for name in later first $SLEEPERS; do until_ok 60 "$name rests at zero" at_rest "$name"; done
-[ "$(wake busy)" ] && until_ok 60 "busy runs" is deploy/busy '{.status.readyReplicas}' 1
 wakes first "on $OLD"
 
-step "The code under test refuses another address of the scaler, and touches nothing"
+told() { [ "$(field elpioservice/later '{.status.conditions[?(@.type=="SpecApplied")].reason}')" = "$1" ]; }
+untouched() { # <reason>
+  until_ok 90 "the service tells $1" told "$1"
+  field elpioservice/later '{.status.conditions[?(@.type=="SpecApplied")].message}'; echo
+  all_are is_old || fail "something was touched"
+  [ -z "$(kubectl get interceptorroute -n "$NS" -o name 2>/dev/null)" ] || fail "a route was made"
+}
+
+step "The code under test on KEDA $OLD_KEDA: a request metric is refused, a cpu metric is served"
 kubectl apply -f "$PRODUCT_DIR/deploy/crds" >/dev/null
 upgrade() {
   helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --set engine=keda \
     --set webhook.enabled=false --set image.tag=candidate "$@" --wait --timeout 3m >/dev/null
 }
+upgrade
+untouched KedaVersion
+cpu_service steadycpu | kubectl apply -n "$NS" -f -
+until_ok 120 "a service with a cpu metric is ready on KEDA $OLD_KEDA" is elpioservice/steadycpu '{.status.ready}' true
+applied steadycpu || fail "steadycpu is not applied"
+wakes later "on the objects of $OLD, with an operator that refuses them"
+kubectl delete elpioservice steadycpu -n "$NS" --timeout=60s
+helm rollback elpio 1 -n elpio-system --wait --timeout 3m >/dev/null
+
+step "KEDA $KEDA_VERSION, then the HTTP add-on $KEDA_HTTP_VERSION, under Elpio $OLD"
+wake_busy
+start_traffic
+install_keda "$KEDA_VERSION"
+until_ok 180 "the objects of $OLD are ready on KEDA $KEDA_VERSION" all_are is_old
+sleep 20
+stop_traffic "KEDA $OLD_KEDA to $KEDA_VERSION" told
+wake_busy
+start_traffic
+install_http "$KEDA_HTTP_VERSION"
+until_ok 180 "the objects of $OLD are ready on the HTTP add-on $KEDA_HTTP_VERSION" all_are is_old
+sleep 20
+stop_traffic "HTTP add-on $OLD_KEDA_HTTP to $KEDA_HTTP_VERSION" told
+one_autoscaler "on $OLD, after KEDA and the add-on"
+for name in later first $SLEEPERS; do until_ok 480 "$name rests at zero" at_rest "$name"; done
+wakes first "on $OLD, after KEDA and the add-on"
+
+step "The code under test refuses another address of the scaler, and touches nothing"
 upgrade --set keda.httpScaler=elsewhere.keda:9090
-told() { [ "$(field elpioservice/later '{.status.conditions[?(@.type=="SpecApplied")].reason}')" = ScalerAddress ]; }
-until_ok 90 "the service tells the address" told
-field elpioservice/later '{.status.conditions[?(@.type=="SpecApplied")].message}'; echo
-all_are is_old || fail "something was touched"
-[ -z "$(kubectl get interceptorroute -n "$NS" -o name)" ] || fail "a route was made"
+untouched ScalerAddress
 
 step "The take-over, with requests all along"
+wake_busy
 start_traffic
 sleep 5
 # Wake each of these a little later after the add-on is asked to let go of it.
@@ -176,6 +245,7 @@ until_ok 240 "later is back at zero" at_rest later
 wakes first "after a rest on the new objects"
 
 step "Back to $OLD"
+wake_busy
 start_traffic
 helm rollback elpio 1 -n elpio-system --wait --timeout 3m >/dev/null
 until_ok 180 "every service has the objects of $OLD again" all_are is_old
@@ -197,11 +267,14 @@ kubectl rollout restart deploy/elpio-operator -n elpio-system
 kubectl rollout status deploy/elpio-operator -n elpio-system --timeout=2m
 service fresh 0 | kubectl apply -n "$NS" -f -
 until_ok 90 "a new service is applied without the previous kind" applied fresh
-until_ok 90 "its autoscaler is ready" is scaledobject/fresh "$READY" True
+until_ok 90 "the new service is ready" is_new fresh
 wakes fresh "without the previous kind"
 wakes nap1 "without the previous kind"
 kubectl patch elpioservice nap2 -n "$NS" --type=merge -p '{"spec":{"scaling":{"target":50}}}'
-changed() { is interceptorroute/nap2 '{.spec.scalingMetric.concurrency.targetValue}' 50; }
+changed() {
+  is interceptorroute/nap2 '{.spec.scalingMetric.concurrency.targetValue}' 50 &&
+    is hpa/keda-hpa-nap2 '{.spec.metrics[0].external.target.averageValue}' 50
+}
 until_ok 90 "a change is applied without the previous kind" changed
 kubectl delete elpioservice fresh -n "$NS" --timeout=60s
 gone() {
@@ -211,4 +284,4 @@ gone() {
 until_ok 90 "a deleted service leaves nothing" gone
 
 kind delete cluster --name "$CLUSTER"
-note "HTTP add-on $KEDA_HTTP_VERSION: taken over, rolled back, and run without the previous kind"
+note "KEDA $KEDA_VERSION, HTTP add-on $KEDA_HTTP_VERSION: taken over, rolled back, and run without the previous kind"

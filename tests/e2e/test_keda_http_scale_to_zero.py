@@ -23,7 +23,8 @@ The flow this asserts:
         -> after the scaledown window, it settles back to 0.
 
 Then the metric goes to cpu and back to requests: the ScaledObject stays the same one, the
-route goes and comes back, and the service must answer.
+route goes and comes back, and the service must answer. Last, another request metric and
+target: only the route changes, and the autoscaler has to follow.
 """
 
 import json
@@ -112,7 +113,11 @@ def _tell(what: str) -> None:
         "autoscalers": _autoscalers(),
         "status": [o.get("status") for o in service],
         "scaledobjects": [
-            {k: o["metadata"].get(k) for k in ("name", "labels", "ownerReferences", "managedFields")}
+            {
+                **{k: o["metadata"].get(k) for k in ("name", "ownerReferences", "managedFields")},
+                "triggers": o["spec"]["triggers"],
+                "status": o.get("status"),
+            }
             for o in _items("scaledobject")
         ],
         "events": [
@@ -171,25 +176,45 @@ def _applied() -> bool:
     return current and shown.get("SpecApplied") == "True"
 
 
-def _scale_on(metric: str, trigger: str, *, http: bool) -> None:
+def _ready() -> bool:
+    [live] = _items("elpioservice")
+    return bool((live.get("status") or {}).get("ready"))
+
+
+def _measured() -> list:
+    """What the autoscaler of the service measures, and its target."""
+    return [
+        (m["external"]["metric"]["name"], m["external"]["target"].get("averageValue"))
+        for o in _items("hpa")
+        if o["spec"]["scaleTargetRef"]["name"] == NAME
+        for m in o["spec"]["metrics"]
+        if m["type"] == "External"
+    ]
+
+
+def _scale_on(metric: str, target: int, measure: str = "") -> None:
+    http = bool(measure)
+
     def settled():
         found = _autoscalers()
         return (
             found["http"] == ([NAME] if http else [])
-            and found["triggers"] == [trigger]
+            and found["triggers"] == ["external-push" if http else "cpu"]
             and len(found["hpa"]) == 1
+            and _measured() == ([(f"s0-http_{NAME}_{measure}", str(target))] if http else [])
             and _applied()
+            and _ready()
         )
 
     started = time.time()
     with _Pods() as pods:
-        _patch({"scaling": {"metric": metric, "target": 80}})
+        _patch({"scaling": {"metric": metric, "target": target}})
         try:
             _wait(settled, timeout=120, interval=1, what=f"one autoscaler, on {metric}")
             took = time.time() - started
             # Something could come back a moment later.
             time.sleep(20)
-            assert settled(), f"more than the {metric} autoscaler: {_autoscalers()}"
+            assert settled(), f"not the {metric} autoscaler alone: {_autoscalers()} {_measured()}"
         except AssertionError:
             _tell(f"metric {metric}")
             raise
@@ -217,8 +242,15 @@ def test_request_wakes_then_scales_back_to_zero(deployed):
     # Idle: the add-on holds the target at zero.
     _wait(lambda: _replicas() == 0, timeout=180, what="initial scale-to-zero")
 
-    # A request through the interceptor must wake it.
-    _curl_through_interceptor()
+    try:
+        # Ready says that a request can wake it: no other wait before the first one.
+        _wait(_ready, timeout=120, interval=1, what="a ready service at zero")
+        assert _replicas() == 0
+        # A request through the interceptor must wake it.
+        assert "Hello" in _curl_through_interceptor()
+    except (AssertionError, subprocess.CalledProcessError):
+        _tell("wake-up")
+        raise
     assert _wait(lambda: _replicas() >= 1, timeout=90, what="scale up on request")
 
     # After the scaledown window it returns to zero.
@@ -235,11 +267,15 @@ def test_changing_the_metric_keeps_the_pods_and_one_autoscaler(deployed, capsys)
     assert "Hello" in _curl(direct)
 
     with capsys.disabled():
-        _scale_on("cpu", "cpu", http=False)
+        _scale_on("cpu", 80)
     assert "Hello" in _curl(direct)
     # The address of before no longer answers for the service.
     _wait(lambda: "Hello" not in _curl_through_interceptor(), timeout=60, what="the cut")
 
     with capsys.disabled():
-        _scale_on("rps", "external-push", http=True)
+        _scale_on("rps", 80, "rate")
+    assert "Hello" in _curl_through_interceptor()
+
+    with capsys.disabled():
+        _scale_on("concurrency", 50, "concurrency")
     assert "Hello" in _curl_through_interceptor()
