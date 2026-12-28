@@ -15,6 +15,7 @@ keeps the real ``apply_object`` / ``get_object`` path under test, and
 """
 
 import base64
+import copy
 import itertools
 import json
 import logging
@@ -800,6 +801,12 @@ def test_a_scaler_at_another_address_is_told_before_anything_is_touched(monkeypa
     assert shown["reason"] == "ScalerAddress"
     assert "set ELPIO_KEDA_HTTP_SCALER to scaler.other:9090" in shown["message"]
     _nothing_touched(keda)
+
+    # The cpu metric does not use it.
+    before = copy.deepcopy(keda.cluster.objects)
+    keda.scale_on("cpu")
+    _is_on(keda, "cpu")
+    keda.cluster.objects = before
 
     monkeypatch.setenv("ELPIO_KEDA_HTTP_SCALER", "scaler.other:9090")
     keda.scale_on("rps")
