@@ -134,7 +134,10 @@ spec:
                 maxReplicas: { type: integer, default: 10 }
                 dispatcherImage:
                   type: string
-                  default: ghcr.io/altikva/elpio-dispatcher:latest
+                  description: >-
+                    The image of the dispatcher. By default, the one of the version of
+                    the operator. ghcr.io/altikva/elpio-dispatcher:latest, the default
+                    of 0.2.0, counts as not set.
             status:
               type: object
               x-kubernetes-preserve-unknown-fields: true
@@ -142,6 +145,9 @@ spec:
                 ready: { type: boolean }
                 queue: { type: string }
                 scheduled: { type: boolean }
+                dispatcherImage:
+                  type: string
+                  description: The image of the last dispatcher seen available.
                 observedGeneration: { type: integer }
                 conditions:
                   type: array

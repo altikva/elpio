@@ -22,6 +22,7 @@ from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 from elpio.models.task import HOST, HOST_PORT, TaskSpec
+from elpio.version import __version__
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 
@@ -29,9 +30,53 @@ _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 CA_KEY = "ca.crt"
 _CA_DIR = "/etc/elpio/broker-ca"
 _NATS_MONITORING_PORT = 8222
+_DISPATCHER = "ghcr.io/altikva/elpio-dispatcher"
+# The CRD of 0.1.0 and 0.2.0 wrote this in each task that named no image.
+_OLD_DEFAULT_IMAGE = f"{_DISPATCHER}:latest"
+# The dispatcher waits up to 30 seconds for the handler, then settles the message.
+# With the 30 seconds Kubernetes gives by default, it could be killed in between.
+_STOP_SECONDS = 60
+# When Kubernetes reports a new dispatcher that does not start: it only says so, and goes
+# on trying. An image of about 70 MB takes a minute at 10 Mbit/s, and the count starts
+# again when a pod comes up.
+PROGRESS_SECONDS = 180
 # Read by KEDA from the dispatcher's env, not by the dispatcher.
 _KEDA_HOST_ENV = "ELPIO_KEDA_RABBITMQ_HOST"
 _KEDA_TLS_ENV = "ELPIO_KEDA_TLS"
+
+
+def dispatcher_image(spec: TaskSpec) -> str:
+    """The image the task names, or the dispatcher of the version of this operator.
+
+    The old default counts as no image: nothing tells a task that chose it from one
+    where the CRD wrote it, and following ``latest`` changes the dispatcher of a
+    cluster nobody upgraded. An operator that is not a release has no image of its
+    own version, and does follow it.
+    """
+    if spec.dispatcherImage and spec.dispatcherImage != _OLD_DEFAULT_IMAGE:
+        return spec.dispatcherImage
+    if re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", __version__):
+        return f"{_DISPATCHER}:{__version__}"
+    return _OLD_DEFAULT_IMAGE
+
+
+def _pull_policy(image: str) -> str:
+    """What Kubernetes picks for a new container: Always for ``latest`` or no version.
+
+    Written all the same, because Kubernetes picks it once: a dispatcher created with
+    ``latest`` would pull its image at each start after it moved to a version, and not
+    start without the registry on a node that has the image.
+    """
+    if "@" in image:
+        return "IfNotPresent"
+    # After the last slash: the colon of a registry is about its port.
+    _, _, version = image.rpartition("/")[2].partition(":")
+    return "Always" if version in ("", "latest") else "IfNotPresent"
+
+
+def _dispatcher_container(name: str, spec: TaskSpec, env: List[Dict[str, Any]]) -> Dict[str, Any]:
+    image = dispatcher_image(spec)
+    return {"name": name, "image": image, "imagePullPolicy": _pull_policy(image), "env": env}
 
 
 def _server(spec: TaskSpec) -> str:
@@ -235,8 +280,8 @@ def _broker_auth_env(spec: TaskSpec, namespace: str) -> List[Dict[str, Any]]:
 
 
 def _pod_spec(spec: TaskSpec, env: List[Dict[str, Any]]) -> Dict[str, Any]:
-    container: Dict[str, Any] = {"name": "dispatcher", "image": spec.dispatcherImage, "env": env}
-    pod: Dict[str, Any] = {"containers": [container]}
+    container = _dispatcher_container("dispatcher", spec, env)
+    pod: Dict[str, Any] = {"containers": [container], "terminationGracePeriodSeconds": _STOP_SECONDS}
     tls = spec.broker.tls
     if tls.enabled and tls.caSecretName:
         container["volumeMounts"] = [{"name": "broker-ca", "mountPath": _CA_DIR, "readOnly": True}]
@@ -266,6 +311,7 @@ def render_task(
             # A dispatcher the broker turns away exits at once: do not count it
             # as available between two restarts.
             "minReadySeconds": 10,
+            "progressDeadlineSeconds": PROGRESS_SECONDS,
             "selector": {"matchLabels": {"app": name}},
             "template": {
                 "metadata": {"labels": labels},
@@ -303,10 +349,8 @@ def render_task(
                                     "restartPolicy": "Never",
                                     "containers": [
                                         {
-                                            "name": "tick",
-                                            "image": spec.dispatcherImage,
+                                            **_dispatcher_container("tick", spec, env),
                                             "args": ["tick"],
-                                            "env": env,
                                         }
                                     ],
                                 }

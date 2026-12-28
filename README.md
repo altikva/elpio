@@ -75,7 +75,8 @@ Each `ElpioService` also supports:
   Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
   `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
   `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
-  `ClusterDomainClaim` for each host.
+  `ClusterDomainClaim` for each host. The `DomainReady` condition of the service tells whether
+  the domain is served and, when it is not, why; `Ready` is about the service itself.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml
@@ -89,6 +90,64 @@ spec:
     - { revisionName: api-00002, percent: 80 }
     - { latestRevision: true, percent: 20 }
 ```
+
+### Changing the domain of a service
+
+A change of `ingress.host` cuts the previous domain at once: its `DomainMapping` and its
+`Certificate` are removed. The new domain is served when `DomainReady` is `True`. With TLS, this
+takes the time that the authority needs to issue the certificate. Until then the new domain can
+answer with the certificate of the previous one, which a browser refuses.
+
+To change without an interruption, point the DNS of the new host to the cluster, create a second
+`ElpioService` with the same spec and the new host, wait until its `DomainReady` is `True`, move
+your clients to the new domain, then delete the first service.
+
+The certificate and its private key are in the Secret `<service>-tls`, in the namespace of the
+service. Its name comes from the service, so two services do not share it, and the next certificate
+of the service replaces its content: do not use this name for something else. cert-manager keeps the
+Secret by default when the domain, `ingress.tls` or the service is removed. Once nothing uses it:
+
+```bash
+kubectl delete secret <service>-tls -n <namespace>
+```
+
+### Changing the metric of a service (KEDA engine)
+
+**Between a request metric (`concurrency`, `rps`) and `cpu`, clients have to change address.** With a
+request metric they go through the interceptor of the HTTP add-on, which wakes a service at zero.
+With `cpu` the interceptor no longer knows the service and answers with an error: clients call the
+service itself, which keeps one pod at least.
+
+| `scaling.metric` | Address for clients in the cluster |
+|------------------|------------------------------------|
+| `concurrency`, `rps` | the interceptor, `keda-add-ons-http-interceptor-proxy.keda:8080`, with the header `Host: <ingress.host>`, or `Host: <service>.<namespace>` without one |
+| `cpu` | `<service>.<namespace>:<port>` |
+
+While clients call the address that the current metric does not count, the service sees no load and
+goes down to `scaling.minScale`. So hold the pods with it during the whole change, in both directions.
+
+To go to `cpu` without an interruption:
+
+1. Set `scaling.minScale` to the number of pods that the load needs, with `scaling.maxScale` at
+   least as high, and set `resources.requests.cpu`: KEDA refuses a `cpu` metric without it. Wait
+   until these pods are ready.
+2. Move the clients to the address of the service.
+3. Set `scaling.metric` to `cpu`.
+4. Once `SpecApplied` is `True` and the service is `Ready`, lower `scaling.minScale` again.
+
+To go back:
+
+1. Set `scaling.minScale` and `scaling.maxScale` in the same way, and wait until these pods are ready.
+2. Set the request metric.
+3. Once `SpecApplied` is `True` and the service is `Ready`, move the clients to the interceptor.
+4. Lower `scaling.minScale` again, to 0 if the service can rest.
+
+To go to `cpu`, the operator takes over the `ScaledObject` that the HTTP add-on made, then deletes the
+`HTTPScaledObject`: removing both would put the service back to its first number of pods, often zero. To
+go back, it deletes its own `ScaledObject` and the add-on makes the next. If a step lasts,
+`SpecApplied` has the reason `AutoscalerLeaving`, and its message says whether the previous
+autoscaler still works. This change relies on how the HTTP add-on lets go of its `ScaledObject`: it
+was tried with version 0.16.0 only.
 
 ## Versions
 
@@ -104,6 +163,17 @@ others may work and have not been tried.
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |
 
+## Changes made by hand
+
+The spec decides. A field that Elpio writes and that someone changes on the `Deployment`, the
+Knative `Service` or another object goes back to the spec the next time the operator applies the
+resource: when the resource changes, and when the operator starts. Change the resource itself. A
+field that Elpio does not write is left alone. The number of replicas is left to the autoscaler.
+
+The fleet API does not take a field from someone else. When a field of an `ElpioService` was changed
+with another tool, a request that gives it another value gets a 409, which names the field and that
+tool.
+
 ## Observability
 
 The operator emits Kubernetes **Events** on reconcile transitions and, when `ELPIO_METRICS=1`,
@@ -112,7 +182,9 @@ exposes **Prometheus** metrics on `:9095` (`ELPIO_METRICS_PORT` to change it):
 `elpio_services_ready`. An `ElpioService` only reports `Ready` once its rendered child (Knative
 Service or KEDA `ScaledObject`) is itself Ready. An object that already
 exists under the name a CR needs, and that the CR did not make, is left as it is: the CR reports
-`NameTaken` with the name of the object. Because every CR exposes `status.conditions`, you
+`NameTaken` with the name of the object. The `SpecApplied` condition tells whether the objects of
+the last spec are in the cluster. When it is `False`, it names the object and the fields that the
+cluster refused, while `Ready` still tells whether what runs does. Because every CR exposes `status.conditions`, you
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 

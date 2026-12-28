@@ -11,6 +11,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# No job here writes to the repository.
+permissions:
+  contents: read
+
 # Run Node-based actions on Node 24. Several actions we depend on (azure/setup-helm,
 # arduino/setup-task, docker/*) have no Node-24 major yet; this opts them in and
 # silences the Node 20 deprecation.
@@ -40,14 +44,18 @@ jobs:
             echo "::error::pin every action to a full commit SHA, with its version in a comment"
             exit 1
           fi
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611 # v2
         with:
           version: 3.x
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: pip install -e '.[dev]'
+      - name: Install the versions of uv.lock
+        run: |
+          uv sync --locked --extra dev --extra dispatcher
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: task lint
 
   test:
@@ -58,15 +66,59 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: ${{ matrix.python-version }}
+          enable-cache: true
       - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611 # v2
         with:
           version: 3.x
           repo-token: ${{ secrets.GITHUB_TOKEN }}
-      - run: pip install -e '.[dev]'
+      - name: Install the versions of uv.lock
+        run: |
+          uv sync --locked --extra dev --extra dispatcher
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - run: task unit
+
+  # The one job off the lock: who installs the package gets the latest versions. A failure
+  # comes from a library released since: it opens an issue the same day and blocks no merge.
+  test-latest:
+    name: test (latest versions)
+    runs-on: ubuntu-latest
+    steps:
+      # Versions nobody has read yet run here: no token left on disk, and no
+      # cache written that a later job could install from.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv sync --upgrade --extra dev --extra dispatcher
+      - run: uv run --no-sync pytest -m "not e2e and not integration"
+
+  images:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Build the images and compare their packages with uv.lock
+        run: |
+          compare() {
+            docker run --rm -i --entrypoint python "$1" \
+              -c "$(cat hack/image_versions.py)" "$2" < uv.lock
+          }
+          docker build -t elpio:ci -f Dockerfile .
+          compare elpio:ci kopf
+          docker build -t elpio-dispatcher:ci -f Dockerfile.dispatcher .
+          compare elpio-dispatcher:ci redis
+      - name: Start each image
+        run: |
+          docker run --rm elpio:ci --version
+          docker run --rm --entrypoint python elpio:ci \
+            -c "import elpio.operator.handlers, elpio.webhook.server, elpio.api.app"
+          docker run --rm --entrypoint python elpio-dispatcher:ci \
+            -c "import elpio.dispatcher.main, redis, pika, nats"
 
   helm:
     runs-on: ubuntu-latest
@@ -93,15 +145,19 @@ jobs:
           --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"
+          enable-cache: true
       # NATS needs JetStream (-js), which service containers can't pass; run it directly.
       - name: Start NATS with JetStream
         run: |
           docker run -d --name nats -p 4222:4222 nats:2 -js
           sleep 3
-      - run: pip install -e '.[dev,dispatcher]'
+      - name: Install the versions of uv.lock
+        run: |
+          uv sync --locked --extra dev --extra dispatcher
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Run integration tests
         env:
           ELPIO_INTEGRATION: "1"
@@ -121,16 +177,12 @@ jobs:
       matrix:
         engine: [knative, keda]
     name: e2e (${{ matrix.engine }})
-    # Informational, not a hard gate: these legs stand up a real kind cluster +
-    # Knative/KEDA, so they're subject to environmental flakiness (kind-action
-    # bring-up, image pulls, activator cold-starts) that is outside this repo's
-    # control. Keep them reporting without false-reddening the build.
-    continue-on-error: true
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"
+          enable-cache: true
       - uses: arduino/setup-task@b91d5d2c96a56797b48ac1e0e89220bf64044611 # v2
         with:
           version: 3.x
@@ -151,7 +203,10 @@ jobs:
           command: |
             kind delete cluster --name elpio-dev 2>/dev/null || true
             kind create cluster --config tests/e2e/kind-config.yaml --wait 120s
-      - run: pip install -e '.[dev]'
+      - name: Install the versions of uv.lock
+        run: |
+          uv sync --locked --extra dev --extra dispatcher
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
       - name: Install Knative + KEDA + keda-http add-on
         run: task knative-install keda-http-install
       - name: Apply the Elpio CRDs + operator RBAC

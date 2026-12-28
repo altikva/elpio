@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.models.service import (
     ElpioServiceSpec,
@@ -27,6 +27,13 @@ class ServingEngine(ABC):
     """Renders an ElpioService spec into concrete Kubernetes objects."""
 
     name: str
+    # ``(api_version, kind)`` of the objects that a change of the spec can rename or
+    # drop. What is left of them would keep acting on the service, so it is removed.
+    # An ExternalSecret is not here: an older revision may still read its Secret.
+    replaceable: Tuple[Tuple[str, str], ...] = ()
+    # Those of ``replaceable`` that scale the service. The one that goes must be gone
+    # before the next is applied: two would fight over the number of pods.
+    autoscalers: Tuple[Tuple[str, str], ...] = ()
 
     @abstractmethod
     def render(
@@ -41,6 +48,13 @@ class ServingEngine(ABC):
     @abstractmethod
     def url_for(self, name: str, namespace: str) -> str:
         """Best-effort in-cluster URL for the service (for ``.status.url``)."""
+
+    def domain_refs(self, spec: ElpioServiceSpec) -> List[Tuple[str, str, str]]:
+        """``(api_version, kind, name)`` of the objects that serve the custom domain.
+
+        Empty when the engine makes none for this spec.
+        """
+        return []
 
 
 def get_engine(name: Optional[str] = None) -> ServingEngine:

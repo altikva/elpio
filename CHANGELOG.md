@@ -5,6 +5,80 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Breaking changes
+- `ElpioTask`: without `dispatcherImage`, the dispatcher has the version of the operator,
+  where it was `latest`. `ghcr.io/altikva/elpio-dispatcher:latest` counts as not set: 0.2.0
+  wrote it in every task that named no image. To choose another image, name its version or
+  its digest. An upgrade of the operator now restarts these dispatchers.
+- Before that upgrade, stop the dispatcher of a Redis task whose handler can take close to
+  30 seconds, as in the steps for 0.2.0: the dispatcher of 0.2.0 has 30 seconds to stop,
+  and Redis loses the message it has in hand if it is killed.
+- **A change made by hand on an object that Elpio renders is overwritten when the new operator
+  starts.** Up to 0.2.0, such a change blocked the resource instead: no change of its spec was
+  applied anymore. Before the upgrade, list who else wrote on these objects:
+
+  ```bash
+  kubectl get deployments,services,cronjobs,namespaces,serviceaccounts,resourcequotas,limitranges,networkpolicies,rolebindings,secrets \
+    -A -l app.kubernetes.io/managed-by=elpio --show-managed-fields -o go-template='{{range .items}}{{$o := .}}{{range .metadata.managedFields}}{{if not .subresource}}{{if ne .manager "elpio"}}{{$o.kind}} {{$o.metadata.namespace}}/{{$o.metadata.name}}: {{.manager}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}'
+  ```
+
+  Add the kinds of what is installed: `ksvc,domainmappings` with the Knative engine,
+  `httpscaledobjects` with the KEDA engine, `scaledobjects,triggerauthentications` with KEDA,
+  `certificates` with cert-manager, `externalsecrets` with the External Secrets Operator, and
+  `elpioservices` if you have functions: the service of a function goes back to its spec at its
+  next build. An object that lost its label `app.kubernetes.io/managed-by` is not listed.
+
+  A controller of the cluster can be in the list. A name such as `kubectl-edit` or `kubectl-patch`
+  is a change made by hand. Only the fields that Elpio writes go back: `kubectl get <object> -o yaml
+  --show-managed-fields` tells which ones were changed. Write the value in the Elpio resource, or
+  accept to lose it. On a cluster, the command was tried with a Knative service only.
+- `ElpioTenant`: a quota raised by hand on `elpio-quota` goes back to the one of the tenant, and new
+  pods can then be refused. Write the value in the `ElpioTenant` **before** the upgrade.
+- Fleet API: a service whose field was changed with another tool gets a 409, which names the field
+  and that tool, where it got a 500.
+
+### Added
+- A `SpecApplied` condition on every Elpio resource: whether the objects of its last spec are in
+  the cluster. When one is refused, it gives the object, the fields and the reason, and the
+  operator tries again every minute. `Ready` does not change: it is about what runs.
+- `ElpioTask`: `status.dispatcherImage`, the image of the last dispatcher seen available. It is
+  absent as long as none was.
+- `ElpioTask`: a `DispatcherUpdated` condition. While a new dispatcher replaces the one that
+  runs, it says so and since when, and `status.dispatcherImage` keeps the previous image.
+  `Ready` does not change: the previous dispatcher still serves the queue. After 180 seconds
+  without progress, it gives the command that shows why. Nothing is rolled back. At zero
+  replicas its reason is `Idle`, and its status `Unknown` when the image has not run yet.
+- `ElpioService`: a `DomainReady` condition for a service with `ingress.host` on the Knative
+  engine. It follows the `DomainMapping` and, with TLS, the `Certificate`, and gives their
+  reason when the domain is not served. `Ready` does not change: it is about the service.
+
+### Fixed
+- A field changed by hand on a rendered object made every later change of the resource fail, without
+  a word in its status. The spec now decides on the fields that Elpio writes.
+- `ElpioTenant`: a key removed from `secrets` stayed in the `Secret`. It is now removed. One that was
+  removed before the upgrade stays: delete it from the `Secret` yourself.
+- `ElpioService` on the KEDA engine: a change of `scaling.metric` from a request metric to `cpu` was
+  refused at each try, without a word in the status. To go to `cpu`, the operator now
+  takes over the autoscaler that the HTTP add-on made. To go back, it removes its own, waits until
+  it is gone, then applies the next one. The pods stay. Tried with the HTTP add-on 0.16.0 only. The
+  address that clients use changes: see "Changing the metric of a service" in the README first.
+- An object with the labels of Elpio that another controller made is no longer taken for one of
+  ours: it is reported with `NameTaken`.
+- Shorter operator logs: an unexpected error is given by its type and its calls.
+  The operator needs kopf 1.44 or later.
+- `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
+  can take 30, and to settle the message in hand.
+- `ElpioTask`: a dispatcher created with `latest` kept pulling its image at every start after
+  it moved to a version, and did not start when the registry was away. The operator now
+  writes the pull policy: `Always` for `latest` or no version, `IfNotPresent` for a version
+  or a digest. The upgrade corrects the dispatchers that 0.2.0 created.
+- `ElpioService`: a changed or removed `ingress.host` left the old `DomainMapping` and its
+  `Certificate`, and the old domain kept answering. What an
+  earlier spec left behind is removed, also when the upgraded operator starts. The old
+  `Certificate` goes just before the new one is applied: both write to the same Secret, and
+  cert-manager issues nothing while the two exist. When a `Certificate` that the service did
+  not make uses that Secret, it is left alone and `DomainReady` names it (`SecretInUse`).
+
 ## [0.2.0] - 2026-12-27
 
 First release under the Apache License 2.0.
