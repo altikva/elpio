@@ -220,6 +220,11 @@ def made_by(
             found = list_objects(api_version, kind, namespace, label_selector)
     except ResourceNotFoundError:
         return
+    except ApplyFailed as exc:
+        # Removed since the operator started: a list with nothing in it is not an error.
+        if getattr(exc.__cause__, "status", None) == 404:
+            return
+        raise
     for live in found:
         if uid in owner_uids(live) and not live["metadata"].get("deletionTimestamp"):
             yield live
@@ -326,7 +331,7 @@ def ready_reason(status: Any) -> Optional[str]:
 def child_ready(child: Optional[Dict[str, Any]]) -> bool:
     """True when a child object reports a ``Ready`` condition of ``"True"``.
 
-    Knative Services and KEDA ScaledObject/HTTPScaledObject all expose a
+    Knative Services and KEDA ScaledObjects both expose a
     ``status.conditions[]`` array with a ``Ready`` condition, so the same read
     works across engines. Returns ``False`` when the child is missing, has no
     status yet, or has no ``Ready`` condition (i.e. it is still progressing).

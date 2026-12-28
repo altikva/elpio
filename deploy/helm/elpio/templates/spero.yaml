@@ -29,7 +29,7 @@ rules:
     resources: ["scaledobjects"]
     verbs: ["get", "list", "watch", "patch"]
   - apiGroups: ["http.keda.sh"]
-    resources: ["httpscaledobjects"]
+    resources: ["interceptorroutes"]
     verbs: ["get", "list", "watch"]
   # Knative serving: read-only.
   - apiGroups: ["serving.knative.dev"]
