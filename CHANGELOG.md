@@ -20,6 +20,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ### Fixed
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
   can take 30, and to settle the message in hand.
+- `ElpioTask`: a dispatcher created with `latest` kept pulling its image at every start after
+  it moved to a version, and did not start when the registry was away. The operator now
+  writes the pull policy: `Always` for `latest` or no version, `IfNotPresent` for a version
+  or a digest. The upgrade corrects the dispatchers that 0.2.0 created.
 
 ## [0.2.0] - 2026-12-27
 

@@ -56,6 +56,25 @@ def dispatcher_image(spec: TaskSpec) -> str:
     return _OLD_DEFAULT_IMAGE
 
 
+def _pull_policy(image: str) -> str:
+    """What Kubernetes picks for a new container: Always for ``latest`` or no version.
+
+    Written all the same, because Kubernetes picks it once: a dispatcher created with
+    ``latest`` would pull its image at each start after it moved to a version, and not
+    start without the registry on a node that has the image.
+    """
+    if "@" in image:
+        return "IfNotPresent"
+    # After the last slash: the colon of a registry is about its port.
+    _, _, version = image.rpartition("/")[2].partition(":")
+    return "Always" if version in ("", "latest") else "IfNotPresent"
+
+
+def _dispatcher_container(name: str, spec: TaskSpec, env: List[Dict[str, Any]]) -> Dict[str, Any]:
+    image = dispatcher_image(spec)
+    return {"name": name, "image": image, "imagePullPolicy": _pull_policy(image), "env": env}
+
+
 def _server(spec: TaskSpec) -> str:
     """The server of the broker, without what the NATS client accepts around it."""
     address = spec.broker.address
@@ -257,7 +276,7 @@ def _broker_auth_env(spec: TaskSpec, namespace: str) -> List[Dict[str, Any]]:
 
 
 def _pod_spec(spec: TaskSpec, env: List[Dict[str, Any]]) -> Dict[str, Any]:
-    container: Dict[str, Any] = {"name": "dispatcher", "image": dispatcher_image(spec), "env": env}
+    container = _dispatcher_container("dispatcher", spec, env)
     pod: Dict[str, Any] = {"containers": [container], "terminationGracePeriodSeconds": _STOP_SECONDS}
     tls = spec.broker.tls
     if tls.enabled and tls.caSecretName:
@@ -325,10 +344,8 @@ def render_task(
                                     "restartPolicy": "Never",
                                     "containers": [
                                         {
-                                            "name": "tick",
-                                            "image": dispatcher_image(spec),
+                                            **_dispatcher_container("tick", spec, env),
                                             "args": ["tick"],
-                                            "env": env,
                                         }
                                     ],
                                 }
