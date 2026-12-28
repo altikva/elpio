@@ -64,6 +64,8 @@ All notable changes to Elpio are documented here. Format loosely follows
   address that clients use changes: see "Changing the metric of a service" in the README first.
 - An object with the labels of Elpio that another controller made is no longer taken for one of
   ours: it is reported with `NameTaken`.
+- Shorter operator logs: an unexpected error is given by its type and its calls.
+  The operator needs kopf 1.44 or later.
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
   can take 30, and to settle the message in hand.
 - `ElpioTask`: a dispatcher created with `latest` kept pulling its image at every start after

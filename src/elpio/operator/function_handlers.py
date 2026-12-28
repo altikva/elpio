@@ -39,6 +39,8 @@ from elpio.operator.common import (
     SPEC_APPLIED,
     NameTaken,
     apply_owned,
+    brief_errors,
+    describe,
     owner_reference,
     refuse,
     show_applied,
@@ -64,9 +66,7 @@ def _publish_failed(status, patch, body, logger, function: str, exc: Exception) 
 
     The timer tries again at its next tick, so the event is raised only once.
     """
-    # Only these two say why without repeating the answer of the API server.
-    why = str(exc) if isinstance(exc, (ApplyFailed, NameTaken)) else type(exc).__name__
-    message = f"the image is built, but its ElpioService was not published: {why}"
+    message = f"the image is built, but its ElpioService was not published: {describe(exc)}"
     logger.error("%s: %s", function, message)
     if status.get("phase") != "PublishFailed":
         kopf.warn(body, reason="PublishFailed", message=message)
@@ -97,7 +97,7 @@ def _tidy_builds(name: str, namespace: str, uid: str, current: str, generation, 
     try:
         runs = list_objects("tekton.dev/v1", "PipelineRun", namespace, f"elpio.io/function={name}")
     except Exception as exc:
-        logger.warning("could not list the builds of %s/%s: %s", namespace, name, exc)
+        logger.warning("could not list the builds of %s/%s: %s", namespace, name, describe(exc))
         return
     delete, cancel = superseded_builds(runs, current, generation, uid)
     for run_name in cancel:
@@ -109,13 +109,13 @@ def _tidy_builds(name: str, namespace: str, uid: str, current: str, generation, 
             merge_object("tekton.dev/v1", "PipelineRun", run_name, namespace, body)
             logger.info("cancelled superseded build %s/%s", namespace, run_name)
         except Exception as exc:
-            logger.warning("could not cancel build %s/%s: %s", namespace, run_name, exc)
+            logger.warning("could not cancel build %s/%s: %s", namespace, run_name, describe(exc))
     for run_name in delete:
         try:
             delete_object("tekton.dev/v1", "PipelineRun", run_name, namespace)
             logger.info("deleted old build %s/%s", namespace, run_name)
         except Exception as exc:
-            logger.warning("could not delete build %s/%s: %s", namespace, run_name, exc)
+            logger.warning("could not delete build %s/%s: %s", namespace, run_name, describe(exc))
 
 
 def _published(status, generation) -> bool:
@@ -147,6 +147,7 @@ def _already_handled(status, generation, namespace: str) -> bool:
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
+@brief_errors
 def reconcile_function(spec, meta, name, namespace, patch, logger, status, body, **_):
     """Kick off the build. The ElpioService is created later, once it succeeds."""
     generation = meta.get("generation")
@@ -187,6 +188,7 @@ def reconcile_function(spec, meta, name, namespace, patch, logger, status, body,
 
 
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
+@brief_errors
 def settle_function(spec, status, meta, name, namespace, patch, logger, body, **_):
     """Poll the build; publish the ElpioService only once it has succeeded."""
     generation = meta.get("generation")
