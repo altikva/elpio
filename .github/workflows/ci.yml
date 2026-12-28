@@ -11,6 +11,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# No job here writes to the repository.
+permissions:
+  contents: read
+
 # Run Node-based actions on Node 24. Several actions we depend on (azure/setup-helm,
 # arduino/setup-task, docker/*) have no Node-24 major yet; this opts them in and
 # silences the Node 20 deprecation.
@@ -82,10 +86,15 @@ jobs:
     name: test (latest versions)
     runs-on: ubuntu-latest
     steps:
+      # Versions nobody has read yet run here: no token left on disk, and no
+      # cache written that a later job could install from.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: "3.12"
+          enable-cache: false
       - run: uv sync --upgrade --extra dev --extra dispatcher
       - run: uv run --no-sync pytest -m "not e2e and not integration"
 

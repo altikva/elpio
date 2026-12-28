@@ -38,9 +38,10 @@ jobs:
             echo "::error::tag v$tag does not match pyproject version $pkg"
             exit 1
           fi
+      # A release installs from the index, never from a cache another run wrote.
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
-          enable-cache: true
+          enable-cache: false
       - name: Lint + test
         run: |
           uv sync --locked --all-extras
@@ -53,6 +54,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: false
       - name: Build sdist + wheel
         run: uv build
       - name: Check metadata
