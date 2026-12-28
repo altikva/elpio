@@ -15,11 +15,13 @@ All notable changes to Elpio are documented here. Format loosely follows
   and Redis loses the message it has in hand if it is killed.
 
 ### Added
-- `ElpioTask`: `status.dispatcherImage`, the image that its dispatcher runs.
+- `ElpioTask`: `status.dispatcherImage`, the image of the last dispatcher seen available. It is
+  absent as long as none was.
 - `ElpioTask`: a `DispatcherUpdated` condition. While a new dispatcher replaces the one that
   runs, it says so and since when, and `status.dispatcherImage` keeps the previous image.
   `Ready` does not change: the previous dispatcher still serves the queue. After 180 seconds
-  without progress, it gives the command that shows why. Nothing is rolled back.
+  without progress, it gives the command that shows why. Nothing is rolled back. At zero
+  replicas its reason is `Idle`, and its status `Unknown` when the image has not run yet.
 - `ElpioService`: a `DomainReady` condition for a service with `ingress.host` on the Knative
   engine. It follows the `DomainMapping` and, with TLS, the `Certificate`, and gives their
   reason when the domain is not served. `Ready` does not change: it is about the service.

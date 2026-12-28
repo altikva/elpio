@@ -1201,7 +1201,7 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert patch.status["observedGeneration"] == 3
     assert patch.status["ready"] is True
     assert _conditions(patch)["Ready"]["message"] == "dispatcher on queue jobs"
-    assert patch.status["dispatcherImage"] == "dispatcher:1"
+    assert "dispatcherImage" not in patch.status, "at zero, its image has not run yet"
     assert result == {"queue": "jobs", "objects": len(kinds)}
 
 
@@ -1417,15 +1417,96 @@ def test_a_new_task_has_nothing_to_replace(cluster, events):
     assert up.status["dispatcherImage"] == "dispatcher:2"
 
 
-def test_a_task_at_zero_replicas_is_not_being_replaced(cluster, events):
+def _at(monkeypatch, now):
+    monkeypatch.setattr(task_handlers, "now_rfc3339", lambda: now)
+
+
+def test_a_task_at_rest_wakes_without_an_event(cluster, events):
+    task = _Task(cluster)
+    _seed_task(cluster, replicas=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Idle")
+    assert task.rollout["status"] == "True"
+    assert "no dispatcher runs" in task.rollout["message"]
+    assert not task.look()
+    events.clear()
+
+    for available in (0, 1):
+        _roll(cluster, image="dispatcher:1", old=0, available=available, seen=bool(available))
+        task.look()
+        assert task.says()[1:] == ("dispatcher:1", "Updated")
+    # Only Ready may speak, about a start that lasts.
+    assert not {e["reason"] for e in events} - {"Ready", "DispatcherNotRunning"}
+
+
+def test_a_task_at_rest_does_not_vouch_for_an_image_that_never_ran(monkeypatch, cluster, events):
     task = _Task(cluster)
     _seed_task(cluster, replicas=0, image="dispatcher:2")
     task.look()
-    assert task.says() == (True, "dispatcher:2", "Updated")
-    # Woken, with no pod yet: Ready is the one that says if this lasts.
-    _roll(cluster, old=0, new=1, available=0)
+    assert task.says() == (True, "dispatcher:1", "Idle")
+    assert task.rollout["status"] == "Unknown"
+    assert "the next one will use dispatcher:2, which has not run" in task.rollout["message"]
+    events.clear()
+
+    # Woken. Kubernetes holds the Deployment for complete, and never says that it is late.
+    _at(monkeypatch, "2026-01-02T04:00:00Z")
+    _roll(cluster, old=0, available=0)
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "Replacing")
+    _at(monkeypatch, "2026-01-02T04:02:59Z")
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "Replacing")
+    _at(monkeypatch, "2026-01-02T04:03:00Z")
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "ReplacementStuck")
+    assert "since 2026-01-02T04:00:00Z" in task.rollout["message"]
+    assert "still serves" not in task.rollout["message"]
+
+    # Its messages expired: back to zero is not a success.
+    _seed_task(cluster, replicas=0, image="dispatcher:2")
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "Idle")
+    assert "DispatcherUpdated" not in {e["reason"] for e in events}
+
+    _roll(cluster, old=0)
     task.look()
     assert task.says()[1:] == ("dispatcher:2", "Updated")
+    assert [e["type"] for e in events if e["reason"] == "DispatcherUpdated"] == ["Normal"]
+
+
+def test_a_new_task_woken_with_an_image_that_does_not_start(monkeypatch, cluster, events):
+    _seed_task(cluster, image="dispatcher:2")
+    first = kopf.Patch()
+    _reconcile_task(first)
+    rollout = _conditions(first)["DispatcherUpdated"]
+    assert (rollout["status"], rollout["reason"]) == ("Unknown", "Idle")
+
+    _roll(cluster, old=0, available=0)
+    woken = kopf.Patch()
+    _settle_task(woken, status=dict(first.status))
+    assert _conditions(woken)["DispatcherUpdated"]["reason"] == "Starting"
+
+    _at(monkeypatch, "2026-01-02T03:07:05Z")
+    late = kopf.Patch()
+    _settle_task(late, status={**first.status, **woken.status})
+    assert _conditions(late)["DispatcherUpdated"]["reason"] == "StartStuck"
+    assert "dispatcherImage" not in late.status
+
+
+def test_task_changed_again_while_stuck_counts_from_the_last_change(monkeypatch, cluster, events):
+    task = _Task(cluster)
+    _roll(cluster, old=0, available=0, stuck=True)
+    task.look()
+    assert task.says()[1:] == ("dispatcher:1", "ReplacementStuck")
+
+    later = "2026-01-02T05:00:00Z"
+    _at(monkeypatch, later)
+    third = lambda *args: _roll(cluster, image="dispatcher:3", old=1, available=0, seen=False)  # noqa: E731
+    monkeypatch.setattr(task_handlers, "apply_all", third)
+    task.look(_reconcile_task)
+    assert task.says()[1:] == ("dispatcher:1", "Replacing")
+    assert task.rollout["lastTransitionTime"] == later
+    assert f"to dispatcher:3 since {later}" in task.rollout["message"]
 
 
 def test_a_task_of_an_operator_that_did_not_say_shows_what_runs(cluster, events):
@@ -1506,7 +1587,7 @@ def test_task_stays_ready_while_a_woken_dispatcher_starts(cluster, events):
                 "type": "DispatcherUpdated",
                 "status": "True",
                 "reason": "Updated",
-                "message": "the dispatcher runs dispatcher:1",
+                "message": "a dispatcher starts with dispatcher:1, which ran before",
             },
         ],
     }
@@ -1636,7 +1717,14 @@ def test_task_with_a_wrong_address_says_that_its_dispatcher_goes_on(cluster, lab
     if labels is not None:
         pod = {"containers": [{"image": "dispatcher:previous"}]}
         cluster.seed(
-            "apps/v1", "Deployment", "hello", {"metadata": {"labels": labels}, "spec": {"template": {"spec": pod}}}
+            "apps/v1",
+            "Deployment",
+            "hello",
+            {
+                "metadata": {"labels": labels},
+                "spec": {"replicas": 1, "template": {"spec": pod}},
+                "status": {"replicas": 1, "updatedReplicas": 1, "availableReplicas": 1},
+            },
         )
     patch = kopf.Patch()
     _reconcile_task(patch, spec={**TASK_SPEC, "broker": {"type": "redis", "address": "redis:6379/1"}})

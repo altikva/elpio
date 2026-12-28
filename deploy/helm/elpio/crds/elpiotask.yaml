@@ -147,7 +147,7 @@ spec:
                 scheduled: { type: boolean }
                 dispatcherImage:
                   type: string
-                  description: The image that the dispatcher runs.
+                  description: The image of the last dispatcher seen available.
                 observedGeneration: { type: integer }
                 conditions:
                   type: array
