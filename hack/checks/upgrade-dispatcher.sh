@@ -247,7 +247,7 @@ settled() {
   until_ok 90 "the slow $kind messages are handled" eval "[ \"\$(handler finished slow-$kind- | cut -d' ' -f1)\" = 2 ]"
   queues publish "$kind" "after-$kind"
   until_ok 60 "$VERSION delivers on $kind" finished "after-$kind" "1 1"
-  is "elpiotask/$kind" '{.status.dispatcherImage}' "$IMAGE:$VERSION" || fail "the state of $kind says $(field "elpiotask/$kind" '{.status.dispatcherImage}')"
+  until_ok 60 "the state of the $kind task names $VERSION" is "elpiotask/$kind" '{.status.dispatcherImage}' "$IMAGE:$VERSION"
 }
 # A step that fails does not end the check: the messages are counted in all cases.
 bad=0
@@ -275,3 +275,19 @@ task fresh redis redis-server 6379 fresh | kubectl apply -n "$NS" -f -
 until_ok 120 "a new task runs $VERSION" is deploy/fresh '{.spec.template.spec.containers[0].image}' "$IMAGE:$VERSION"
 [ -z "$(field elpiotask/fresh '{.spec.dispatcherImage}')" ] || fail "the API server still writes an image in a new task"
 note "an image written in a task is kept, and nothing is written in a new one"
+
+step "An image that does not exist, then back"
+updated='{.status.conditions[?(@.type=="DispatcherUpdated")]'
+runs() { is elpiotask/fresh '{.status.dispatcherImage}' "$IMAGE:$1" && is elpiotask/fresh "$updated.reason}" "$2"; }
+goes_to() { kubectl patch elpiotask fresh -n "$NS" --type merge -p "{\"spec\":{\"dispatcherImage\":\"$IMAGE:$1\"}}"; }
+until_ok 120 "the state of the new task names $VERSION" runs "$VERSION" Updated
+goes_to 0.0.0-none
+until_ok 30 "the task says that its dispatcher is being replaced" runs "$VERSION" Replacing
+until_ok 260 "then that the new one does not start" runs "$VERSION" ReplacementStuck
+is elpiotask/fresh '{.status.ready}' true || fail "the task is not Ready while its previous dispatcher runs"
+note "stuck: $(field elpiotask/fresh "$updated.message}")"
+command=$(field elpiotask/fresh "$updated.message}" | grep -o "kubectl describe pods -n [^ ]* -l elpio.io/task=[a-z]*")
+$command | grep "0.0.0-none" | grep -i "pull" || fail "the command given does not show the reason: $command"
+goes_to "$VERSION"
+until_ok 60 "back to the previous one" runs "$VERSION" Updated
+note "a dispatcher that does not start is reported, the previous one goes on, and going back works"

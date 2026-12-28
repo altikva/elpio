@@ -14,6 +14,12 @@ own them, and server-side apply. Same declarative model as the other handlers.
 ``Ready`` says whether a message put in the queue would be handled: the Secrets
 are there, KEDA can watch the queue of a task that rests at zero, and the
 dispatcher stays up. No message carries a value read from a Secret.
+
+``DispatcherUpdated`` says whether the dispatcher that runs is the one asked for:
+the previous one goes on serving, and the task stays Ready, while a new one starts
+or fails to. ``status.dispatcherImage`` is the image that runs. The operator does
+not read pods, whose environment can hold the secrets of others, so for a new one
+that does not start it gives the command that tells why.
 """
 
 from __future__ import annotations
@@ -37,12 +43,14 @@ from elpio.operator.common import (
     refuse,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
-from elpio.task import dispatcher_image, env_names, malformed_address, render_task, secret_keys
+from elpio.task import PROGRESS_SECONDS, env_names, malformed_address, render_task, secret_keys
 
 # How long a dispatcher that is starting may leave a task Ready.
 _START_SECONDS = 90
 # What a connection string carries as is.
 _URL_SAFE = re.compile(rb"[A-Za-z0-9._~!*+,;=-]*")
+
+_ROLLOUT = "DispatcherUpdated"
 
 State = Tuple[bool, str, str]
 
@@ -78,6 +86,66 @@ def _own_dispatcher(name: str, namespace: str) -> Optional[Dict[str, Any]]:
     found = get_object("apps/v1", "Deployment", name, namespace) or {}
     labels = (found.get("metadata") or {}).get("labels") or {}
     return found if labels.get("elpio.io/task") == name else None
+
+
+def _image(deployment: Dict[str, Any]) -> str:
+    return deployment["spec"]["template"]["spec"]["containers"][0]["image"]
+
+
+def _shown(status, cond_type: str) -> Dict[str, Any]:
+    return next((c for c in status.get("conditions") or [] if c.get("type") == cond_type), {})
+
+
+def _rollout(
+    name: str, namespace: str, status, running: Optional[str], now: str
+) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+    """The image that runs for the task, and whether it is the one asked for.
+
+    ``running`` is the image known so far: Kubernetes only tells the one it goes to.
+    """
+    deployment = _own_dispatcher(name, namespace)
+    if not deployment:
+        return running, None
+    image, live = _image(deployment), deployment.get("status") or {}
+    shown = _shown(status, _ROLLOUT)
+    if not deployment["spec"].get("replicas"):
+        return image, condition(_ROLLOUT, True, reason="Updated", message=f"the next dispatcher runs {image}")
+
+    # Its counts are about the previous generation until it has seen this one.
+    seen = (live.get("observedGeneration") or 0) >= (deployment["metadata"].get("generation") or 0)
+    old = (live.get("replicas") or 0) - (live.get("updatedReplicas") or 0)
+    up = bool(live.get("availableReplicas"))
+    woken = shown.get("status") == "True" and running == image
+    if seen and old <= 0 and (up or woken):
+        return image, condition(_ROLLOUT, True, reason="Updated", message=f"the dispatcher runs {image}")
+
+    since = shown.get("lastTransitionTime") if shown.get("status") == "False" else None
+    since = since or now
+    late = seen and any(
+        c.get("type") == "Progressing" and c.get("status") == "False" for c in live.get("conditions") or []
+    )
+    if running:
+        change = f"goes from {running} to {image}" if running != image else f"{image} is being replaced"
+        reason, message = "Replacing", f"the dispatcher {change} since {since}"
+    else:
+        reason, message = "Starting", f"the dispatcher {image} is starting since {since}"
+    if late:
+        reason = "ReplacementStuck" if running else "StartStuck"
+        message += (
+            f"; no progress for {PROGRESS_SECONDS} seconds, "
+            f"see kubectl describe pods -n {namespace} -l elpio.io/task={name}"
+        )
+        if running and up:
+            message += ". The previous dispatcher still serves the queue"
+    return running, condition(_ROLLOUT, False, reason=reason, message=message)
+
+
+def _write_rollout(patch, status, running: Optional[str], rollout: Optional[Dict[str, Any]], now: str) -> None:
+    known = patch.status["conditions"] if "conditions" in patch.status else status.get("conditions")
+    known = [c for c in known or [] if rollout or c.get("type") != _ROLLOUT]
+    patch.status["conditions"] = merge_conditions(known, [rollout] if rollout else [], now)
+    if running:
+        patch.status["dispatcherImage"] = running
 
 
 def _available(deployment: Optional[Dict[str, Any]], was_ready: bool) -> bool:
@@ -148,7 +216,7 @@ def _write_state(patch, status, state: State) -> None:
     ready, reason, message = state
     patch.status["ready"] = ready
     patch.status["conditions"] = merge_conditions(
-        status.get("conditions"),
+        patch.status["conditions"] if "conditions" in patch.status else status.get("conditions"),
         [condition("Ready", ready, reason=reason, message=message)],
         now_rfc3339(),
     )
@@ -160,6 +228,12 @@ def _write_state(patch, status, state: State) -> None:
 def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_):
     parsed = TaskSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTask", name, meta["uid"])
+    running = status.get("dispatcherImage")
+    if not running:
+        # Not written by 0.2.0: once the new one is applied, nothing tells it anymore.
+        before = _own_dispatcher(name, namespace) or {}
+        if (before.get("status") or {}).get("availableReplicas"):
+            running = _image(before)
 
     objects = [] if malformed_address(parsed) else render_task(name, namespace, parsed, owner=owner)
     try:
@@ -170,12 +244,10 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
     patch.status["queue"] = parsed.queue
     patch.status["scheduled"] = bool(parsed.schedule)
     patch.status["observedGeneration"] = meta.get("generation")
-    if objects:
-        patch.status["dispatcherImage"] = dispatcher_image(parsed)
-    elif kept := _own_dispatcher(name, namespace):
-        patch.status["dispatcherImage"] = kept["spec"]["template"]["spec"]["containers"][0]["image"]
     _write_state(patch, status, _task_state(name, namespace, parsed, bool(status.get("ready"))))
     _tell_unverified(patch, status, parsed, body)
+    now = now_rfc3339()
+    _write_rollout(patch, status, *_rollout(name, namespace, status, running, now), now)
     return {"queue": parsed.queue, "objects": len(objects)}
 
 
@@ -185,9 +257,21 @@ def settle_task(spec, status, name, namespace, patch, logger, body, **_):
     if ready_reason(status) == NAME_TAKEN:
         # The objects of that name are not ours: only reconcile can lift this.
         return
+    now, running = now_rfc3339(), status.get("dispatcherImage")
+    image, rollout = _rollout(name, namespace, status, running, now)
+    known = _shown(status, _ROLLOUT)
+    if rollout and (image != running or {**known, **rollout} != known):
+        _write_rollout(patch, status, image, rollout, now)
+    if rollout and rollout["reason"] != known.get("reason"):
+        # Nothing changed for a task that did not have the condition yet.
+        if rollout["status"] == "True" and known:
+            kopf.event(body, type="Normal", reason=_ROLLOUT, message=rollout["message"])
+        elif rollout["reason"].endswith("Stuck"):
+            kopf.warn(body, reason=rollout["reason"], message=rollout["message"])
+
     state = _task_state(name, namespace, TaskSpec.from_cr(dict(spec)), bool(status.get("ready")))
     ready, reason, message = state
-    known = next((c for c in status.get("conditions") or [] if c.get("type") == "Ready"), {})
+    known = _shown(status, "Ready")
     if (ready, reason, message) == (status.get("ready"), known.get("reason"), known.get("message")):
         return
     logger.info("ElpioTask %s/%s: %s", namespace, name, reason)

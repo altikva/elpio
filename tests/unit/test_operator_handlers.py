@@ -1201,7 +1201,7 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert patch.status["observedGeneration"] == 3
     assert patch.status["ready"] is True
     assert _conditions(patch)["Ready"]["message"] == "dispatcher on queue jobs"
-    assert patch.status["dispatcherImage"] == cluster.applied[0]["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert patch.status["dispatcherImage"] == "dispatcher:1"
     assert result == {"queue": "jobs", "objects": len(kinds)}
 
 
@@ -1231,7 +1231,10 @@ MQ_SPEC = {
 }
 
 
-def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER):
+DISPATCHER_LABELS = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/task": "hello"}
+
+
+def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER, image="dispatcher:1"):
     cluster.seed(
         "keda.sh/v1alpha1",
         "ScaledObject",
@@ -1243,8 +1246,12 @@ def _seed_task(cluster, watched="True", replicas=0, available=0, since=EARLIER):
         "Deployment",
         "hello",
         {
-            "spec": {"replicas": replicas},
+            "metadata": {"labels": DISPATCHER_LABELS, "generation": 1},
+            "spec": {"replicas": replicas, "template": {"spec": {"containers": [{"image": image}]}}},
             "status": {
+                "observedGeneration": 1,
+                "replicas": replicas,
+                "updatedReplicas": replicas,
                 "availableReplicas": available,
                 "conditions": [{"type": "Available", "status": "False", "lastTransitionTime": since}],
             },
@@ -1282,6 +1289,152 @@ def test_task_that_keda_cannot_watch_says_what_to_change(cluster, events):
     assert _ready_reason(patch) == "QueueNotWatched"
     assert "minReplicas" in _conditions(patch)["Ready"]["message"]
     assert events[0]["reason"] == "QueueNotWatched"
+
+
+def _roll(cluster, image="dispatcher:2", old=1, new=1, available=1, stuck=False, seen=True):
+    """The Deployment of the task while Kubernetes replaces its pods."""
+    progress = {"type": "Progressing", "status": "False" if stuck else "True"}
+    progress["reason"] = "ProgressDeadlineExceeded" if stuck else "ReplicaSetUpdated"
+    obj = {
+        "metadata": {"labels": DISPATCHER_LABELS, "generation": 2},
+        "spec": {"replicas": 1, "template": {"spec": {"containers": [{"image": image}]}}},
+        "status": {
+            "observedGeneration": 2 if seen else 1,
+            "replicas": old + new,
+            "updatedReplicas": new,
+            "availableReplicas": available,
+            "conditions": [{"type": "Available", "status": "True", "lastTransitionTime": EARLIER}, progress],
+        },
+    }
+    cluster.seed("apps/v1", "Deployment", "hello", obj)
+
+
+class _Task:
+    """A task whose status goes from one look of the operator to the next."""
+
+    def __init__(self, cluster, image="dispatcher:1"):
+        _seed_task(cluster, replicas=1, available=1, image=image)
+        self.status = {}
+        self.look()
+
+    def look(self, act=None):
+        patch = kopf.Patch()
+        (act or _settle_task)(patch, status=self.status)
+        self.status = {**self.status, **patch.status}
+        return bool(patch.status)
+
+    @property
+    def rollout(self):
+        return next(c for c in self.status["conditions"] if c["type"] == "DispatcherUpdated")
+
+    def says(self):
+        return self.status["ready"], self.status.get("dispatcherImage"), self.rollout["reason"]
+
+
+def test_task_follows_a_replacement_until_the_new_dispatcher_runs(cluster, events):
+    task = _Task(cluster)
+    assert task.says() == (True, "dispatcher:1", "Updated")
+    events.clear()
+
+    # Applied, and Kubernetes has not looked at it yet: its counts are the old ones.
+    _roll(cluster, old=0, new=1, seen=False)
+    task.look(_reconcile_task)
+    assert task.says() == (True, "dispatcher:1", "Replacing")
+    since = task.rollout["lastTransitionTime"]
+    assert since in task.rollout["message"]
+    assert "dispatcher:1" in task.rollout["message"] and "dispatcher:2" in task.rollout["message"]
+
+    _roll(cluster)
+    assert not task.look(), "nothing changed, nothing is written"
+    assert not events
+
+    _roll(cluster, old=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:2", "Updated")
+    assert [(e["type"], e["reason"]) for e in events] == [("Normal", "DispatcherUpdated")]
+
+
+def test_task_says_why_to_look_when_the_new_dispatcher_does_not_start(cluster, events):
+    task = _Task(cluster)
+    _roll(cluster)
+    task.look()
+    since = task.rollout["lastTransitionTime"]
+    events.clear()
+
+    _roll(cluster, stuck=True)
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "ReplacementStuck")
+    message = task.rollout["message"]
+    assert "kubectl describe pods -n demo -l elpio.io/task=hello" in message
+    assert since in message and "still serves" in message
+    assert not task.look()
+    assert [(e["type"], e["reason"]) for e in events] == [("Warning", "ReplacementStuck")]
+
+    # The image is there after all.
+    _roll(cluster, old=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:2", "Updated")
+
+
+def test_task_that_goes_back_to_its_previous_dispatcher(cluster, events):
+    task = _Task(cluster)
+    _roll(cluster, stuck=True)
+    task.look()
+    # The pod that never started is still counted, then goes.
+    _roll(cluster, image="dispatcher:1")
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Replacing")
+    _roll(cluster, image="dispatcher:1", old=0)
+    task.look()
+    assert task.says() == (True, "dispatcher:1", "Updated")
+
+
+def test_task_loses_its_previous_dispatcher_before_the_new_one_runs(cluster, events):
+    task = _Task(cluster)
+    _roll(cluster, stuck=True, available=0)
+    task.look()
+    assert task.says() == (False, "dispatcher:1", "ReplacementStuck")
+    assert "still serves" not in task.rollout["message"]
+
+
+def test_a_new_task_has_nothing_to_replace(cluster, events):
+    _seed_task(cluster, replicas=1, image="dispatcher:2")
+    patch = kopf.Patch()
+    _reconcile_task(patch)
+    assert _conditions(patch)["DispatcherUpdated"]["reason"] == "Starting"
+    assert "dispatcherImage" not in patch.status
+
+    _roll(cluster, old=0, available=0, stuck=True)
+    stuck = kopf.Patch()
+    _settle_task(stuck, status=dict(patch.status))
+    assert _conditions(stuck)["DispatcherUpdated"]["reason"] == "StartStuck"
+    assert "dispatcherImage" not in stuck.status
+
+    _roll(cluster, old=0)
+    up = kopf.Patch()
+    _settle_task(up, status=dict(patch.status))
+    assert _conditions(up)["DispatcherUpdated"]["reason"] == "Updated"
+    assert up.status["dispatcherImage"] == "dispatcher:2"
+
+
+def test_a_task_at_zero_replicas_is_not_being_replaced(cluster, events):
+    task = _Task(cluster)
+    _seed_task(cluster, replicas=0, image="dispatcher:2")
+    task.look()
+    assert task.says() == (True, "dispatcher:2", "Updated")
+    # Woken, with no pod yet: Ready is the one that says if this lasts.
+    _roll(cluster, old=0, new=1, available=0)
+    task.look()
+    assert task.says()[1:] == ("dispatcher:2", "Updated")
+
+
+def test_a_task_of_an_operator_that_did_not_say_shows_what_runs(cluster, events):
+    """0.2.0 wrote no image in the status: it is read before the new one is applied."""
+    _seed_task(cluster, replicas=1, available=1, image="dispatcher:latest")
+    patch = kopf.Patch()
+    seen = cluster.patch_calls
+    _reconcile_task(patch)
+    assert seen and patch.status["dispatcherImage"] == "dispatcher:latest"
 
 
 def test_task_with_a_replica_at_rest_does_not_depend_on_keda(cluster, events):
@@ -1341,13 +1494,20 @@ def test_task_stays_ready_while_a_woken_dispatcher_starts(cluster, events):
     _seed_task(cluster, replicas=1, since=now)
     ready = {
         "ready": True,
+        "dispatcherImage": "dispatcher:1",
         "conditions": [
             {
                 "type": "Ready",
                 "status": "True",
                 "reason": "Reconciled",
                 "message": "dispatcher on queue jobs",
-            }
+            },
+            {
+                "type": "DispatcherUpdated",
+                "status": "True",
+                "reason": "Updated",
+                "message": "the dispatcher runs dispatcher:1",
+            },
         ],
     }
     patch = kopf.Patch()
