@@ -145,7 +145,9 @@ stop_traffic() { # <when> [told]
   done
 }
 
-# Requests need a pod of busy: it goes to rest when no traffic comes.
+# Requests need a pod of busy: it goes to rest when no traffic comes. Wake it from zero when it
+# had no traffic for some minutes: KEDA counts the five minutes of rest from the last load it saw,
+# a single short request can escape it, and the pod would then go in the middle of the step.
 wake_busy() {
   wake busy >/dev/null
   until_ok 60 "busy runs" is deploy/busy '{.status.readyReplicas}' 1
@@ -214,7 +216,7 @@ until_ok 180 "the objects of $OLD are ready on the HTTP add-on $KEDA_HTTP_VERSIO
 sleep 20
 stop_traffic "HTTP add-on $OLD_KEDA_HTTP to $KEDA_HTTP_VERSION" told
 one_autoscaler "on $OLD, after KEDA and the add-on"
-for name in later first $SLEEPERS; do until_ok 480 "$name rests at zero" at_rest "$name"; done
+for name in busy later first $SLEEPERS; do until_ok 480 "$name rests at zero" at_rest "$name"; done
 wakes first "on $OLD, after KEDA and the add-on"
 
 step "The code under test refuses another address of the scaler, and touches nothing"
@@ -256,6 +258,7 @@ until_ok 240 "later is back at zero" at_rest later
 wakes first "after a rest on the new objects"
 
 step "Back to $OLD"
+until_ok 480 "busy rests at zero" at_rest busy
 wake_busy
 start_traffic
 helm rollback elpio 1 -n elpio-system --wait --timeout 3m >/dev/null
