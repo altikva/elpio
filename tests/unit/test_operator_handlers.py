@@ -100,7 +100,7 @@ class _FakeResource:
             obj
             for (api_version, kind, _name), obj in self.cluster.objects.items()
             if (api_version, kind) == self.key
-            and obj.get("metadata", {}).get("labels", {}).get(key) == value
+            and (not key or obj.get("metadata", {}).get("labels", {}).get(key) == value)
         ]
         return _Found({"items": items})
 
@@ -565,6 +565,114 @@ def test_service_reconcile_leaves_what_it_does_not_own(monkeypatch, cluster, eve
     _reconcile_service(kopf.Patch())
 
     assert not cluster.deleted
+
+
+def _left_certificate(cluster, name="old.example.com", secret="hello-tls", **kwargs):
+    left = {**_left(name=name, **kwargs), "spec": {"secretName": secret}}
+    cluster.seed(*CERTIFICATE[:2], name, left)
+
+
+def _steps(monkeypatch, fail_on=None):
+    """The applies and deletions, in order; the apply of ``fail_on`` is refused once."""
+    steps, refused = [], []
+
+    def spy(verb, call):
+        def run(self, *args, **kwargs):
+            body = kwargs.get("body")
+            step = (verb, self.key[1], body["metadata"]["name"] if body else kwargs["name"])
+            steps.append(step)
+            if step == fail_on and not refused:
+                refused.append(step)
+                raise ApiException(status=500)
+            return call(self, *args, **kwargs)
+
+        return run
+
+    monkeypatch.setattr(_FakeResource, "patch", spy("apply", _FakeResource.patch))
+    monkeypatch.setattr(_FakeResource, "delete", spy("delete", _FakeResource.delete))
+    return steps
+
+
+def test_service_new_certificate_waits_for_the_old_one_to_leave_its_secret(
+    monkeypatch, cluster, events
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster)
+    _seed_left(cluster, *MAPPING[:2], "old.example.com")
+    steps = _steps(monkeypatch)
+
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert steps == [
+        ("apply", "Service", "hello"),
+        ("apply", "DomainMapping", HOST),
+        ("delete", "Certificate", "old.example.com"),
+        ("apply", "Certificate", HOST),
+        ("delete", "DomainMapping", "old.example.com"),
+    ]
+
+
+def test_service_certificate_of_another_secret_leaves_after_the_new_one(
+    monkeypatch, cluster, events
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster, secret="other-tls")
+    steps = _steps(monkeypatch)
+
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert steps[-2:] == [
+        ("apply", "Certificate", HOST),
+        ("delete", "Certificate", "old.example.com"),
+    ]
+
+
+def test_service_new_certificate_refused_is_applied_on_the_next_try(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster)
+    new = ("apply", "Certificate", HOST)
+    steps = _steps(monkeypatch, fail_on=new)
+
+    with pytest.raises(ApiException):
+        _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert steps.count(new) == 2
+    assert [obj["kind"] for obj in cluster.applied].count("Certificate") == 1
+    assert cluster.deleted == ["old.example.com"]
+
+
+def test_service_same_domain_keeps_its_certificate(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _left_certificate(cluster, name=HOST)
+    _seed_left(cluster, *MAPPING)
+
+    _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
+
+    assert not cluster.deleted
+
+
+def test_service_names_the_certificate_of_someone_else_on_its_secret(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    # The label of the service does not make it one of its objects.
+    _left_certificate(cluster, name="theirs", uid="uid-2")
+    _left_certificate(cluster, name="elsewhere", secret="other-tls", uid="uid-2")
+    cluster.seed(*MAPPING, _ready("True"))
+    own = {**ISSUING, "spec": {"secretName": "hello-tls"}}
+    cluster.seed(*CERTIFICATE, own)
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)["DomainReady"]
+    assert not cluster.deleted
+    assert (shown["status"], shown["reason"]) == ("False", "SecretInUse")
+    assert shown["message"].startswith(f"Certificate {HOST}: the Certificate theirs, which")
+    assert "Secret hello-tls" in shown["message"]
+
+    del cluster.objects[(*CERTIFICATE[:2], "theirs")]
+    settled = _settled_domain(monkeypatch, cluster, {"ready": True, **patch.status})
+    assert _conditions(settled)["DomainReady"]["reason"] == "DoesNotExist"
 
 
 def test_service_reconcile_without_the_optional_kinds(monkeypatch, cluster, events):

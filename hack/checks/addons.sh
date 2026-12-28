@@ -143,17 +143,29 @@ until_ok 240 "the old pod is gone" no_pod
 until_ok 120 "the next pod reads the new value" says second
 
 step "The service changes its domain, then takes the first one back"
+# until_https <what>: wait for the value behind the certificate of $HOST. It tells how long
+# that took since $start, and what a visitor got before.
+until_https() {
+  local answer seen=""
+  until answer=$(https -m 5 --cacert /tmp/ca.crt 2>&1) && [[ $answer == *"Hello second!"* ]]; do
+    answer=$(grep -v "^command terminated" <<<"$answer" | head -1 | cut -c1-160)
+    [[ $seen == *"[$answer]"* ]] || { seen+=" [$answer]"; echo "after $((SECONDS - start))s: $answer"; }
+    [ $((SECONDS - start)) -lt 120 ] || fail "$1: not within 120s, answers:$seen"
+    sleep 1
+  done
+  note "$1: $((SECONDS - start))s after the change; answers before:${seen:- none}"
+}
 moves_to() { # <new host> <old host>
+  local HOST=$1 start=$SECONDS
   kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"ingress\":{\"host\":\"$1\"}}}"
   kubectl wait --for=create "domainmapping/$1" "certificate/$1" -n "$NS" --timeout=60s
+  until_https "HTTPS answers at $1 with its own certificate"
   until_ok 60 "the mapping of $2 is removed" gone "domainmapping/$2"
   until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
-  kubectl wait "domainmapping/$1" -n "$NS" --for=condition=Ready --timeout=5m
   until_ok 60 "the service says that $1 is served" is esvc/hello "$domain.status}" True
 }
 moves_to "other.$HOST" "$HOST"
 moves_to "$HOST" "other.$HOST"
-until_ok 120 "HTTPS answers at the first domain" says second
 note "a domain that the service leaves is removed, with its certificate"
 
 step "Deleting the service"

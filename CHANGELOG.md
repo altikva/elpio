@@ -30,7 +30,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioService`: a changed or removed `ingress.host` left the old `DomainMapping` and its
   `Certificate`, and the old domain kept answering. On the KEDA engine, a change of
   `scaling.metric` between `cpu` and a request metric left two autoscalers on one service.
-  What an earlier spec left behind is removed, also when the upgraded operator starts.
+  What an earlier spec left behind is removed, also when the upgraded operator starts. The old
+  `Certificate` goes just before the new one is applied: both write to the same Secret, and
+  cert-manager issues nothing while the two exist. When a `Certificate` that the service did
+  not make uses that Secret, it is left alone and `DomainReady` names it (`SecretInUse`).
 
 ## [0.2.0] - 2026-12-27
 
