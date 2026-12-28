@@ -16,11 +16,12 @@ per-CRD handlers only carry their own status/condition logic.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 
 import kopf
+from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
-from elpio.k8s import apply_object, read_object
+from elpio.k8s import apply_object, delete_object, list_objects, read_object
 from elpio.models.service import GROUP, VERSION
 from elpio.status import condition, merge_conditions, now_rfc3339
 
@@ -115,6 +116,36 @@ def apply_all(objects: Iterable[Dict[str, Any]], logger: Any, label: str) -> int
             obj["metadata"]["name"],
         )
     return len(pairs)
+
+
+def remove_stale(
+    kinds: Iterable[Tuple[str, str]],
+    objects: Iterable[Dict[str, Any]],
+    namespace: str,
+    label_selector: str,
+    uid: str,
+    logger: Any,
+) -> None:
+    """Delete the objects of ``kinds`` that an earlier spec made and this one does not.
+
+    Only those whose owner reference has ``uid``: a label alone is not enough to
+    delete. A kind that the cluster does not know has nothing left.
+    """
+    wanted = {(obj["apiVersion"], obj["kind"], obj["metadata"]["name"]) for obj in objects}
+    for api_version, kind in kinds:
+        try:
+            found = list_objects(api_version, kind, namespace, label_selector)
+        except ResourceNotFoundError:
+            continue
+        for live in found:
+            meta = live["metadata"]
+            owners = {ref.get("uid") for ref in meta.get("ownerReferences") or []}
+            if uid not in owners or (api_version, kind, meta["name"]) in wanted:
+                continue
+            if meta.get("deletionTimestamp"):
+                continue
+            delete_object(api_version, kind, meta["name"], namespace)
+            logger.info("deleted %s %s/%s, no longer in the spec", kind, namespace, meta["name"])
 
 
 def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:

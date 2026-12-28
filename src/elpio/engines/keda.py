@@ -39,6 +39,10 @@ _HTTP_METRICS = ("concurrency", "rps")
 
 class KedaEngine(ServingEngine):
     name = "keda"
+    replaceable = (
+        ("http.keda.sh/v1alpha1", "HTTPScaledObject"),
+        ("keda.sh/v1alpha1", "ScaledObject"),
+    )
 
     def render(
         self,
