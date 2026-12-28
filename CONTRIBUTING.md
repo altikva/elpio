@@ -42,3 +42,10 @@ section 4 of the agreement).
 
 New Python files start with the Altikva header block; `task headers` applies
 it.
+
+## Change the version
+
+A release pull request changes the version in `pyproject.toml`, `src/elpio/version.py`,
+`deploy/helm/elpio/Chart.yaml` (`version` and `appVersion`) and the image of
+`deploy/operator/deployment.yaml`. Then run `uv lock`: the lock holds the version too, and the
+checks and the release refuse a lock that does not match.
