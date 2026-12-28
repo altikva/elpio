@@ -331,7 +331,7 @@ def test_service_reconcile_error_is_counted_warned_and_reraised(
     patch = kopf.Patch()
     errors, successes = _reconciles("error"), _reconciles("success")
 
-    with pytest.raises(RuntimeError, match="boom"):
+    with pytest.raises(kopf.TemporaryError, match="^unexpected RuntimeError$"):
         _reconcile_service(patch)
 
     assert not patch.status
@@ -345,7 +345,7 @@ def test_service_reconcile_error_is_counted_warned_and_reraised(
 def test_service_reconcile_rejects_an_invalid_spec(cluster, events):
     patch = kopf.Patch()
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(kopf.TemporaryError, match="^unexpected ValidationError on image$"):
         _reconcile_service(patch, spec={})
 
     assert not cluster.applied
@@ -788,7 +788,7 @@ def test_function_reconcile_error_leaves_status_unwritten(cluster, events, spec,
     cluster.apply_error = RuntimeError("boom")
     patch = kopf.Patch()
 
-    with pytest.raises(error):
+    with pytest.raises(kopf.TemporaryError, match=error.__name__):
         _reconcile_function(patch, spec=spec)
 
     assert not patch.status
@@ -1133,7 +1133,7 @@ def test_function_reconcile_records_the_build_when_cleanup_fails(cluster, events
         _reconcile_function(patch)
 
     assert patch.status["build"] == "hello-build-3"
-    assert "forbidden" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_function_settle_reports_a_failure_once(cluster, events):
@@ -1624,7 +1624,7 @@ def test_task_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     cluster.apply_error = RuntimeError("boom")
     patch = kopf.Patch()
 
-    with pytest.raises(error):
+    with pytest.raises(kopf.TemporaryError, match=error.__name__):
         _reconcile_task(patch, spec=spec)
 
     assert not patch.status
@@ -1900,7 +1900,59 @@ def test_tenant_reconcile_error_leaves_status_unwritten(cluster, spec, error):
     cluster.apply_error = RuntimeError("boom")
     patch = kopf.Patch()
 
-    with pytest.raises(error):
+    with pytest.raises(kopf.TemporaryError, match=error.__name__):
         _reconcile_tenant(patch, spec)
 
     assert not patch.status
+
+
+# -- Errors -------------------------------------------------------------------
+
+CANARY = "c4nary-value"
+
+
+def _refusal():
+    refusal = ApiException(status=422, reason=f"bad {CANARY}")
+    causes = [{"field": "data.token", "message": f"Invalid value: {CANARY}"}]
+    refusal.body = json.dumps(
+        {"message": CANARY, "reason": "Invalid", "details": {"causes": causes}}
+    )
+    return refusal
+
+
+@pytest.mark.parametrize(
+    "error, data, told",
+    [
+        (_refusal(), CANARY, "Secret registry: Invalid on data.token"),
+        (ValueError(f"cannot send {CANARY}"), CANARY, "unexpected ValueError"),
+        # Refused by the model.
+        (None, {"nested": CANARY}, "unexpected ValidationError on secrets.0.data.token"),
+    ],
+)
+def test_an_error_on_a_tenant_never_quotes_the_spec_or_the_answer(
+    monkeypatch, cluster, events, caplog, error, data, told
+):
+    apply = _FakeResource.server_side_apply
+
+    def refuse_the_secret(self, body, **kwargs):
+        if body["kind"] == "Secret":
+            raise error from KeyError(CANARY)
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_the_secret)
+    patch = kopf.Patch()
+    spec = {"secrets": [{"name": "registry", "data": {"token": data}}]}
+    with pytest.raises(kopf.TemporaryError) as failed:
+        _reconcile_tenant(patch, spec)
+    # What kopf does with it: the log, with the trace, and an annotation with its text.
+    LOG.error("failed: %s", failed.value, exc_info=failed.value)
+    assert told in str(failed.value)
+    assert told in caplog.text
+    assert "Traceback" in caplog.text
+    if told.startswith("unexpected"):
+        assert " in reconcile_tenant\n" in caplog.text
+    if isinstance(error, ValueError):
+        assert "ValueError\n" in caplog.text and "KeyError" in caplog.text
+        assert " in refuse_the_secret\n" in caplog.text
+    for shown in (str(failed.value), caplog.text, json.dumps([dict(patch), events])):
+        assert CANARY not in shown

@@ -18,7 +18,7 @@ classifiers = [
   "Topic :: System :: Clustering",
 ]
 dependencies = [
-  "kopf>=1.37",
+  "kopf>=1.44",
   "kubernetes>=29.0",
   "pydantic>=2.5",
   "click>=8.1",
