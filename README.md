@@ -98,14 +98,14 @@ A change of `ingress.host` cuts the previous domain at once: its `DomainMapping`
 takes the time that the authority needs to issue the certificate. Until then the new domain can
 answer with the certificate of the previous one, which a browser refuses.
 
-To change without an interruption, create a second `ElpioService` with the same spec and the new
-host, wait until its `DomainReady` is `True`, send the traffic to the new domain, then delete the
-first service.
+To change without an interruption, point the DNS of the new host to the cluster, create a second
+`ElpioService` with the same spec and the new host, wait until its `DomainReady` is `True`, move
+your clients to the new domain, then delete the first service.
 
 The certificate and its private key are in the Secret `<service>-tls`, in the namespace of the
-service. The next certificate of the service replaces them, so two services never share this Secret:
-do not use its name for something else. cert-manager keeps the Secret by default when the domain,
-`ingress.tls` or the service is removed. Once nothing uses it:
+service. Its name comes from the service, so two services do not share it, and the next certificate
+of the service replaces its content: do not use this name for something else. cert-manager keeps the
+Secret by default when the domain, `ingress.tls` or the service is removed. Once nothing uses it:
 
 ```bash
 kubectl delete secret <service>-tls -n <namespace>
