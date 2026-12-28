@@ -36,6 +36,10 @@ _OLD_DEFAULT_IMAGE = f"{_DISPATCHER}:latest"
 # The dispatcher waits up to 30 seconds for the handler, then settles the message.
 # With the 30 seconds Kubernetes gives by default, it could be killed in between.
 _STOP_SECONDS = 60
+# When Kubernetes reports a new dispatcher that does not start: it only says so, and goes
+# on trying. An image of about 70 MB takes a minute at 10 Mbit/s, and the count starts
+# again when a pod comes up.
+PROGRESS_SECONDS = 180
 # Read by KEDA from the dispatcher's env, not by the dispatcher.
 _KEDA_HOST_ENV = "ELPIO_KEDA_RABBITMQ_HOST"
 _KEDA_TLS_ENV = "ELPIO_KEDA_TLS"
@@ -307,6 +311,7 @@ def render_task(
             # A dispatcher the broker turns away exits at once: do not count it
             # as available between two restarts.
             "minReadySeconds": 10,
+            "progressDeadlineSeconds": PROGRESS_SECONDS,
             "selector": {"matchLabels": {"app": name}},
             "template": {
                 "metadata": {"labels": labels},

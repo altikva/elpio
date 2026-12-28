@@ -145,7 +145,9 @@ spec:
                 ready: { type: boolean }
                 queue: { type: string }
                 scheduled: { type: boolean }
-                dispatcherImage: { type: string }
+                dispatcherImage:
+                  type: string
+                  description: The image that the dispatcher runs.
                 observedGeneration: { type: integer }
                 conditions:
                   type: array

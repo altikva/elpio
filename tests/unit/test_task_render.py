@@ -342,3 +342,9 @@ def test_a_dispatcher_has_the_time_to_settle_its_message():
     """It waits up to 30 seconds for the handler before it can settle."""
     pod = _by_kind(render_task("emailq", "demo", REDIS))["Deployment"][0]["spec"]["template"]["spec"]
     assert pod["terminationGracePeriodSeconds"] > 30
+
+
+def test_a_dispatcher_that_does_not_start_is_reported_in_minutes():
+    """Kubernetes waits ten by default. The time to pull the image has to fit in."""
+    spec = _by_kind(render_task("emailq", "demo", REDIS))["Deployment"][0]["spec"]
+    assert spec["minReadySeconds"] < 60 < spec["progressDeadlineSeconds"] < 600
