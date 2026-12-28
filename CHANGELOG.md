@@ -18,13 +18,20 @@ All notable changes to Elpio are documented here. Format loosely follows
   applied anymore. Before the upgrade, list who else wrote on these objects:
 
   ```bash
-  kubectl get deployments,services,ingresses,networkpolicies,resourcequotas,limitranges,rolebindings,secrets \
+  kubectl get deployments,services,cronjobs,namespaces,serviceaccounts,resourcequotas,limitranges,networkpolicies,rolebindings,secrets \
     -A -l app.kubernetes.io/managed-by=elpio --show-managed-fields -o go-template='{{range .items}}{{$o := .}}{{range .metadata.managedFields}}{{if not .subresource}}{{if ne .manager "elpio"}}{{$o.kind}} {{$o.metadata.namespace}}/{{$o.metadata.name}}: {{.manager}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}'
   ```
 
-  Add `ksvc,domainmappings` with the Knative engine, `httpscaledobjects,scaledobjects` with KEDA. A
-  controller of the cluster can be in the list. A name such as `kubectl-edit` or `kubectl-patch` is a
-  change made by hand: write its value in the Elpio resource, or accept to lose it.
+  Add the kinds of what is installed: `ksvc,domainmappings` with the Knative engine,
+  `httpscaledobjects` with the KEDA engine, `scaledobjects,triggerauthentications` with KEDA,
+  `certificates` with cert-manager, `externalsecrets` with the External Secrets Operator, and
+  `elpioservices` if you have functions: the service of a function goes back to its spec at its
+  next build. An object that lost its label `app.kubernetes.io/managed-by` is not listed.
+
+  A controller of the cluster can be in the list. A name such as `kubectl-edit` or `kubectl-patch`
+  is a change made by hand. Only the fields that Elpio writes go back: `kubectl get <object> -o yaml
+  --show-managed-fields` tells which ones were changed. Write the value in the Elpio resource, or
+  accept to lose it. On a cluster, the command was tried with a Knative service only.
 - `ElpioTenant`: a quota raised by hand on `elpio-quota` goes back to the one of the tenant, and new
   pods can then be refused. Write the value in the `ElpioTenant` **before** the upgrade.
 - Fleet API: a service whose field was changed with another tool gets a 409, which names the field
