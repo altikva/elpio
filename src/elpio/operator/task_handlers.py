@@ -153,9 +153,11 @@ def _rollout(
         reason, message = "Starting", f"the dispatcher {image} is starting since {since}"
     if late:
         reason = "ReplacementStuck" if running else "StartStuck"
+        # Two pods match while the previous one runs, and kubectl then leaves out the
+        # events, which hold the reason, unless it is asked for them.
         message += (
             f"; no progress for {PROGRESS_SECONDS} seconds, "
-            f"see kubectl describe pods -n {namespace} -l elpio.io/task={name}"
+            f"see kubectl describe pods -n {namespace} -l elpio.io/task={name} --show-events=true"
         )
         if running and up:
             message += ". The previous dispatcher still serves the queue"

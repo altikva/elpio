@@ -283,39 +283,51 @@ runs() { is "elpiotask/$1" '{.status.dispatcherImage}' "${2:+$IMAGE:$2}" && is "
 goes_to() { kubectl patch elpiotask "$1" -n "$NS" --type merge -p "{\"spec\":{\"dispatcherImage\":\"$IMAGE:$2\"}}"; }
 to_rest() { kubectl exec -n "$NS" deploy/redis-server -- redis-cli rpush rest "{\"id\":\"$1\"}"; }
 tells_why() { # <task>: the message says what is wrong, and its command shows it
-  local command
+  local command shown
   note "$1 is stuck: $(field "elpiotask/$1" "$updated.message}")"
-  command=$(field "elpiotask/$1" "$updated.message}" | grep -o "kubectl describe pods -n [^ ]* -l elpio.io/task=[a-z]*")
-  $command | grep "0.0.0-none" | grep -i "pull" || fail "the command given does not show the reason: $command"
+  command=$(field "elpiotask/$1" "$updated.message}" | grep -o "kubectl describe pods -n [^ ]* -l elpio.io/task=[a-z]* --show-events=true")
+  shown=$($command 2>&1) || true
+  if ! grep "0.0.0-none" <<<"$shown" | grep -i "pull"; then
+    echo "$shown"
+    fail "the command given does not show the reason: $command"
+  fi
 }
-FLOOR=0 task rest redis redis-server 6379 rest | kubectl apply -n "$NS" -f -
-until_ok 60 "a new task at rest does not say that its image ran" runs rest "" Idle
-until_ok 60 "KEDA watches its queue" is elpiotask/rest '{.status.ready}' true
-to_rest first
-until_ok 120 "it wakes and delivers" finished first "1 1"
-until_ok 60 "its state names $VERSION" runs rest "$VERSION" Updated
-
-until_ok 120 "the state of the new task names $VERSION" runs fresh "$VERSION" Updated
-goes_to fresh 0.0.0-none
-until_ok 30 "the task says that its dispatcher is being replaced" runs fresh "$VERSION" Replacing
-until_ok 260 "then that the new one does not start" runs fresh "$VERSION" ReplacementStuck
-is elpiotask/fresh '{.status.ready}' true || fail "the task is not Ready while its previous dispatcher runs"
-tells_why fresh
-goes_to fresh "$VERSION"
-until_ok 60 "back to the previous one" runs fresh "$VERSION" Updated
-
-# KEDA waits five minutes after the last message.
-until_ok 400 "the other task is back at rest" runs rest "$VERSION" Idle
-goes_to rest 0.0.0-none
-until_ok 60 "at rest, it does not vouch for the new image" is elpiotask/rest "$updated.status}" Unknown
-runs rest "$VERSION" Idle || fail "at rest, the state says $(field elpiotask/rest "$updated.message}")"
-to_rest second
-until_ok 90 "woken, it says that its dispatcher is being replaced" runs rest "$VERSION" Replacing
-note "Kubernetes about the woken dispatcher: $(field deploy/rest '{.status.conditions[?(@.type=="Progressing")].reason}')"
-until_ok 260 "then that the new one does not start" runs rest "$VERSION" ReplacementStuck
-is elpiotask/rest '{.status.ready}' false || fail "the task is Ready and nothing serves its queue"
-tells_why rest
-goes_to rest "$VERSION"
-until_ok 120 "the message that waited is delivered" finished second "1 1"
-until_ok 60 "the task is back to the previous image" runs rest "$VERSION" Updated
+at_one() {
+  until_ok 120 "the state of the new task names $VERSION" runs fresh "$VERSION" Updated
+  goes_to fresh 0.0.0-none
+  until_ok 30 "the task says that its dispatcher is being replaced" runs fresh "$VERSION" Replacing
+  until_ok 260 "then that the new one does not start" runs fresh "$VERSION" ReplacementStuck
+  is elpiotask/fresh '{.status.ready}' true || fail "the task is not Ready while its previous dispatcher runs"
+  tells_why fresh
+  goes_to fresh "$VERSION"
+  until_ok 60 "back to the previous one" runs fresh "$VERSION" Updated
+}
+from_zero() {
+  FLOOR=0 task rest redis redis-server 6379 rest | kubectl apply -n "$NS" -f -
+  until_ok 60 "a new task at rest does not say that its image ran" runs rest "" Idle
+  until_ok 60 "KEDA watches its queue" is elpiotask/rest '{.status.ready}' true
+  to_rest first
+  until_ok 120 "it wakes and delivers" finished first "1 1"
+  until_ok 60 "its state names $VERSION" runs rest "$VERSION" Updated
+  # KEDA waits five minutes after the last message.
+  until_ok 400 "it is back at rest" runs rest "$VERSION" Idle
+  goes_to rest 0.0.0-none
+  until_ok 60 "at rest, it does not vouch for the new image" is elpiotask/rest "$updated.status}" Unknown
+  runs rest "$VERSION" Idle || fail "at rest, the state says $(field elpiotask/rest "$updated.message}")"
+  to_rest second
+  until_ok 90 "woken, it says that its dispatcher is being replaced" runs rest "$VERSION" Replacing
+  note "Kubernetes about the woken dispatcher: $(field deploy/rest '{.status.conditions[?(@.type=="Progressing")].reason}')"
+  until_ok 260 "then that the new one does not start" runs rest "$VERSION" ReplacementStuck
+  is elpiotask/rest '{.status.ready}' false || fail "the task is Ready and nothing serves its queue"
+  tells_why rest
+  goes_to rest "$VERSION"
+  until_ok 120 "the message that waited is delivered" finished second "1 1"
+  until_ok 60 "the task is back to the previous image" runs rest "$VERSION" Updated
+}
+# At once, and each goes to its end whatever happens to the other.
+at_one & one=$!
+from_zero & zero=$!
+wait "$one" || bad=1
+wait "$zero" || bad=1
+[ "$bad" = 0 ] || fail "a step failed, see above"
 note "a dispatcher that does not start is reported, at one replica and from zero, and going back works"
