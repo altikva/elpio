@@ -12,6 +12,7 @@ The operator looks at a resource again when an annotation of it changes: that is
 test asks for one more pass.
 """
 
+import base64
 import json
 import os
 import subprocess
@@ -279,6 +280,8 @@ def test_a_secret_of_an_earlier_version_follows_the_spec_too(web):
 def test_the_text_of_a_refusal_is_not_repeated():
     """The refusal quotes a value of the Secret; the operator keeps it to itself."""
     canary = "c4nary-value"
+    # The API server knows the value of a Secret in base64.
+    forms = (canary, base64.b64encode(canary.encode()).decode())
     group = "admissionregistration.k8s.io"
     rule = {
         "apiGroups": [""],
@@ -323,7 +326,8 @@ def test_the_text_of_a_refusal_is_not_repeated():
 
     _kubectl("apply", "-f", "-", stdin=both)
     try:
-        _wait(lambda: canary in answer(), "the policy to refuse, with the value in its answer")
+        quoted = "the policy to refuse, with the value in its answer"
+        _wait(lambda: any(form in answer() for form in forms), quoted)
         _kubectl("apply", "-f", "-", stdin=json.dumps(tenant))
         _wait(lambda: _condition(_get(*target), "SpecApplied") == "False", "the refusal")
         time.sleep(5)
@@ -337,7 +341,7 @@ def test_the_text_of_a_refusal_is_not_repeated():
         # The refusal is there, in each place, for the check to mean something.
         for shown in (json.dumps(annotations), json.dumps(events), log, json.dumps(live["status"])):
             assert "Secret refused: " in shown
-            assert canary not in shown
+            assert not any(form in shown for form in forms)
     finally:
         _kubectl("delete", *target, "--wait=false", check=False)
         _kubectl("delete", "-f", "-", "--ignore-not-found", stdin=both)
