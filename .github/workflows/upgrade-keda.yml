@@ -27,7 +27,7 @@ jobs:
       fail-fast: false
       matrix:
         # The oldest version that the operator accepts, and the latest.
-        http-add-on: ["0.14.0", "0.16.1"]
+        http-add-on: ["0.14.0", "0.16.0"]
     steps:
       # The script takes the chart of the published version from its tag.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
