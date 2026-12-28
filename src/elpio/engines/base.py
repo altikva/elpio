@@ -31,6 +31,9 @@ class ServingEngine(ABC):
     # drop. What is left of them would keep acting on the service, so it is removed.
     # An ExternalSecret is not here: an older revision may still read its Secret.
     replaceable: Tuple[Tuple[str, str], ...] = ()
+    # Those of ``replaceable`` that scale the service. The one that goes must be gone
+    # before the next is applied: two would fight over the number of pods.
+    autoscalers: Tuple[Tuple[str, str], ...] = ()
 
     @abstractmethod
     def render(
