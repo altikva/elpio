@@ -558,10 +558,26 @@ def test_service_reconcile_removes_the_domain_of_an_earlier_spec(
 HTTP = ("http.keda.sh/v1alpha1", "HTTPScaledObject", "hello")
 SCALED = ("keda.sh/v1alpha1", "ScaledObject", "hello")
 ROUTE = ("http.keda.sh/v1beta1", "InterceptorRoute", "hello")
+SCALED_CRD = (
+    "apiextensions.k8s.io/v1", "CustomResourceDefinition", "scaledobjects.keda.sh"
+)
 SCALER = "keda-add-ons-http-external-scaler.keda:9090"
 CPU_SPEC = {
     **SERVICE_SPEC, "scaling": {"metric": "cpu"}, "resources": {"requests": {"cpu": "50m"}}
 }
+
+
+def _keda_crd(*behaviors):
+    """The definition of ScaledObject, with what a fallback can do in this KEDA."""
+    fallback = {"behavior": {"enum": list(behaviors)}} if behaviors else {"replicas": {}}
+    spec = {"properties": {"fallback": {"properties": fallback}}}
+    schema = {"openAPIV3Schema": {"properties": {"spec": spec}}}
+    return {"spec": {"versions": [{"name": "v1alpha1", "schema": schema}]}}
+
+
+def _on_route(metric, target=100, scaler=SCALER):
+    return {"scalerAddress": scaler, "interceptorRoute": "hello",
+            "elpioMetric": metric, "elpioTarget": str(target)}
 
 
 def _merge(into, patch):
@@ -599,6 +615,7 @@ class _Keda:
         http["metadata"].update(uid="uid-http")
         http["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "elpio"
         self.cluster.objects[HTTP] = http
+        self.cluster.objects[SCALED_CRD] = _keda_crd("static", "scalingModifiers")
         self.act()
         assert self.trigger == {"scalerAddress": SCALER, "httpScaledObject": "hello"}
 
@@ -707,7 +724,7 @@ def _is_on(keda, metric):
         assert keda.trigger == {"value": "100"}
         assert ROUTE not in objects
     else:
-        assert keda.trigger == {"scalerAddress": SCALER, "interceptorRoute": "hello"}
+        assert keda.trigger == _on_route(metric)
         assert ROUTE in objects
     assert not keda.drops
 
@@ -769,7 +786,7 @@ def test_nothing_is_applied_while_the_add_on_holds_the_autoscaler(keda, events):
             {"type": "SpecApplied", "status": "False", "message": str(failed.value)}
         ]}
     assert "still scales the service" in str(failed.value)
-    assert {HTTP, SCALED} == set(keda.cluster.objects)
+    assert {HTTP, SCALED, SCALED_CRD} == set(keda.cluster.objects)
     assert set(keda.steps) == {"patch HTTPScaledObject"}
     assert [e["reason"] for e in events] == ["AutoscalerLeaving"]
 
@@ -779,7 +796,7 @@ def test_nothing_is_applied_while_the_add_on_holds_the_autoscaler(keda, events):
 
 
 def _nothing_touched(keda):
-    assert {HTTP, SCALED} == set(keda.cluster.objects)
+    assert {HTTP, SCALED, SCALED_CRD} == set(keda.cluster.objects)
     assert not keda.steps
     assert "annotations" not in keda.cluster.objects[HTTP]["metadata"]
 
@@ -810,7 +827,77 @@ def test_a_scaler_at_another_address_is_told_before_anything_is_touched(monkeypa
 
     monkeypatch.setenv("ELPIO_KEDA_HTTP_SCALER", "scaler.other:9090")
     keda.scale_on("rps")
-    assert keda.trigger == {"scalerAddress": "scaler.other:9090", "interceptorRoute": "hello"}
+    assert keda.trigger == _on_route("rps", scaler="scaler.other:9090")
+
+
+@pytest.mark.parametrize(
+    "behaviors", [(), ("static", "currentReplicas")], ids=["before 2.17", "2.17 to 2.19"]
+)
+def test_a_keda_that_cannot_wake_on_a_route_is_told_before_anything_is_touched(keda, behaviors):
+    objects = keda.cluster.objects
+    objects[SCALED_CRD] = _keda_crd(*behaviors)
+    objects[SCALED]["status"] = {
+        **_ready_child()["status"], "externalMetricNames": ["s0-http-demo_002Fhello"]
+    }
+    patch, spec = kopf.Patch(), {**CPU_SPEC, "scaling": {"metric": "rps"}}
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec=spec)
+    shown = _conditions(patch)["SpecApplied"]
+    assert shown["reason"] == "KedaVersion"
+    assert "KEDA has to be 2.20 or later" in shown["message"]
+    _nothing_touched(keda)
+    # What runs still wakes up, and is shown so.
+    _settle_service(patch, {"ready": False}, spec=spec)
+    assert patch.status["ready"] is True
+
+    # The cpu metric works with it.
+    before = copy.deepcopy(objects)
+    keda.scale_on("cpu")
+    _is_on(keda, "cpu")
+    # So a new service gets no object that would not work.
+    keda.cluster.objects = {SCALED_CRD: before[SCALED_CRD]}
+    with pytest.raises(kopf.TemporaryError):
+        keda.scale_on("rps")
+    assert set(keda.cluster.objects) == {SCALED_CRD}
+
+    keda.cluster.objects = {**before, SCALED_CRD: _keda_crd("static", "scalingModifiers")}
+    keda.scale_on("rps")
+    _is_on(keda, "rps")
+
+
+@pytest.mark.parametrize(
+    "metric, names, ready",
+    [
+        ("rps", None, False),
+        ("rps", [], False),
+        # Of the previous autoscaler, and of the previous metric.
+        ("rps", ["s0-http-demo_002Fhello"], False),
+        ("rps", ["s0-http_hello_concurrency"], False),
+        ("rps", ["s0-http_hello_rate"], True),
+        ("concurrency", ["s0-http_hello_rate"], False),
+        ("concurrency", ["s0-http_hello_concurrency"], True),
+        ("cpu", None, True),
+    ],
+)
+def test_a_service_is_ready_once_keda_measures_its_requests(keda, metric, names, ready):
+    keda.scale_on(metric)
+    status = _ready_child()["status"]
+    keda.cluster.objects[SCALED]["status"] = {**status, "externalMetricNames": names}
+    spec = {**CPU_SPEC, "scaling": {"metric": metric}}
+    patch = kopf.Patch()
+    _settle_service(patch, {"ready": not ready}, spec=spec)
+    assert patch.status["ready"] is ready
+    assert _reconcile_service(kopf.Patch(), spec=spec)["ready"] is ready
+
+
+def test_a_new_metric_or_target_changes_the_autoscaler(keda):
+    # KEDA does not see a change of the route alone.
+    seen = []
+    for metric, target in (("rps", 100), ("rps", 50), ("concurrency", 50)):
+        spec = {**CPU_SPEC, "scaling": {"metric": metric, "target": target}}
+        _reconcile_service(kopf.Patch(), spec=spec)
+        seen.append(copy.deepcopy(keda.trigger))
+    assert seen == [_on_route("rps"), _on_route("rps", 50), _on_route("concurrency", 50)]
 
 
 @pytest.mark.parametrize(

@@ -159,8 +159,8 @@ others may work and have not been tried.
 | Tool | Checked with | Known limit |
 |------|--------------|-------------|
 | Knative Serving | 1.15, 1.24 | |
-| KEDA | 2.15, 2.21 | |
-| KEDA HTTP add-on (`keda` engine) | 0.14.0, 0.16.0, 0.16.1 | 0.14 or later |
+| KEDA | 2.15, 2.20, 2.21 | 2.20 or later for a service with a request metric (`concurrency`, `rps`) on the `keda` engine |
+| KEDA HTTP add-on (`keda` engine) | 0.14.0, 0.16.0 | 0.14 or later |
 | Tekton Pipelines | 1.18 | |
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |

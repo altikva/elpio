@@ -6,12 +6,18 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Breaking changes
-- **KEDA engine: upgrade the KEDA HTTP add-on to 0.14 or later before Elpio.** A service with a request
-  metric now has an `InterceptorRoute` and a `ScaledObject` of Elpio, in place of the
-  `HTTPScaledObject` that the add-on is to remove in 1.0. When the new operator starts, it takes over
-  the `ScaledObject` of each service, then deletes the `HTTPScaledObject`. The address of the
-  services does not change. With an older add-on, `SpecApplied` says so, nothing is touched, and no
-  change of the spec is applied until the add-on is upgraded.
+- **KEDA engine: a service with the metric `concurrency` or `rps` now needs KEDA 2.20 or later, and the
+  KEDA HTTP add-on 0.14 or later.** 0.2.0 worked with KEDA 2.15. Upgrade KEDA first, then the add-on,
+  then Elpio.
+  - Not concerned: the Knative engine, services with the metric `cpu`, and every `ElpioTask`. KEDA 2.15
+    still serves them.
+  - With an older KEDA or add-on, a request may not wake a service. So Elpio refuses it before it
+    touches anything: `SpecApplied` says which one to upgrade, the services go on with the objects of
+    0.2.0, and no change of their spec is applied until then. A new service gets no object.
+- **KEDA engine: the `HTTPScaledObject` of these services is replaced** by an `InterceptorRoute` and a
+  `ScaledObject` of Elpio: the add-on is to remove that kind in 1.0. When the new operator starts, it
+  takes over the `ScaledObject` of each service, then deletes the `HTTPScaledObject`. The address of
+  the services does not change.
   - Upgrade the add-on to 1.0 only after Elpio, once no `HTTPScaledObject` is left:
     `kubectl get httpscaledobjects -A`.
   - If the add-on is not in the namespace `keda`, set `keda.httpScaler` in the Helm chart, or
