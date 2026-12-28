@@ -1365,7 +1365,7 @@ def test_task_says_why_to_look_when_the_new_dispatcher_does_not_start(cluster, e
     task.look()
     assert task.says() == (True, "dispatcher:1", "ReplacementStuck")
     message = task.rollout["message"]
-    assert "kubectl describe pods -n demo -l elpio.io/task=hello" in message
+    assert "kubectl describe pods -n demo -l elpio.io/task=hello --show-events=true" in message
     assert since in message and "still serves" in message
     assert not task.look()
     assert [(e["type"], e["reason"]) for e in events] == [("Warning", "ReplacementStuck")]
