@@ -63,7 +63,7 @@ def test_quota_maps_requests_and_limits():
 
 def test_reflected_secret_is_annotated():
     secret = _by_kind(render_tenant("acme", FULL))["Secret"][0]
-    assert secret["stringData"] == {"token": "s3cr3t"}
+    assert secret["data"] == {"token": "czNjcjN0"}
     assert secret["metadata"]["annotations"]["reflector.v1.k8s.emberstack.com/reflection-allowed"] == "true"
 
 

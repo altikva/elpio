@@ -24,6 +24,20 @@ from elpio.providers.state import InMemoryStateStore, StateStore
 
 _CLUSTERS = "clusters"
 
+
+class ApplyRefused(Exception):
+    """The cluster refused a service. ``conflict`` when someone else holds its fields."""
+
+    def __init__(self, failed: Any) -> None:
+        self.conflict = bool(failed.managers)
+        message = str(failed)
+        if self.conflict:
+            message += (
+                ". Nothing was changed. Set these fields to the same values as the cluster, or "
+                "remove them there with the tool that holds them, then send the service again"
+            )
+        super().__init__(message)
+
 # A secret reader fetches one value out of a Kubernetes Secret, given the
 # Secret's name, its namespace, and the key inside its ``data`` map. It returns
 # the base64-encoded value exactly as the Kubernetes API stores it; the resolver
@@ -170,7 +184,7 @@ class KubeCRGateway(CRGateway):
     def apply_service(
         self, cluster: str, name: str, namespace: str, spec: Dict[str, Any]
     ) -> Dict[str, Any]:
-        from elpio.k8s import apply_object
+        from elpio.k8s import ApplyFailed, apply_object
 
         obj = {
             "apiVersion": "elpio.io/v1alpha1",
@@ -178,5 +192,9 @@ class KubeCRGateway(CRGateway):
             "metadata": {"name": name, "namespace": namespace},
             "spec": spec,
         }
-        apply_object(obj, dyn=self._client(cluster))
+        # Not forced: a field that someone else set since is not taken from them.
+        try:
+            apply_object(obj, dyn=self._client(cluster))
+        except ApplyFailed as exc:
+            raise ApplyRefused(exc) from exc
         return obj

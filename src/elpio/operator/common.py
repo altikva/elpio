@@ -16,17 +16,20 @@ per-CRD handlers only carry their own status/condition logic.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
 import kopf
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
 
-from elpio.k8s import apply_object, delete_object, list_objects, read_object
+from elpio.k8s import ApiException, ApplyFailed, apply_object, delete_object, list_objects, read_object
 from elpio.models.service import GROUP, VERSION
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 # Reason of a resource whose objects cannot be made under their name.
 NAME_TAKEN = "NameTaken"
+# Whether the objects of the last spec are in the cluster. Ready is about what runs.
+SPEC_APPLIED = "SpecApplied"
 
 
 def owner_reference(kind: str, name: str, uid: str) -> Dict[str, Any]:
@@ -57,7 +60,9 @@ def _belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
     """Whether ``live`` was rendered for the same resource as ``obj``.
 
     The owner reference says so. The labels do too, for an object restored from a
-    backup, whose owner has a new uid; they are also the way to hand one over.
+    backup, whose owner has a new uid; they are also the way to hand one over. They
+    are not enough for an object that something else controls: a controller can copy
+    the labels of ours on what it makes.
     """
     if obj["kind"] == "ServiceAccount" and obj["metadata"]["name"] == "default":
         # Kubernetes makes this one in every namespace.
@@ -66,6 +71,11 @@ def _belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
     uids = {ref.get("uid") for ref in meta.get("ownerReferences") or []}
     if uids & {ref["uid"] for ref in wanted.get("ownerReferences") or []}:
         return True
+    ours = [ref for ref in wanted.get("ownerReferences") or [] if ref.get("controller")]
+    for ref in meta.get("ownerReferences") or []:
+        same = any((ref.get("kind"), ref.get("name")) == (own["kind"], own["name"]) for own in ours)
+        if ours and ref.get("controller") and not same:
+            return False
     labels = meta.get("labels") or {}
     marks = {
         key: value
@@ -75,8 +85,18 @@ def _belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
     return bool(marks) and all(labels.get(key) == value for key, value in marks.items())
 
 
+@contextmanager
+def _refusals_of(kind: str, name: str) -> Iterator[None]:
+    """A refusal to read or delete keeps the spec from being applied as well."""
+    try:
+        yield
+    except ApiException as exc:
+        raise ApplyFailed({"kind": kind, "metadata": {"name": name}}, exc) from exc
+
+
 def _live(obj: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    live = read_object(obj)
+    with _refusals_of(obj["kind"], obj["metadata"]["name"]):
+        live = read_object(obj)
     if live and not _belongs(live, obj):
         raise NameTaken(obj)
     return live
@@ -96,9 +116,14 @@ def _keep_replicas(obj: Dict[str, Any], live: Optional[Dict[str, Any]]) -> Dict[
     return {**obj, "spec": {**obj["spec"], "replicas": current}}
 
 
+def _apply(obj: Dict[str, Any], live: Optional[Dict[str, Any]]) -> None:
+    # The spec decides, whoever changed the object since.
+    apply_object(_keep_replicas(obj, live), force=True)
+
+
 def apply_owned(obj: Dict[str, Any]) -> None:
     """Server-side apply an object, unless it exists and belongs to someone else."""
-    apply_object(_keep_replicas(obj, _live(obj)))
+    _apply(obj, _live(obj))
 
 
 def apply_all(
@@ -116,7 +141,7 @@ def apply_all(
     for obj, live in pairs:
         if before:
             before(obj)
-        apply_object(_keep_replicas(obj, live))
+        _apply(obj, live)
         logger.info(
             "reconciled %s %s/%s",
             label,
@@ -140,7 +165,8 @@ def _made_by(
     the cluster does not know has none.
     """
     try:
-        found = list_objects(api_version, kind, namespace, label_selector)
+        with _refusals_of(kind, "(all)"):
+            found = list_objects(api_version, kind, namespace, label_selector)
     except ResourceNotFoundError:
         return
     for live in found:
@@ -149,7 +175,8 @@ def _made_by(
 
 
 def _delete_stale(api_version: str, kind: str, name: str, namespace: str, logger: Any) -> None:
-    delete_object(api_version, kind, name, namespace)
+    with _refusals_of(kind, name):
+        delete_object(api_version, kind, name, namespace)
     logger.info("deleted %s %s/%s, no longer in the spec", kind, namespace, name)
 
 
@@ -196,10 +223,37 @@ def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.Temporary
     patch.status["ready"] = False
     patch.status["conditions"] = merge_conditions(
         status.get("conditions"),
-        [condition("Ready", False, reason=NAME_TAKEN, message=str(exc))],
+        [
+            condition("Ready", False, reason=NAME_TAKEN, message=str(exc)),
+            condition(SPEC_APPLIED, False, reason=NAME_TAKEN, message=str(exc)),
+        ],
         now_rfc3339(),
     )
     return kopf.TemporaryError(str(exc), delay=30)
+
+
+def show_spec(patch: Any, status: Any, applied: bool, reason: str, message: str) -> None:
+    """Show on the resource whether the objects of its spec are in the cluster."""
+    known = patch.status["conditions"] if "conditions" in patch.status else status.get("conditions")
+    shown = condition(SPEC_APPLIED, applied, reason=reason, message=message)
+    patch.status["conditions"] = merge_conditions(known, [shown], now_rfc3339())
+
+
+def show_applied(patch: Any, status: Any) -> None:
+    show_spec(patch, status, True, "Applied", "the objects of the spec are applied")
+
+
+def show_not_applied(exc: ApplyFailed, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:
+    """Show on the resource what was refused, and give the error that tries again.
+
+    ``Ready`` is left as it is: what an earlier spec made goes on.
+    """
+    message = f"{exc}. The rest of the spec is not applied, and this is tried again every minute"
+    shown = [c for c in status.get("conditions") or [] if c.get("type") == SPEC_APPLIED]
+    if not shown or shown[0].get("message") != message:
+        kopf.warn(body, reason="ApplyFailed", message=message)
+    show_spec(patch, status, False, "ApplyFailed", message)
+    return kopf.TemporaryError(message, delay=60)
 
 
 def ready_reason(status: Any) -> Optional[str]:

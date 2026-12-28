@@ -23,7 +23,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ValidationError
 
-from elpio.api.gateway import CRGateway, FleetRegistry, InMemoryCRGateway, KubeCRGateway
+from elpio.api.gateway import ApplyRefused, CRGateway, FleetRegistry, InMemoryCRGateway, KubeCRGateway
 from elpio.models.service import ElpioServiceSpec
 from elpio.providers.identity import IdentityProvider, NullIdentityProvider, Principal
 
@@ -158,7 +158,10 @@ def create_app(
             validated = ElpioServiceSpec.from_cr(body.spec).model_dump(exclude_none=True)
         except ValidationError as exc:
             raise HTTPException(status_code=422, detail=exc.errors()) from exc
-        return gateway.apply_service(cluster, body.name, body.namespace, validated)
+        try:
+            return gateway.apply_service(cluster, body.name, body.namespace, validated)
+        except ApplyRefused as exc:
+            raise HTTPException(status_code=409 if exc.conflict else 502, detail=str(exc)) from exc
 
     return app
 
