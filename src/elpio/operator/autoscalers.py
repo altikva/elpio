@@ -72,8 +72,10 @@ def _without_owners(live: Dict[str, Any]) -> Dict[str, Any]:
     return {**live, "metadata": {**live["metadata"], "ownerReferences": []}}
 
 
-def _check_address(scaled: Dict[str, Any]) -> None:
+def _check_address(scaled: Dict[str, Any], wanted: Dict[str, Any]) -> None:
     """The add-on wrote its own address on what it made: the setting has to be the same."""
+    if wanted["spec"]["triggers"][0]["type"] == "cpu":
+        return
     for trigger in (scaled.get("spec") or {}).get("triggers") or []:
         meta = trigger.get("metadata") or {}
         found = meta.get("scalerAddress")
@@ -139,7 +141,7 @@ def take_over_autoscaler(objects: Iterable[Dict[str, Any]], logger: Any) -> None
         target = (live.get("spec") or {}).get("scaleTargetRef") or {}
         if target.get("name") != name or target.get("kind") not in (None, "Deployment"):
             raise NameTaken(wanted)
-        _check_address(live)
+        _check_address(live, wanted)
 
     if http:
         _release(http, name, namespace, owners)
