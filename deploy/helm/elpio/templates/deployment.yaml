@@ -25,7 +25,7 @@ spec:
           env:
             - name: ELPIO_ENGINE
               value: {{ .Values.engine | quote }}
-            {{- with .Values.keda.httpScaler }}
+            {{- with (.Values.keda).httpScaler }}
             - name: ELPIO_KEDA_HTTP_SCALER
               value: {{ . | quote }}
             {{- end }}
