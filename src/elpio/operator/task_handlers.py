@@ -17,9 +17,10 @@ dispatcher stays up. No message carries a value read from a Secret.
 
 ``DispatcherUpdated`` says whether the dispatcher that runs is the one asked for:
 the previous one goes on serving, and the task stays Ready, while a new one starts
-or fails to. ``status.dispatcherImage`` is the image that runs. The operator does
-not read pods, whose environment can hold the secrets of others, so for a new one
-that does not start it gives the command that tells why.
+or fails to. ``status.dispatcherImage`` is the image of the last dispatcher that was
+seen available, so a task at rest does not vouch for an image that never ran. The
+operator does not read pods, whose environment can hold the secrets of others, so for
+a new one that does not start it gives the command that tells why.
 """
 
 from __future__ import annotations
@@ -96,34 +97,55 @@ def _shown(status, cond_type: str) -> Dict[str, Any]:
     return next((c for c in status.get("conditions") or [] if c.get("type") == cond_type), {})
 
 
+def _seconds(since: str, until: str) -> float:
+    ends = [datetime.fromisoformat(str(stamp).replace("Z", "+00:00")) for stamp in (since, until)]
+    return (ends[1] - ends[0]).total_seconds()
+
+
+def _counts(deployment: Dict[str, Any]) -> Tuple[bool, int, bool]:
+    """Whether the status is about the last change, how many pods of before are left,
+    and whether a pod is available."""
+    live = deployment.get("status") or {}
+    seen = (live.get("observedGeneration") or 0) >= (deployment["metadata"].get("generation") or 0)
+    old = (live.get("replicas") or 0) - (live.get("updatedReplicas") or 0)
+    return seen, old, bool(live.get("availableReplicas"))
+
+
 def _rollout(
     name: str, namespace: str, status, running: Optional[str], now: str
 ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-    """The image that runs for the task, and whether it is the one asked for.
+    """The last image seen available for the task, and whether it is the one asked for.
 
     ``running`` is the image known so far: Kubernetes only tells the one it goes to.
     """
     deployment = _own_dispatcher(name, namespace)
     if not deployment:
         return running, None
-    image, live = _image(deployment), deployment.get("status") or {}
-    shown = _shown(status, _ROLLOUT)
+    image, shown = _image(deployment), _shown(status, _ROLLOUT)
     if not deployment["spec"].get("replicas"):
-        return image, condition(_ROLLOUT, True, reason="Updated", message=f"the next dispatcher runs {image}")
+        message = f"no dispatcher runs, the next one will use {image}"
+        if running == image:
+            return running, condition(_ROLLOUT, True, reason="Idle", message=message)
+        message += ", which has not run for this task yet"
+        idle = condition(_ROLLOUT, False, reason="Idle", message=message)
+        return running, {**idle, "status": "Unknown"}
 
-    # Its counts are about the previous generation until it has seen this one.
-    seen = (live.get("observedGeneration") or 0) >= (deployment["metadata"].get("generation") or 0)
-    old = (live.get("replicas") or 0) - (live.get("updatedReplicas") or 0)
-    up = bool(live.get("availableReplicas"))
-    woken = shown.get("status") == "True" and running == image
-    if seen and old <= 0 and (up or woken):
+    seen, old, up = _counts(deployment)
+    if seen and old <= 0 and up:
         return image, condition(_ROLLOUT, True, reason="Updated", message=f"the dispatcher runs {image}")
+    if running == image and shown.get("status") != "False" and (old <= 0 or not seen):
+        # Woken, with an image that has run: Ready is the one that says if this lasts.
+        message = f"the dispatcher runs {image}" if up else f"a dispatcher starts with {image}, which ran before"
+        return image, condition(_ROLLOUT, True, reason="Updated", message=message)
 
     since = shown.get("lastTransitionTime") if shown.get("status") == "False" else None
     since = since or now
     late = seen and any(
-        c.get("type") == "Progressing" and c.get("status") == "False" for c in live.get("conditions") or []
+        c.get("type") == "Progressing" and c.get("status") == "False"
+        for c in (deployment.get("status") or {}).get("conditions") or []
     )
+    # Kubernetes does not time a dispatcher woken from zero.
+    late = late or (not up and _seconds(since, now) >= PROGRESS_SECONDS)
     if running:
         change = f"goes from {running} to {image}" if running != image else f"{image} is being replaced"
         reason, message = "Replacing", f"the dispatcher {change} since {since}"
@@ -229,10 +251,11 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
     parsed = TaskSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTask", name, meta["uid"])
     running = status.get("dispatcherImage")
-    if not running:
+    before = _own_dispatcher(name, namespace)
+    if before and not running:
         # Not written by 0.2.0: once the new one is applied, nothing tells it anymore.
-        before = _own_dispatcher(name, namespace) or {}
-        if (before.get("status") or {}).get("availableReplicas"):
+        seen, old, up = _counts(before)
+        if seen and old <= 0 and up:
             running = _image(before)
 
     objects = [] if malformed_address(parsed) else render_task(name, namespace, parsed, owner=owner)
@@ -240,6 +263,11 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
         apply_all(objects, logger, "task child")
     except NameTaken as exc:
         raise refuse(exc, status, patch, body) from exc
+    after = _own_dispatcher(name, namespace)
+    if before and after and before["spec"]["template"] != after["spec"]["template"]:
+        # Another replacement begins, even if the last one was not over: so does its time.
+        kept = [c for c in status.get("conditions") or [] if c.get("type") != _ROLLOUT]
+        status = {**status, "conditions": kept}
 
     patch.status["queue"] = parsed.queue
     patch.status["scheduled"] = bool(parsed.schedule)
@@ -263,8 +291,9 @@ def settle_task(spec, status, name, namespace, patch, logger, body, **_):
     if rollout and (image != running or {**known, **rollout} != known):
         _write_rollout(patch, status, image, rollout, now)
     if rollout and rollout["reason"] != known.get("reason"):
-        # Nothing changed for a task that did not have the condition yet.
-        if rollout["status"] == "True" and known:
+        # Neither a task that did not have the condition yet nor one that wakes has changed.
+        done = image != running or known.get("status") == "False"
+        if rollout["reason"] == "Updated" and known and done:
             kopf.event(body, type="Normal", reason=_ROLLOUT, message=rollout["message"])
         elif rollout["reason"].endswith("Stuck"):
             kopf.warn(body, reason=rollout["reason"], message=rollout["message"])
