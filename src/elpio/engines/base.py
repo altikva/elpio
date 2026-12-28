@@ -27,6 +27,10 @@ class ServingEngine(ABC):
     """Renders an ElpioService spec into concrete Kubernetes objects."""
 
     name: str
+    # ``(api_version, kind)`` of the objects that a change of the spec can rename or
+    # drop. What is left of them would keep acting on the service, so it is removed.
+    # An ExternalSecret is not here: an older revision may still read its Secret.
+    replaceable: Tuple[Tuple[str, str], ...] = ()
 
     @abstractmethod
     def render(

@@ -27,6 +27,10 @@ All notable changes to Elpio are documented here. Format loosely follows
   it moved to a version, and did not start when the registry was away. The operator now
   writes the pull policy: `Always` for `latest` or no version, `IfNotPresent` for a version
   or a digest. The upgrade corrects the dispatchers that 0.2.0 created.
+- `ElpioService`: a changed or removed `ingress.host` left the old `DomainMapping` and its
+  `Certificate`, and the old domain kept answering. On the KEDA engine, a change of
+  `scaling.metric` between `cpu` and a request metric left two autoscalers on one service.
+  What an earlier spec left behind is removed, also when the upgraded operator starts.
 
 ## [0.2.0] - 2026-12-27
 

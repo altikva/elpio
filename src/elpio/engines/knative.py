@@ -43,6 +43,10 @@ def _traffic_target(t: TrafficTarget) -> Dict[str, Any]:
 
 class KnativeEngine(ServingEngine):
     name = "knative"
+    replaceable = (
+        ("serving.knative.dev/v1beta1", "DomainMapping"),
+        ("cert-manager.io/v1", "Certificate"),
+    )
 
     def render(
         self,

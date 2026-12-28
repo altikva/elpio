@@ -44,6 +44,7 @@ from elpio.operator.common import (
     ready_condition,
     ready_reason,
     refuse,
+    remove_stale,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
 
@@ -136,6 +137,9 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
 
         objects = engine.render(name, namespace, parsed, owner=owner)
         apply_all(objects, logger, f"{engine.name} engine")
+        remove_stale(
+            engine.replaceable, objects, namespace, f"elpio.io/service={name}", meta["uid"], logger
+        )
 
         api_version, kind = _primary_child_ref(engine, parsed)
         child = get_object(api_version, kind, name, namespace)

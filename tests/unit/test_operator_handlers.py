@@ -21,6 +21,7 @@ from datetime import datetime, timezone
 import kopf
 import pytest
 from kubernetes.client import ApiException
+from kubernetes.dynamic.exceptions import ResourceNotFoundError
 from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
@@ -125,6 +126,8 @@ class _FakeResource:
 
 
 class FakeEngine:
+    replaceable = ()
+
     def __init__(self, name="knative", error=None):
         self.name = name
         self.error = error
@@ -506,6 +509,72 @@ def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, clust
     assert _conditions(last)["DomainReady"]["status"] == "True"
     assert _conditions(last)["Ready"]["status"] == "True"
     assert [(e["type"], e["reason"]) for e in events[1:]] == [("Normal", "DomainReady")]
+
+
+def _left(uid=META["uid"], **meta):
+    labels = {"elpio.io/service": "hello"}
+    return {"metadata": {"labels": labels, "ownerReferences": [{"uid": uid}], **meta}}
+
+
+def _seed_left(cluster, api_version, kind, name, **kwargs):
+    cluster.seed(api_version, kind, name, _left(name=name, **kwargs))
+
+
+@pytest.mark.parametrize(
+    "ingress, deleted",
+    [
+        ({"host": HOST, "tls": True}, ["old.example.com", "old.example.com"]),
+        ({"host": HOST}, ["old.example.com", HOST, "old.example.com"]),
+        ({}, [HOST, "old.example.com", HOST, "old.example.com"]),
+    ],
+)
+def test_service_reconcile_removes_the_domain_of_an_earlier_spec(
+    monkeypatch, cluster, events, ingress, deleted
+):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    for api_version, kind, _ in (MAPPING, CERTIFICATE):
+        for name in (HOST, "old.example.com"):
+            _seed_left(cluster, api_version, kind, name)
+
+    _reconcile_service(kopf.Patch(), spec={**SERVICE_SPEC, "ingress": ingress})
+
+    assert sorted(cluster.deleted) == sorted(deleted)
+
+
+@pytest.mark.parametrize(
+    "metric, left, kept",
+    [("cpu", "HTTPScaledObject", "ScaledObject"), ("rps", "ScaledObject", "HTTPScaledObject")],
+)
+def test_service_reconcile_leaves_one_autoscaler(monkeypatch, cluster, events, metric, left, kept):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    versions = {"HTTPScaledObject": "http.keda.sh/v1alpha1", "ScaledObject": "keda.sh/v1alpha1"}
+    for kind, api_version in versions.items():
+        _seed_left(cluster, api_version, kind, "hello")
+
+    _reconcile_service(kopf.Patch(), spec={**SERVICE_SPEC, "scaling": {"metric": metric}})
+
+    assert (versions[left], left, "hello") not in cluster.objects
+    assert (versions[kept], kept, "hello") in cluster.objects
+
+
+def test_service_reconcile_leaves_what_it_does_not_own(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    _seed_left(cluster, *MAPPING[:2], "other.example.com", uid="uid-2")
+    _seed_left(cluster, *MAPPING[:2], "going.example.com", deletionTimestamp=NOW)
+
+    _reconcile_service(kopf.Patch())
+
+    assert not cluster.deleted
+
+
+def test_service_reconcile_without_the_optional_kinds(monkeypatch, cluster, events):
+    monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+    cluster.errors["list"] = ResourceNotFoundError("no such kind")
+    patch = kopf.Patch()
+
+    _reconcile_service(patch)
+
+    assert patch.status["engine"] == "knative"
 
 
 def test_service_delete_only_logs(cluster, caplog):
