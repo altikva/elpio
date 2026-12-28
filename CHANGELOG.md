@@ -8,21 +8,24 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [0.3.0] - 2026-12-28
 
 ### Upgrading from 0.2.0
-In this order. The reasons are in the breaking changes below.
+In this order. The reasons are in the breaking changes below. From 0.1.0, go to 0.2.0 first: the
+upgrade straight to 0.3.0 has not been tried.
 
 1. List the changes made by hand on the objects of Elpio, with the command given below. Write each
    value to keep in the Elpio resource.
 2. With services on the KEDA engine whose metric is `concurrency` or `rps`: upgrade KEDA to 2.20 or
    later, then the KEDA HTTP add-on to 0.14 or later, at a quiet moment.
 3. Stop the dispatcher of each Redis task whose handler can take close to 30 seconds:
-   `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas=0`, then wait for its
-   pod to go. Messages wait in the queue.
-4. Apply the CRDs by hand, from a clone: `kubectl apply -f deploy/crds`. Helm does not upgrade the
-   CRDs of an installed chart. `elpio install` applies them.
-5. Upgrade the operator: `helm upgrade`, or `elpio install` from the 0.3.0 package. The dispatchers
-   that name no image restart on 0.3.0.
+   `kubectl annotate scaledobject/<task> -n <namespace> autoscaling.keda.sh/paused-replicas=0`, then
+   wait for its pod to go. Messages wait in the queue.
+4. Apply the CRDs by hand, from a clone at the tag `v0.3.0`: `kubectl apply -f deploy/crds`. Helm
+   does not upgrade the CRDs of an installed chart. `elpio install` applies its own.
+5. Upgrade the operator: `helm upgrade` with the chart of the same clone, or `elpio install` from the
+   0.3.0 package. With the services of step 2 and an add-on outside of the namespace `keda`, set its
+   address in the same upgrade: `keda.httpScaler` in the chart, or `ELPIO_KEDA_HTTP_SCALER` on the
+   operator. The dispatchers that name no image restart on 0.3.0.
 6. Start the dispatchers of step 3:
-   `kubectl annotate scaledobject/<task> autoscaling.keda.sh/paused-replicas-`.
+   `kubectl annotate scaledobject/<task> -n <namespace> autoscaling.keda.sh/paused-replicas-`.
 
 To go back, run `helm rollback` and leave the new CRDs in place. For the services of step 2, the
 breaking changes give what to delete afterwards.
