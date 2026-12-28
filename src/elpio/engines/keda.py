@@ -14,7 +14,8 @@ Renders a Deployment + Service plus an autoscaler chosen by the scaling metric:
   keda-http-add-on, and a KEDA ``ScaledObject`` that asks the add-on for the load of
   that route. Traffic flows through the add-on's interceptor, which gives
   true request-driven **scale-to-zero** (0 ↔ N on load). Requires the
-  keda-http-add-on in the cluster (``task keda-http-install``).
+  keda-http-add-on in the cluster (``task keda-http-install``), and a KEDA that can
+  scale on a route.
 - **cpu**: a plain KEDA ``ScaledObject`` with a cpu trigger. A cpu/memory trigger
   cannot scale to zero (KEDA's webhook rejects ``minReplicaCount=0``), so the
   floor is 1.
@@ -40,7 +41,9 @@ _HTTP_METRICS = ("concurrency", "rps")
 
 # The oldest KEDA HTTP add-on that the checks ran with.
 HTTP_ADD_ON = "0.14"
-
+# The oldest KEDA that measures the requests of an InterceptorRoute, and asks again when the
+# add-on did not know the route at first.
+KEDA = "2.20"
 
 # Where KEDA asks the HTTP add-on for the load of a route: by default, the address that the
 # chart of the add-on gives it in the namespace "keda".
@@ -50,6 +53,22 @@ _SCALER = "keda-add-ons-http-external-scaler.keda:9090"
 
 def http_scaler() -> str:
     return os.getenv(SCALER_SETTING) or _SCALER
+
+
+def measures_requests(scaled: Dict[str, Any]) -> bool:
+    """Whether KEDA follows the measure that a ``ScaledObject`` on a route asks for.
+
+    ``Ready`` alone does not tell: the names can still be those of the previous autoscaler,
+    or be missing. Always true for an object without a route.
+    """
+    for trigger in (scaled.get("spec") or {}).get("triggers") or []:
+        meta = trigger.get("metadata") or {}
+        if "interceptorRoute" in meta:
+            # As the add-on names it, after the place of the trigger in the list.
+            kind = "rate" if meta.get("elpioMetric") == "rps" else "concurrency"
+            wanted = f"s0-http_{meta['interceptorRoute']}_{kind}"
+            return wanted in ((scaled.get("status") or {}).get("externalMetricNames") or [])
+    return True
 
 
 class KedaEngine(ServingEngine):
@@ -172,7 +191,15 @@ class KedaEngine(ServingEngine):
             scaling.update(pollingInterval=15, cooldownPeriod=300)
             trigger = {
                 "type": "external-push",
-                "metadata": {"scalerAddress": http_scaler(), "interceptorRoute": name},
+                "metadata": {
+                    "scalerAddress": http_scaler(),
+                    "interceptorRoute": name,
+                    # Read by no one but us. KEDA asks the add-on what to measure when this
+                    # object changes, not when the route does: without these two, a new
+                    # metric or target would stay without effect.
+                    "elpioMetric": spec.scaling.metric,
+                    "elpioTarget": str(spec.scaling.target),
+                },
             }
         else:
             trigger = {

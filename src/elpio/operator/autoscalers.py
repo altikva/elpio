@@ -13,7 +13,7 @@ made a ``ScaledObject`` with the name of the service. Elpio now makes that ``Sca
 itself. Deleting the one of the add-on makes KEDA put the Deployment back to the number of
 pods it had at first, so it changes hands instead:
 
-1. check all that can be refused, before anything is touched;
+1. check all that can be refused, KEDA itself included, before anything is touched;
 2. ask the add-on to let go of the ``ScaledObject``, and wait until it has;
 3. make it ours, and turn that option of KEDA off.
 
@@ -29,7 +29,7 @@ from typing import Any, Dict, Iterable, Optional, Tuple
 
 import kopf
 
-from elpio.engines.keda import SCALER_SETTING, http_scaler
+from elpio.engines.keda import KEDA, SCALER_SETTING, http_scaler
 from elpio.k8s import apply_object, merge_object, read_object
 from elpio.operator.common import (
     NameTaken,
@@ -46,6 +46,11 @@ STEP_SECONDS = 20.0
 ORPHAN = "httpscaledobject.keda.sh/orphan-scaledobject"
 _HTTP = ("http.keda.sh/v1alpha1", "HTTPScaledObject")
 _SCALED = ("keda.sh/v1alpha1", "ScaledObject")
+_SCALED_CRD = {
+    "apiVersion": "apiextensions.k8s.io/v1",
+    "kind": "CustomResourceDefinition",
+    "metadata": {"name": "scaledobjects.keda.sh"},
+}
 
 
 class AutoscalerHeld(Exception):
@@ -60,6 +65,33 @@ def _read(ref: Tuple[str, str], name: str, namespace: str) -> Optional[Dict[str,
     meta = {"name": name, "namespace": namespace}
     with refusals_of(ref[1], name):
         return read_object({"apiVersion": ref[0], "kind": ref[1], "metadata": meta})
+
+
+def _check_keda() -> None:
+    """Refuse a KEDA that cannot scale on an ``InterceptorRoute``.
+
+    Before 2.17 it does not read the numbers that the add-on sends for a route: a service at
+    zero never wakes up. From 2.17 to 2.19 it can be ``Ready`` without a measure of the
+    requests, when it asks before the add-on knows the route, and it does not ask again.
+    Its version is written nowhere for sure, so look for a value that 2.20 added.
+    """
+    with refusals_of(_SCALED_CRD["kind"], _SCALED_CRD["metadata"]["name"]):
+        crd = read_object(_SCALED_CRD)
+    if not crd:
+        # Without KEDA, applying the ScaledObject says so.
+        return
+    for version in crd["spec"]["versions"]:
+        found: Any = version.get("schema") or {}
+        for key in ("openAPIV3Schema", "properties", "spec", "properties", "fallback", "properties", "behavior"):
+            found = found.get(key) or {}
+        if "scalingModifiers" in (found.get("enum") or []):
+            return
+    raise AutoscalerHeld(
+        "KedaVersion",
+        f"KEDA has to be {KEDA} or later for a request metric: with the one of this cluster, a "
+        "request may not wake the service. What runs goes on with its previous objects, and "
+        "nothing of the spec is applied",
+    )
 
 
 def _made_by_add_on(scaled: Optional[Dict[str, Any]], name: str) -> bool:
@@ -109,12 +141,13 @@ def _release(http: Dict[str, Any], name: str, namespace: str, owners: Any) -> No
 def take_over_autoscaler(objects: Iterable[Dict[str, Any]], logger: Any) -> None:
     """Before ``objects`` are applied, make the ScaledObject of the HTTP add-on ours.
 
-    Nothing is touched when one of ``objects`` cannot be made: an add-on without
-    ``InterceptorRoute``, a missing right, a name that someone else has.
+    Nothing is touched when one of ``objects`` cannot be made or would not work: a KEDA too
+    old, an add-on without ``InterceptorRoute``, a missing right, a name that someone else has.
     """
     objects = list(objects)
     for obj in objects:
         if obj["kind"] == "InterceptorRoute":
+            _check_keda()
             # The first write of a service is its Deployment, too late to find out.
             apply_object(obj, force=True, dry_run=True)
     wanted = next((o for o in objects if (o["apiVersion"], o["kind"]) == _SCALED), None)

@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import kopf
 
 from elpio.engines.base import ServingEngine, get_engine
-from elpio.engines.keda import HTTP_ADD_ON
+from elpio.engines.keda import HTTP_ADD_ON, measures_requests
 from elpio.k8s import ApplyFailed, get_object, list_objects, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
@@ -66,6 +66,11 @@ def _primary_child_ref(engine: ServingEngine, spec: ElpioServiceSpec) -> Tuple[s
     if engine.name == "keda":
         return "keda.sh/v1alpha1", "ScaledObject"
     return "serving.knative.dev/v1", "Service"
+
+
+def _serves(child: Optional[Dict[str, Any]]) -> bool:
+    """Whether the primary child is ready, and KEDA knows the load that is to wake it."""
+    return child_ready(child) and measures_requests(child or {})
 
 
 def _secret_conflict(certificate: Dict[str, Any], namespace: str) -> Optional[Dict[str, Any]]:
@@ -142,7 +147,7 @@ def _readiness_conditions(
 
 def _about_keda(exc: ApplyFailed, spec: ElpioServiceSpec, name: str, namespace: str) -> str:
     """What a refused object of KEDA means for the service, and the usual cause."""
-    if exc.kind == "InterceptorRoute":
+    if exc.kind in ("InterceptorRoute", "CustomResourceDefinition"):
         if exc.reason == "KindNotInstalled":
             return (
                 f"The KEDA HTTP add-on has to be {HTTP_ADD_ON} or later. What runs goes on with "
@@ -214,7 +219,7 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
 
         api_version, kind = _primary_child_ref(engine, parsed)
         child = get_object(api_version, kind, name, namespace)
-        ready = child_ready(child)
+        ready = _serves(child)
         domain = _domain_condition(engine, parsed, namespace)
 
         patch.status["engine"] = engine.name
@@ -259,7 +264,7 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
     engine = get_engine()
     api_version, kind = _primary_child_ref(engine, parsed)
     child = get_object(api_version, kind, name, namespace)
-    ready = child_ready(child)
+    ready = _serves(child)
 
     domain = _domain_condition(engine, parsed, namespace)
     shown = _shown_domain(status)
