@@ -893,6 +893,22 @@ def test_task_reconcile_applies_children_and_writes_status(cluster, schedule, ki
     assert result == {"queue": "jobs", "objects": len(kinds)}
 
 
+def test_task_reconcile_replaces_the_pull_policy_left_by_latest(monkeypatch, cluster):
+    """Kubernetes chose Always for latest, and keeps it for as long as nobody writes the field."""
+    image = "ghcr.io/altikva/elpio-dispatcher"
+    monkeypatch.setattr("elpio.task.__version__", "0.3.0")
+    old = {"name": "dispatcher", "image": f"{image}:latest", "imagePullPolicy": "Always"}
+    pod = {"spec": {"containers": [old]}}
+    cluster.seed("apps/v1", "Deployment", "hello", {"spec": {"replicas": 1, "template": pod}})
+
+    _reconcile_task(kopf.Patch(), spec={**TASK_SPEC, "dispatcherImage": f"{image}:latest"})
+
+    # Both in one write: two would replace the pod twice.
+    (deployment,) = [obj for obj in cluster.applied if obj["kind"] == "Deployment"]
+    (container,) = deployment["spec"]["template"]["spec"]["containers"]
+    assert (container["image"], container["imagePullPolicy"]) == (f"{image}:0.3.0", "IfNotPresent")
+
+
 MQ_SPEC = {
     **TASK_SPEC,
     "broker": {
