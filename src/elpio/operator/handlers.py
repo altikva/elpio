@@ -33,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import kopf
 
 from elpio.engines.base import ServingEngine, get_engine
-from elpio.k8s import get_object, list_objects, read_object
+from elpio.k8s import ApplyFailed, get_object, list_objects, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
 from elpio.operator.common import (
@@ -48,6 +48,8 @@ from elpio.operator.common import (
     refuse,
     release_secret,
     remove_stale,
+    show_applied,
+    show_not_applied,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
 
@@ -183,12 +185,16 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
         patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
+        show_applied(patch, status)
+    except ApplyFailed as exc:
+        metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
+        raise show_not_applied(exc, status, patch, body) from exc
     except NameTaken as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
         raise refuse(exc, status, patch, body) from exc
     except Exception as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
-        kopf.warn(body, reason="ReconcileFailed", message=f"reconcile failed: {exc}")
+        kopf.warn(body, reason="ReconcileFailed", message=f"reconcile failed: {type(exc).__name__}")
         raise
 
     metrics.record_reconcile("ElpioService", "success", time.monotonic() - started)

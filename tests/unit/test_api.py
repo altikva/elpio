@@ -10,7 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from elpio.api.app import create_app
-from elpio.api.gateway import FleetRegistry, InMemoryCRGateway
+from elpio.api.gateway import ApplyRefused, FleetRegistry, InMemoryCRGateway
 from elpio.providers.identity import IdentityProvider, NullIdentityProvider, Principal
 
 AUTH = {"Authorization": "Bearer dev-token"}
@@ -172,3 +172,24 @@ def test_authz_resource_is_per_endpoint():
         headers=AUTH,
     )
     assert identity.calls[-1] == ("create", "elpioservices")
+
+
+@pytest.mark.parametrize("managers, status", [(["kubectl-edit"], 409), ([], 502)])
+def test_a_service_the_cluster_refuses_says_why(managers, status):
+    class Refused(Exception):
+        def __init__(self):
+            super().__init__("ElpioService api: refused")
+            self.managers = managers
+
+    class Gateway(InMemoryCRGateway):
+        def apply_service(self, *args):
+            raise ApplyRefused(Refused())
+
+    app = create_app(identity=NullIdentityProvider(), registry=FleetRegistry(), gateway=Gateway())
+    client = TestClient(app)
+    client.post("/clusters", json={"name": "edge-1"}, headers=AUTH)
+    body = {"name": "api", "spec": {"image": "ghcr.io/acme/api:1"}}
+    r = client.post("/clusters/edge-1/services", json=body, headers=AUTH)
+    assert r.status_code == status
+    assert r.json()["detail"].startswith("ElpioService api: refused")
+    assert ("Nothing was changed" in r.json()["detail"]) is bool(managers)

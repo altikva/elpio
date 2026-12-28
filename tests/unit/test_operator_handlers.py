@@ -15,6 +15,7 @@ keeps the real ``apply_object`` / ``get_object`` path under test, and
 """
 
 import base64
+import json
 import logging
 from datetime import datetime, timezone
 
@@ -26,7 +27,7 @@ from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
 from elpio import k8s
-from elpio.operator import function_handlers, handlers, task_handlers, tenant_handlers
+from elpio.operator import common, function_handlers, handlers, task_handlers, tenant_handlers
 
 LOG = logging.getLogger("test")
 NOW = "2026-01-02T03:04:05Z"
@@ -118,6 +119,9 @@ class _FakeResource:
             self._raise("merge")
             self.cluster.merged.append((kwargs["name"], body))
             return
+        raise AssertionError(f"unexpected patch: {kwargs}")
+
+    def server_side_apply(self, body, **kwargs):
         if self.cluster.apply_error:
             raise self.cluster.apply_error
         assert self.key == (body["apiVersion"], body["kind"])
@@ -169,7 +173,7 @@ def events(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def frozen_now(monkeypatch):
-    for module in (handlers, function_handlers, task_handlers, tenant_handlers):
+    for module in (common, handlers, function_handlers, task_handlers, tenant_handlers):
         monkeypatch.setattr(module, "now_rfc3339", lambda: NOW)
 
 
@@ -249,9 +253,8 @@ def test_service_reconcile_applies_rendered_objects_and_writes_status(
         {
             "name": "hello",
             "namespace": "demo",
-            "content_type": "application/apply-patch+yaml",
             "field_manager": "elpio",
-            "force": True,
+            "force_conflicts": True,
         }
     ]
     assert patch.status["engine"] == "knative"
@@ -333,7 +336,7 @@ def test_service_reconcile_error_is_counted_warned_and_reraised(
 
     assert not patch.status
     assert events == [
-        {"type": "Warning", "reason": "ReconcileFailed", "message": "reconcile failed: boom"}
+        {"type": "Warning", "reason": "ReconcileFailed", "message": "reconcile failed: RuntimeError"}
     ]
     assert _reconciles("error") == errors + 1
     assert _reconciles("success") == successes
@@ -473,7 +476,7 @@ def test_service_without_a_domain_object_has_no_domain_condition(
 
     _reconcile_service(patch, status={"conditions": [old]}, spec=spec)
 
-    assert set(_conditions(patch)) == {"Ready"}
+    assert set(_conditions(patch)) == {"Ready", "SpecApplied"}
 
 
 def _settled_domain(monkeypatch, cluster, status=None):
@@ -588,7 +591,8 @@ def _steps(monkeypatch, fail_on=None):
 
         return run
 
-    monkeypatch.setattr(_FakeResource, "patch", spy("apply", _FakeResource.patch))
+    apply = spy("apply", _FakeResource.server_side_apply)
+    monkeypatch.setattr(_FakeResource, "server_side_apply", apply)
     monkeypatch.setattr(_FakeResource, "delete", spy("delete", _FakeResource.delete))
     return steps
 
@@ -633,7 +637,7 @@ def test_service_new_certificate_refused_is_applied_on_the_next_try(monkeypatch,
     new = ("apply", "Certificate", HOST)
     steps = _steps(monkeypatch, fail_on=new)
 
-    with pytest.raises(ApiException):
+    with pytest.raises(kopf.TemporaryError):
         _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
     _reconcile_service(kopf.Patch(), spec=DOMAIN_SPEC)
 
@@ -772,7 +776,7 @@ def test_function_reconcile_starts_the_build(cluster, events):
     assert patch.status["ready"] is False
     assert patch.status["failedBuild"] is None
     conditions = _conditions(patch)
-    assert set(conditions) == {"Ready", "BuildReady"}
+    assert set(conditions) == {"Ready", "BuildReady", "SpecApplied"}
     assert {c["status"] for c in conditions.values()} == {"False"}
     assert {c["reason"] for c in conditions.values()} == {"Building"}
     assert [e["reason"] for e in events] == ["BuildStarted"]
@@ -839,7 +843,7 @@ def test_function_settle_publishes_the_tag_without_a_digest(cluster, events, cap
 def test_function_settle_shows_a_failed_publish_and_recovers(cluster, events):
     _seed_build(cluster, "True")
     cluster.apply_error = ApiException(status=500, reason="Internal Server Error")
-    cluster.apply_error.body = '{"message": ".spec.image: expected map"}'
+    cluster.apply_error.body = '{"message": "s3cret", "reason": "InternalError"}'
     status = _built(phase="Building")
     for _ in range(2):
         patch = kopf.Patch()
@@ -851,7 +855,8 @@ def test_function_settle_shows_a_failed_publish_and_recovers(cluster, events):
     assert "publishedGeneration" not in status
     ready = _conditions(patch)["Ready"]
     assert (ready["status"], ready["reason"]) == ("False", "PublishFailed")
-    assert ".spec.image: expected map" in ready["message"]
+    assert ready["message"].endswith("was not published: ElpioService hello: InternalError")
+    assert _conditions(patch)["SpecApplied"]["status"] == "False"
     assert _conditions(patch)["BuildReady"]["status"] == "True"
     assert [e["reason"] for e in events] == ["PublishFailed"]
 
@@ -923,7 +928,10 @@ def test_function_reconcile_leaves_an_unchanged_generation_alone(cluster, events
 
     assert result is None
     assert not cluster.applied
-    assert not patch.status
+    if status.get("serviceApplied"):
+        assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    else:
+        assert not patch.status
     assert not events
 
 
@@ -1634,6 +1642,7 @@ def _assert_name_taken(cluster, events, reconcile, taken):
             reconcile(patch, status)
         assert _ready_reason(patch) == "NameTaken"
         assert taken in _conditions(patch)["Ready"]["message"]
+        assert _conditions(patch)["SpecApplied"]["reason"] == "NameTaken"
         status = {**status, **patch.status}
     assert cluster.applied == []
     assert [e["reason"] for e in events] == ["NameTaken"]
@@ -1761,18 +1770,69 @@ def test_task_says_that_the_broker_is_not_verified(cluster, events):
 
     patch = kopf.Patch()
     _settle_task(patch, spec=spec, status={**status, "ready": not status["ready"]})
-    assert set(_conditions(patch)) == {"Ready", "BrokerVerified"}
+    assert set(_conditions(patch)) == {"Ready", "BrokerVerified", "SpecApplied"}
 
     patch = kopf.Patch()
     _reconcile_task(patch, status=status)
-    assert set(_conditions(patch)) == {"Ready"}
+    assert set(_conditions(patch)) == {"Ready", "SpecApplied"}
 
 
 def test_nothing_is_applied_when_the_cluster_cannot_say_what_is_there(cluster, events):
     cluster.errors["get"] = ApiException(status=500)
-    with pytest.raises(ApiException):
+    with pytest.raises(kopf.TemporaryError, match="HTTP500"):
         _reconcile_task(kopf.Patch())
     assert not cluster.applied
+
+
+@pytest.mark.parametrize(
+    "reconcile, told",
+    [
+        (lambda p, s: _reconcile_service(p, status=s), "ConfigMap hello"),
+        (lambda p, s: _reconcile_task(p, status=s), "Deployment hello"),
+        (lambda p, s: _reconcile_function(p, status=s), "PipelineRun hello-build-3"),
+        (lambda p, s: _reconcile_tenant(p, {}, s), "Namespace acme"),
+    ],
+)
+def test_a_refused_object_is_shown_without_the_answer(
+    monkeypatch, cluster, events, reconcile, told
+):
+    _use_engine(monkeypatch, FakeEngine())
+    refusal = ApiException(status=422)
+    causes = [{"field": "spec.size", "message": "Invalid value: s3cret"}]
+    answer = {"message": "s3cret", "reason": "Invalid", "details": {"causes": causes}}
+    refusal.body = json.dumps(answer)
+    cluster.apply_error = refusal
+    ready = {"type": "Ready", "status": "True", "reason": "Reconciled", "message": ""}
+    status = {"ready": True, "conditions": [{**ready, "lastTransitionTime": EARLIER}]}
+    for _ in range(2):
+        patch = kopf.Patch()
+        with pytest.raises(kopf.TemporaryError):
+            reconcile(patch, status)
+        status = {**status, **patch.status}
+
+    shown = _conditions(patch)["SpecApplied"]
+    assert (shown["status"], shown["reason"]) == ("False", "ApplyFailed")
+    assert shown["message"].startswith(f"{told}: Invalid on spec.size. ")
+    # What an earlier spec made still runs.
+    assert status["ready"] is True
+    assert _conditions(patch)["Ready"]["status"] == "True"
+    assert [e["reason"] for e in events] == ["ApplyFailed"]
+    assert "s3cret" not in json.dumps([dict(patch), events])
+
+    cluster.apply_error = None
+    patch = kopf.Patch()
+    reconcile(patch, status)
+    # A function applies its service once the image is built.
+    applied = "False" if told.startswith("PipelineRun") else "True"
+    assert _conditions(patch)["SpecApplied"]["status"] == applied
+
+
+def test_a_task_with_a_wrong_address_is_not_applied(cluster, events):
+    broker = {**TASK_SPEC["broker"], "address": "redis"}
+    patch = kopf.Patch()
+    _reconcile_task(patch, spec={**TASK_SPEC, "broker": broker})
+    shown = _conditions(patch)["SpecApplied"]
+    assert (shown["status"], shown["reason"]) == ("False", "InvalidAddress")
 
 
 # -- ElpioTenant --------------------------------------------------------------

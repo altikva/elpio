@@ -20,9 +20,16 @@ from typing import Any
 
 import kopf
 
-from elpio.k8s import read_object
+from elpio.k8s import ApplyFailed, read_object
 from elpio.models.tenant import GROUP, PLURAL, VERSION, TenantSpec
-from elpio.operator.common import NameTaken, apply_all, owner_reference, refuse
+from elpio.operator.common import (
+    NameTaken,
+    apply_all,
+    owner_reference,
+    refuse,
+    show_applied,
+    show_not_applied,
+)
 from elpio.status import condition, merge_conditions, now_rfc3339
 from elpio.tenant import render_tenant
 
@@ -63,6 +70,8 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
         apply_all(objects, logger, "tenant child")
     except NameTaken as exc:
         raise refuse(exc, status, patch, body) from exc
+    except ApplyFailed as exc:
+        raise show_not_applied(exc, status, patch, body) from exc
 
     ns = parsed.namespace_for(name)
     message = f"namespace {ns} provisioned"
@@ -76,4 +85,5 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
         [condition("Ready", True, reason="Reconciled", message=message)],
         now_rfc3339(),
     )
+    show_applied(patch, status)
     return {"namespace": ns, "objects": len(objects)}

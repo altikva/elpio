@@ -13,8 +13,27 @@ All notable changes to Elpio are documented here. Format loosely follows
 - Before that upgrade, stop the dispatcher of a Redis task whose handler can take close to
   30 seconds, as in the steps for 0.2.0: the dispatcher of 0.2.0 has 30 seconds to stop,
   and Redis loses the message it has in hand if it is killed.
+- **A change made by hand on an object that Elpio renders is overwritten when the new operator
+  starts.** Up to 0.2.0, such a change blocked the resource instead: no change of its spec was
+  applied anymore. Before the upgrade, list who else wrote on these objects:
+
+  ```bash
+  kubectl get deployments,services,ingresses,networkpolicies,resourcequotas,limitranges,rolebindings \
+    -A -l app.kubernetes.io/managed-by=elpio --show-managed-fields -o go-template='{{range .items}}{{$o := .}}{{range .metadata.managedFields}}{{if not .subresource}}{{if ne .manager "elpio"}}{{$o.kind}} {{$o.metadata.namespace}}/{{$o.metadata.name}}: {{.manager}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}'
+  ```
+
+  Add `ksvc,domainmappings` with the Knative engine, `httpscaledobjects,scaledobjects` with KEDA. A
+  controller of the cluster can be in the list. A name such as `kubectl-edit` or `kubectl-patch` is a
+  change made by hand: write its value in the Elpio resource, or accept to lose it.
+- `ElpioTenant`: a quota raised by hand on `elpio-quota` goes back to the one of the tenant, and new
+  pods can then be refused. Write the value in the `ElpioTenant` **before** the upgrade.
+- Fleet API: a service whose field was changed with another tool gets a 409, which names the field
+  and that tool, where it got a 500.
 
 ### Added
+- A `SpecApplied` condition on every Elpio resource: whether the objects of its last spec are in
+  the cluster. When one is refused, it gives the object, the fields and the reason, and the
+  operator tries again every minute. `Ready` does not change: it is about what runs.
 - `ElpioTask`: `status.dispatcherImage`, the image of the last dispatcher seen available. It is
   absent as long as none was.
 - `ElpioTask`: a `DispatcherUpdated` condition. While a new dispatcher replaces the one that
@@ -27,6 +46,10 @@ All notable changes to Elpio are documented here. Format loosely follows
   reason when the domain is not served. `Ready` does not change: it is about the service.
 
 ### Fixed
+- A field changed by hand on a rendered object made every later change of the resource fail, without
+  a word in its status. The spec now decides on the fields that Elpio writes.
+- An object with the labels of Elpio that another controller made is no longer taken for one of
+  ours: it is reported with `NameTaken`.
 - `ElpioTask`: a dispatcher has 60 seconds to stop, enough to wait for its handler, which
   can take 30, and to settle the message in hand.
 - `ElpioTask`: a dispatcher created with `latest` kept pulling its image at every start after
