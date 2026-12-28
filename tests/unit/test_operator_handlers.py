@@ -704,6 +704,26 @@ def test_service_whose_autoscaler_is_refused_says_it_has_none(
     assert ("needs resources.requests.cpu" in message) is told
 
 
+def test_service_does_not_say_it_has_no_autoscaler_without_knowing(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    cluster.objects[SCALED] = _left(name="hello")
+    get = _FakeResource.get
+
+    def refuse_to_read_it(self, name=None, **kwargs):
+        if name and self.key[1] == "ScaledObject":
+            raise ApiException(status=403)
+        return get(self, name=name, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "get", refuse_to_read_it)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec=CPU_SPEC)
+    message = _conditions(patch)["SpecApplied"]["message"]
+    assert message.startswith("ScaledObject hello: HTTP403. ")
+    assert "no autoscaler" not in message
+    assert not cluster.deleted
+
+
 def test_service_reconcile_leaves_what_it_does_not_own(monkeypatch, cluster, events):
     monkeypatch.delenv("ELPIO_ENGINE", raising=False)
     _seed_left(cluster, *MAPPING[:2], "other.example.com", uid="uid-2")

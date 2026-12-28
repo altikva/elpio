@@ -123,19 +123,24 @@ service itself, which keeps one pod at least.
 | `concurrency`, `rps` | the interceptor, `keda-add-ons-http-interceptor-proxy.keda:8080`, with the header `Host: <ingress.host>`, or `Host: <service>.<namespace>` without one |
 | `cpu` | `<service>.<namespace>:<port>` |
 
+While clients call the address that the current metric does not count, the service sees no load and
+goes down to `scaling.minScale`. So hold the pods with it during the whole change, in both directions.
+
 To go to `cpu` without an interruption:
 
-1. Set `scaling.minScale` to 1 or more, and `resources.requests.cpu`: KEDA refuses a `cpu` metric
-   without it. Wait until a pod is ready.
+1. Set `scaling.minScale` to the number of pods that the load needs, with `scaling.maxScale` at
+   least as high, and set `resources.requests.cpu`: KEDA refuses a `cpu` metric without it. Wait
+   until these pods are ready.
 2. Move the clients to the address of the service.
 3. Set `scaling.metric` to `cpu`.
+4. Once `SpecApplied` is `True` and the service is `Ready`, lower `scaling.minScale` again.
 
 To go back:
 
-1. Keep `scaling.minScale` at 1 or more, and set the request metric.
-2. Wait until `SpecApplied` is `True` and the service is `Ready`, then move the clients to the
-   interceptor.
-3. Set `scaling.minScale` to 0 if the service can rest.
+1. Set `scaling.minScale` and `scaling.maxScale` in the same way, and wait until these pods are ready.
+2. Set the request metric.
+3. Once `SpecApplied` is `True` and the service is `Ready`, move the clients to the interceptor.
+4. Lower `scaling.minScale` again, to 0 if the service can rest.
 
 One autoscaler has to be gone before the next is made. In between the pods stay, and their number
 does not follow the load. If this lasts, `SpecApplied` says so with the reason `AutoscalerLeaving`.

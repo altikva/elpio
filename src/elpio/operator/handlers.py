@@ -151,7 +151,14 @@ def _without_autoscaler(
     if not refused:
         return ""
     said = ""
-    if not get_object(*refused[0], name, namespace):
+    api_version, kind = refused[0]
+    wanted = {"name": name, "namespace": namespace}
+    try:
+        gone = not read_object({"apiVersion": api_version, "kind": kind, "metadata": wanted})
+    except Exception:
+        # Not known: say nothing about it.
+        gone = False
+    if gone:
         said = "The service has no autoscaler: its number of pods does not follow the load. "
     resources = spec.resources
     # Kubernetes takes a limit for the request that is not written.
