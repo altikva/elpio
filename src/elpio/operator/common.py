@@ -16,7 +16,7 @@ per-CRD handlers only carry their own status/condition logic.
 
 from __future__ import annotations
 
-from typing import Any, Dict, Iterable, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, Optional, Tuple
 
 import kopf
 from kubernetes.dynamic.exceptions import ResourceNotFoundError
@@ -101,13 +101,21 @@ def apply_owned(obj: Dict[str, Any]) -> None:
     apply_object(_keep_replicas(obj, _live(obj)))
 
 
-def apply_all(objects: Iterable[Dict[str, Any]], logger: Any, label: str) -> int:
+def apply_all(
+    objects: Iterable[Dict[str, Any]],
+    logger: Any,
+    label: str,
+    before: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> int:
     """Server-side apply each rendered object, log it, and return the count.
 
-    Nothing is applied when one of them belongs to someone else.
+    Nothing is applied when one of them belongs to someone else. ``before`` is
+    called with each object just before it is applied.
     """
     pairs = [(obj, _live(obj)) for obj in objects]
     for obj, live in pairs:
+        if before:
+            before(obj)
         apply_object(_keep_replicas(obj, live))
         logger.info(
             "reconciled %s %s/%s",
@@ -118,6 +126,52 @@ def apply_all(objects: Iterable[Dict[str, Any]], logger: Any, label: str) -> int
     return len(pairs)
 
 
+def owner_uids(live: Dict[str, Any]) -> set:
+    """The uids of the owners of an object."""
+    return {ref.get("uid") for ref in live["metadata"].get("ownerReferences") or []}
+
+
+def _made_by(
+    api_version: str, kind: str, namespace: str, label_selector: str, uid: str
+) -> Iterator[Dict[str, Any]]:
+    """The objects of a kind that the resource ``uid`` made, without those that are going.
+
+    The owner reference decides: a label alone is not enough to delete. A kind that
+    the cluster does not know has none.
+    """
+    try:
+        found = list_objects(api_version, kind, namespace, label_selector)
+    except ResourceNotFoundError:
+        return
+    for live in found:
+        if uid in owner_uids(live) and not live["metadata"].get("deletionTimestamp"):
+            yield live
+
+
+def _delete_stale(api_version: str, kind: str, name: str, namespace: str, logger: Any) -> None:
+    delete_object(api_version, kind, name, namespace)
+    logger.info("deleted %s %s/%s, no longer in the spec", kind, namespace, name)
+
+
+def release_secret(
+    obj: Dict[str, Any], namespace: str, label_selector: str, uid: str, logger: Any
+) -> None:
+    """Before a ``Certificate`` is applied, delete the earlier one that writes to its Secret.
+
+    cert-manager does not issue a certificate while another one has the same Secret,
+    and looks again only minutes later: the two must never exist together. The Secret
+    itself stays. Only a Certificate that the resource ``uid`` made is deleted.
+    """
+    if obj["kind"] != "Certificate":
+        return
+    api_version, kind = obj["apiVersion"], obj["kind"]
+    for live in _made_by(api_version, kind, namespace, label_selector, uid):
+        name = live["metadata"]["name"]
+        same_secret = (live.get("spec") or {}).get("secretName") == obj["spec"]["secretName"]
+        if same_secret and name != obj["metadata"]["name"]:
+            _delete_stale(api_version, kind, name, namespace, logger)
+
+
 def remove_stale(
     kinds: Iterable[Tuple[str, str]],
     objects: Iterable[Dict[str, Any]],
@@ -126,26 +180,13 @@ def remove_stale(
     uid: str,
     logger: Any,
 ) -> None:
-    """Delete the objects of ``kinds`` that an earlier spec made and this one does not.
-
-    Only those whose owner reference has ``uid``: a label alone is not enough to
-    delete. A kind that the cluster does not know has nothing left.
-    """
+    """Delete the objects of ``kinds`` that an earlier spec made and this one does not."""
     wanted = {(obj["apiVersion"], obj["kind"], obj["metadata"]["name"]) for obj in objects}
     for api_version, kind in kinds:
-        try:
-            found = list_objects(api_version, kind, namespace, label_selector)
-        except ResourceNotFoundError:
-            continue
-        for live in found:
-            meta = live["metadata"]
-            owners = {ref.get("uid") for ref in meta.get("ownerReferences") or []}
-            if uid not in owners or (api_version, kind, meta["name"]) in wanted:
-                continue
-            if meta.get("deletionTimestamp"):
-                continue
-            delete_object(api_version, kind, meta["name"], namespace)
-            logger.info("deleted %s %s/%s, no longer in the spec", kind, namespace, meta["name"])
+        for live in _made_by(api_version, kind, namespace, label_selector, uid):
+            name = live["metadata"]["name"]
+            if (api_version, kind, name) not in wanted:
+                _delete_stale(api_version, kind, name, namespace, logger)
 
 
 def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:

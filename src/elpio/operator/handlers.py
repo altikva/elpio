@@ -27,12 +27,13 @@ its own address while its domain does not.
 from __future__ import annotations
 
 import time
+from functools import partial
 from typing import Any, Dict, List, Optional, Tuple
 
 import kopf
 
 from elpio.engines.base import ServingEngine, get_engine
-from elpio.k8s import get_object, read_object
+from elpio.k8s import get_object, list_objects, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
 from elpio.operator.common import (
@@ -41,9 +42,11 @@ from elpio.operator.common import (
     apply_all,
     child_ready,
     owner_reference,
+    owner_uids,
     ready_condition,
     ready_reason,
     refuse,
+    release_secret,
     remove_stale,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
@@ -63,12 +66,34 @@ def _primary_child_ref(engine: ServingEngine, spec: ElpioServiceSpec) -> Tuple[s
     return "serving.knative.dev/v1", "Service"
 
 
+def _secret_conflict(certificate: Dict[str, Any], namespace: str) -> Optional[Dict[str, Any]]:
+    """Say which ``Certificate`` of someone else keeps this one from being issued.
+
+    cert-manager issues for one of them only, and does not always say so on the other.
+    """
+    secret = (certificate.get("spec") or {}).get("secretName")
+    if not secret:
+        return None
+    for other in list_objects(certificate["apiVersion"], "Certificate", namespace, ""):
+        if (other.get("spec") or {}).get("secretName") != secret:
+            continue
+        if owner_uids(other) & owner_uids(certificate):
+            continue
+        message = (
+            f"the Certificate {other['metadata']['name']}, which this service did not make, "
+            f"uses the same Secret {secret}: give it another secretName, or remove it"
+        )
+        return {"status": "False", "reason": "SecretInUse", "message": message}
+    return None
+
+
 def _domain_condition(
     engine: ServingEngine, spec: ElpioServiceSpec, namespace: str
 ) -> Optional[Dict[str, Any]]:
     """The ``DomainReady`` condition, or ``None`` for a service without a domain.
 
-    It carries the reason and the words of Knative or cert-manager. The reason is
+    It carries the reason and the words of Knative or cert-manager, or names the
+    ``Certificate`` of someone else that takes the Secret of this one. The reason is
     the one of the first object that failed, else of the first that is not ready;
     the message tells about each object that is not ready.
     """
@@ -78,8 +103,11 @@ def _domain_condition(
     waiting = []
     for api_version, kind, name in refs:
         ref = {"apiVersion": api_version, "kind": kind, "metadata": {"name": name, "namespace": namespace}}
-        ready = ready_condition(read_object(ref))
+        live = read_object(ref)
+        ready = ready_condition(live)
         if ready.get("status") != "True":
+            if live and kind == "Certificate":
+                ready = _secret_conflict({**ref, **live}, namespace) or ready
             waiting.append((kind, name, ready))
     if not waiting:
         return condition("DomainReady", True, message=f"{refs[0][2]} is served")
@@ -136,10 +164,14 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         owner = owner_reference("ElpioService", name, meta["uid"])
 
         objects = engine.render(name, namespace, parsed, owner=owner)
-        apply_all(objects, logger, f"{engine.name} engine")
-        remove_stale(
-            engine.replaceable, objects, namespace, f"elpio.io/service={name}", meta["uid"], logger
-        )
+        mine = {
+            "namespace": namespace,
+            "label_selector": f"elpio.io/service={name}",
+            "uid": meta["uid"],
+            "logger": logger,
+        }
+        apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
+        remove_stale(engine.replaceable, objects, **mine)
 
         api_version, kind = _primary_child_ref(engine, parsed)
         child = get_object(api_version, kind, name, namespace)
