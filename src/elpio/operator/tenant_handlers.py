@@ -25,6 +25,7 @@ from elpio.models.tenant import GROUP, PLURAL, VERSION, TenantSpec
 from elpio.operator.common import (
     NameTaken,
     apply_all,
+    brief_errors,
     owner_reference,
     refuse,
     show_applied,
@@ -56,6 +57,7 @@ def _was_there_before(namespace: Any, tenant_created: Any) -> bool:
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
+@brief_errors
 def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
     parsed = TenantSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTenant", name, meta["uid"])

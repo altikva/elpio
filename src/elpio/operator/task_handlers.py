@@ -38,6 +38,7 @@ from elpio.operator.common import (
     NAME_TAKEN,
     NameTaken,
     apply_all,
+    brief_errors,
     child_ready,
     owner_reference,
     ready_reason,
@@ -252,6 +253,7 @@ def _write_state(patch, status, state: State) -> None:
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
+@brief_errors
 def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_):
     parsed = TaskSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTask", name, meta["uid"])
@@ -291,6 +293,7 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
 
 
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
+@brief_errors
 def settle_task(spec, status, name, namespace, patch, logger, body, **_):
     """Follow the Secrets, KEDA and the dispatcher, which change on their own."""
     if ready_reason(status) == NAME_TAKEN:

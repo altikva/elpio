@@ -40,6 +40,7 @@ from elpio.operator.common import (
     NAME_TAKEN,
     NameTaken,
     apply_all,
+    brief_errors,
     child_ready,
     owner_reference,
     owner_uids,
@@ -158,6 +159,7 @@ def start_observability(logger, **_):
 @kopf.on.create(GROUP, VERSION, PLURAL)
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
+@brief_errors
 def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
     started = time.monotonic()
     try:
@@ -208,6 +210,7 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
 
 
 @kopf.timer(GROUP, VERSION, PLURAL, interval=15.0)
+@brief_errors
 def settle_service(spec, status, name, namespace, patch, logger, body, **_):
     """Re-check the rendered child and converge ``Ready`` as it comes up."""
     if ready_reason(status) == NAME_TAKEN:
