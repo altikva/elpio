@@ -94,6 +94,11 @@ load_product_images() {
   for suffix in "" "-dispatcher"; do
     file="$PRODUCT_DIR/Dockerfile${suffix/-/.}"
     docker build -q -t "ghcr.io/altikva/elpio$suffix:$VERSION" -f "$file" "$PRODUCT_DIR"
+    if grep -q 'uv sync --frozen' "$file"; then
+      docker run --rm -i --entrypoint python "ghcr.io/altikva/elpio$suffix:$VERSION" \
+        -c "$(cat "$PRODUCT_DIR/hack/image_versions.py")" kopf < "$PRODUCT_DIR/uv.lock" ||
+        fail "elpio$suffix: other packages than those of uv.lock"
+    fi
     kind load docker-image "ghcr.io/altikva/elpio$suffix:$VERSION" --name "$CLUSTER"
   done
 }
