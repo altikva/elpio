@@ -40,6 +40,7 @@ NODE_CPUS=2
 NODE_MEMORY=4g
 MBPS="${MBPS:-2}"
 FRONT=app.example.test
+WALLED=walled.example.test
 API=api.example.test
 SUMMARY="${GITHUB_STEP_SUMMARY:-/dev/null}"
 
@@ -147,6 +148,19 @@ rest_table() {
   } | table "At rest, $NODES node(s) of $NODE_CPUS processors and $NODE_MEMORY, $ENGINE"
 }
 
+# The part of each component: the memory that Kubernetes counts for its pods. What k3s runs
+# outside of pods, its own server included, is not in it.
+by_component() {
+  until_ok 180 "the memory of the pods is known" kubectl top pods -A
+  kubectl top pods -A --containers
+  kubectl top pods -A --no-headers | awk '
+    { sub(/Mi$/, "", $4); memory[$1] += $4; sub(/m$/, "", $3); cpu[$1] += $3; pods[$1]++ }
+    END { for (name in memory) printf "| %s | %d | %d MiB | %d m |\n", name, pods[name], memory[name], cpu[name] }' |
+    sort >"$WORK/components"
+  { echo "| Namespace | Pods | Memory | Processors |"; echo "|---|---|---|---|"; cat "$WORK/components"; } |
+    table "Pods at rest by component, $ENGINE, $NODES node(s)"
+}
+
 # Whether the size of the nodes is enough: nothing refused for lack of room, nothing killed.
 room_left() {
   local node group waiting killed total=0
@@ -182,8 +196,21 @@ install_knative() {
 install_keda() {
   apply_url "https://github.com/kedacore/keda/releases/download/v$KEDA_VERSION/keda-$KEDA_VERSION.yaml"
   all_available keda
+  # The chart starts three interceptors and three scalers, which ask for 250m of processor
+  # each. On one small node, no room is left for the operator of Elpio, and three copies on
+  # the same machine protect from nothing.
+  local copies=()
+  [ "$NODES" = 3 ] || copies=(--set scaler.replicas=1 --set interceptor.replicas.min=1)
   helm upgrade --install keda-add-ons-http keda-add-ons-http --repo https://kedacore.github.io/charts \
-    --version "$KEDA_HTTP_VERSION" -n keda --wait --timeout 8m >/dev/null
+    --version "$KEDA_HTTP_VERSION" -n keda ${copies[@]+"${copies[@]}"} --wait --timeout 8m >/dev/null
+  if [ "$NODES" = 1 ]; then
+    until_ok 180 "the HTTP add-on runs one copy of each part" single_http_add_on
+  fi
+}
+# A setting that the chart does not know is ignored without a word: look at the result.
+single_http_add_on() {
+  [ "$(kubectl get deploy keda-add-ons-http-interceptor keda-add-ons-http-external-scaler -n keda \
+    -o jsonpath='{.items[*].spec.replicas}')" = "1 1" ]
 }
 
 # A local authority under the name that Elpio asks for: no public one can check these domains.
@@ -238,6 +265,8 @@ spec:
             pathType: Prefix
             backend: { service: { name: keda-add-ons-http-interceptor-proxy, port: { number: 8080 } } }
     - host: $API
+      http: *to
+    - host: $WALLED
       http: *to
 EOF
   kubectl wait certificate/web -n keda --for=condition=Ready --timeout=2m
@@ -386,6 +415,59 @@ check_https() {
     fail "the certificate is accepted without the authority: the check proves nothing"
   fi
   note "$ENGINE on k3s: a front end and an API answer over HTTPS on each of the $NODES node(s)"
+}
+
+# --- a service of an isolated tenant -------------------------------------------------------
+
+walled_answers() {
+  [[ $(curl -sS -m 20 -H "Host: $WALLED" "http://$(node_ip "k3d-$CLUSTER-server-0")/" 2>/dev/null) == *"from the api"* ]]
+}
+# answers_within <seconds>
+answers_within() {
+  local end=$((SECONDS + $1))
+  until walled_answers; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 3
+  done
+}
+
+# k3s applies network policies, which not every cluster does. The one of a tenant only accepts
+# the pods of its own namespace: does a request that comes through the gateway get in?
+isolated_tenant() {
+  local ns=walled
+  kubectl apply -f - <<EOF
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTenant
+metadata: { name: $ns }
+spec: { networkIsolation: true }
+EOF
+  until_ok 60 "the tenant is isolated" kubectl get networkpolicy elpio-isolation -n "$ns"
+  kubectl apply -n "$ns" -f - <<EOF
+apiVersion: elpio.io/v1alpha1
+kind: ElpioService
+metadata: { name: api }
+spec:
+  image: { repository: dev.local/app, tag: "1" }
+  readinessProbe: { path: /healthz }
+  resources: { requests: { cpu: 50m, memory: 64Mi } }
+  scaling: { minScale: 1, maxScale: 2 }
+  ingress: { host: $WALLED }
+EOF
+  if answers_within 180; then
+    note "$ENGINE: a service of an isolated tenant answers through the gateway"
+    return 0
+  fi
+  kubectl get esvc,pods -n "$ns" -o wide
+  kubectl describe esvc api -n "$ns" | tail -40
+  # The same service without the policy: the only thing that changes.
+  kubectl delete networkpolicy elpio-isolation -n "$ns"
+  if answers_within 240; then
+    echo "::warning::$ENGINE: a service of an isolated tenant does not answer through the gateway; it does once the network policy is removed"
+  else
+    echo "::warning::$ENGINE: the service of the tenant does not answer, with or without the network policy: nothing is proved"
+    kubectl get esvc,pods -n "$ns" -o wide
+    kubectl describe esvc api -n "$ns" | tail -40
+  fi
 }
 
 # --- downloads ---------------------------------------------------------------------------
@@ -553,15 +635,19 @@ if [ "$NODES" = 1 ]; then
   check_https
   at_rest "+ application, awake" 180
   rest_table
+  by_component
   room_left
   step "What a node downloads"
   docker exec "$(node_names)" crictl images
   downloads
+  step "A service of an isolated tenant"
+  isolated_tenant
 else
   declare_application 2
   check_https
   at_rest "all, application awake" 120
   rest_table
+  by_component
   room_left
   step "One node of three stops"
   one_node_stops
