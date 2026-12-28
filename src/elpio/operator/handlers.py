@@ -33,10 +33,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import kopf
 
 from elpio.engines.base import ServingEngine, get_engine
+from elpio.engines.keda import HTTP_ADD_ON
 from elpio.k8s import ApplyFailed, get_object, list_objects, read_object
 from elpio.models.service import GROUP, PLURAL, VERSION, ElpioServiceSpec
 from elpio.operator import metrics
-from elpio.operator.autoscalers import AutoscalerLeaving, change_autoscaler, show_leaving
+from elpio.operator.autoscalers import AutoscalerHeld, show_held, take_over_autoscaler
 from elpio.operator.common import (
     NAME_TAKEN,
     NameTaken,
@@ -59,13 +60,10 @@ from elpio.status import condition, merge_conditions, now_rfc3339
 def _primary_child_ref(engine: ServingEngine, spec: ElpioServiceSpec) -> Tuple[str, str]:
     """``(api_version, kind)`` of the child whose readiness gates ``Ready``.
 
-    Knative serves through a single ``Service``; KEDA's request-driven path
-    fronts the Deployment with an ``HTTPScaledObject`` while the cpu path uses a
-    plain ``ScaledObject``. Each exposes a ``Ready`` condition we can read back.
+    Knative serves through a single ``Service``; KEDA scales the Deployment through a
+    ``ScaledObject``. Each exposes a ``Ready`` condition we can read back.
     """
     if engine.name == "keda":
-        if spec.scaling.metric in ("concurrency", "rps"):
-            return "http.keda.sh/v1alpha1", "HTTPScaledObject"
         return "keda.sh/v1alpha1", "ScaledObject"
     return "serving.knative.dev/v1", "Service"
 
@@ -142,25 +140,29 @@ def _readiness_conditions(
     return merge_conditions(existing, [update, domain] if domain else [update], now_rfc3339())
 
 
-def _without_autoscaler(
-    exc: ApplyFailed, engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str
-) -> str:
-    """What a refused autoscaler means for the service, and the usual cause with ``cpu``."""
-    refused = [(version, kind) for version, kind in engine.autoscalers if kind == exc.kind]
-    if not refused:
+def _about_keda(exc: ApplyFailed, spec: ElpioServiceSpec, name: str, namespace: str) -> str:
+    """What a refused object of KEDA means for the service, and the usual cause."""
+    if exc.kind == "InterceptorRoute":
+        if exc.reason == "KindNotInstalled":
+            return (
+                f"The KEDA HTTP add-on has to be {HTTP_ADD_ON} or later. What runs goes on with "
+                "its previous objects. "
+            )
+        if exc.reason in ("Forbidden", "HTTP403"):
+            return (
+                "The operator needs the rights that come with its version: apply its chart or its "
+                "manifests. What runs goes on with its previous objects. "
+            )
+    if exc.kind != "ScaledObject":
         return ""
     said, cpu = "", spec.scaling.metric == "cpu"
-    api_version, kind = refused[0]
     wanted = {"name": name, "namespace": namespace}
     try:
-        live = read_object({"apiVersion": api_version, "kind": kind, "metadata": wanted})
+        live = read_object({"apiVersion": "keda.sh/v1alpha1", "kind": exc.kind, "metadata": wanted})
         if not live:
             said = "The service has no autoscaler: its number of pods does not follow the load. "
-        elif cpu and all(t.get("type") != "cpu" for t in live["spec"]["triggers"]):
-            said = (
-                "Its autoscaler still has the previous metric, which no longer counts: the number "
-                "of pods does not follow the load. "
-            )
+        elif cpu != any(t.get("type") == "cpu" for t in live["spec"]["triggers"]):
+            said = "Its autoscaler still follows the previous metric. "
     except Exception:
         # Not known: say nothing about it.
         said = ""
@@ -205,7 +207,8 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
             "uid": meta["uid"],
             "logger": logger,
         }
-        change_autoscaler(engine.autoscalers, objects, **mine)
+        if engine.name == "keda":
+            take_over_autoscaler(objects, logger)
         apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
         remove_stale(engine.replaceable, objects, **mine)
 
@@ -222,11 +225,11 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         show_applied(patch, status)
     except ApplyFailed as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
-        more = _without_autoscaler(exc, engine, parsed, name, namespace)
+        more = _about_keda(exc, parsed, name, namespace) if engine.name == "keda" else ""
         raise show_not_applied(exc, status, patch, body, more) from exc
-    except AutoscalerLeaving as exc:
+    except AutoscalerHeld as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
-        raise show_leaving(exc, status, patch, body) from exc
+        raise show_held(exc, status, patch, body) from exc
     except NameTaken as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
         raise refuse(exc, status, patch, body) from exc

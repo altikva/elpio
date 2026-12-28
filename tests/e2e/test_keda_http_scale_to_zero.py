@@ -17,13 +17,13 @@ Skipped unless ``ELPIO_E2E=1``. Prerequisites in the cluster:
 The flow this asserts:
 
     deploy examples/hello-keda.yaml
-        -> the operator renders an HTTPScaledObject (+ Deployment, Service)
+        -> the operator renders an InterceptorRoute and a ScaledObject (+ Deployment, Service)
         -> idle: the Deployment sits at 0 replicas
         -> a request through the add-on interceptor wakes it: 0 -> N
         -> after the scaledown window, it settles back to 0.
 
-Then the metric goes to cpu and back to requests: each time the autoscaler of the
-other kind must leave, and the service must answer.
+Then the metric goes to cpu and back to requests: the ScaledObject stays the same one, the
+route goes and comes back, and the service must answer.
 """
 
 import json
@@ -45,7 +45,7 @@ pytestmark = [
 
 NS = "default"
 NAME = "hello-keda"
-HOST = f"{NAME}.{NS}"  # matches the HTTPScaledObject host the engine renders
+HOST = f"{NAME}.{NS}"  # matches the InterceptorRoute host the engine renders
 INTERCEPTOR = "keda-add-ons-http-interceptor-proxy.keda:8080"
 MANIFEST = Path(__file__).resolve().parents[2] / "examples" / "hello-keda.yaml"
 
@@ -84,7 +84,7 @@ def _curl(url: str) -> str:
 
 def _curl_through_interceptor() -> str:
     # An in-cluster request to the add-on interceptor with the app's Host header
-    # is what wakes a scaled-to-zero HTTPScaledObject target.
+    # is what wakes the target of a route at zero.
     return _curl(f"http://{INTERCEPTOR}/")
 
 
@@ -93,9 +93,9 @@ def _items(kind: str) -> list:
 
 
 def _autoscalers() -> dict:
-    """What scales the service, by kind: the add-on makes a ScaledObject of its own."""
+    """What scales the service, by kind, and the route of its requests."""
     return {
-        "http": [o["metadata"]["name"] for o in _items("httpscaledobject")],
+        "http": [o["metadata"]["name"] for o in _items("interceptorroute")],
         "triggers": [t["type"] for o in _items("scaledobject") for t in o["spec"]["triggers"]],
         "hpa": [
             o["metadata"]["name"]
@@ -187,7 +187,7 @@ def _scale_on(metric: str, trigger: str, *, http: bool) -> None:
         try:
             _wait(settled, timeout=120, interval=1, what=f"one autoscaler, on {metric}")
             took = time.time() - started
-            # The add-on could make its own again a moment later.
+            # Something could come back a moment later.
             time.sleep(20)
             assert settled(), f"more than the {metric} autoscaler: {_autoscalers()}"
         except AssertionError:
@@ -203,11 +203,11 @@ def deployed():
     _kubectl("apply", "-f", str(MANIFEST))
     _wait(
         lambda: _kubectl(
-            "get", "httpscaledobject", NAME, "-n", NS, "-o", "jsonpath={.metadata.name}", check=False
+            "get", "interceptorroute", NAME, "-n", NS, "-o", "jsonpath={.metadata.name}", check=False
         )
         == NAME,
         timeout=60,
-        what="HTTPScaledObject created",
+        what="InterceptorRoute created",
     )
     yield
     _kubectl("delete", "-f", str(MANIFEST), "--ignore-not-found", check=False)

@@ -15,6 +15,7 @@ keeps the real ``apply_object`` / ``get_object`` path under test, and
 """
 
 import base64
+import itertools
 import json
 import logging
 from datetime import datetime, timezone
@@ -132,13 +133,14 @@ class _FakeResource:
         if self.cluster.apply_error:
             raise self.cluster.apply_error
         assert self.key == (body["apiVersion"], body["kind"])
+        if kwargs.get("dry_run"):
+            return
         self.cluster.applied.append(body)
         self.cluster.patch_calls.append(kwargs)
 
 
 class FakeEngine:
     replaceable = ()
-    autoscalers = ()
 
     def __init__(self, name="knative", error=None):
         self.name = name
@@ -310,8 +312,8 @@ def test_service_reconcile_with_real_knative_engine(monkeypatch, cluster, events
     "engine_name, metric, api_version, kind",
     [
         ("knative", "concurrency", "serving.knative.dev/v1", "Service"),
-        ("keda", "concurrency", "http.keda.sh/v1alpha1", "HTTPScaledObject"),
-        ("keda", "rps", "http.keda.sh/v1alpha1", "HTTPScaledObject"),
+        ("keda", "concurrency", "keda.sh/v1alpha1", "ScaledObject"),
+        ("keda", "rps", "keda.sh/v1alpha1", "ScaledObject"),
         ("keda", "cpu", "keda.sh/v1alpha1", "ScaledObject"),
     ],
 )
@@ -554,6 +556,8 @@ def test_service_reconcile_removes_the_domain_of_an_earlier_spec(
 
 HTTP = ("http.keda.sh/v1alpha1", "HTTPScaledObject", "hello")
 SCALED = ("keda.sh/v1alpha1", "ScaledObject", "hello")
+ROUTE = ("http.keda.sh/v1beta1", "InterceptorRoute", "hello")
+SCALER = "keda-add-ons-http-external-scaler.keda:9090"
 CPU_SPEC = {
     **SERVICE_SPEC, "scaling": {"metric": "cpu"}, "resources": {"requests": {"cpu": "50m"}}
 }
@@ -572,21 +576,37 @@ class _Stop(BaseException):
 
 
 class _Keda:
-    """KEDA and its HTTP add-on, which act each time the operator sleeps."""
+    """KEDA and its HTTP add-on, which act each time the operator sleeps.
+
+    ``check`` runs after every write: the service always has an autoscaler that works.
+    """
 
     def __init__(self, monkeypatch, cluster):
-        self.cluster, self.now, self.pods, self.drops = cluster, 0.0, 2, []
-        self.steps, self.stop_after, self.stuck = [], None, False
+        self.cluster, self.now, self.drops = cluster, 0.0, []
+        self.kind_removed = False
+        self.steps, self.stop_after, self.stuck, self.metric = [], None, False, "rps"
         monkeypatch.setenv("ELPIO_ENGINE", "keda")
+        monkeypatch.delenv("ELPIO_KEDA_HTTP_SCALER", raising=False)
         monkeypatch.setattr(autoscalers.time, "monotonic", lambda: self.now)
         monkeypatch.setattr(autoscalers.time, "sleep", self.sleep)
         for verb in ("patch", "server_side_apply", "delete"):
             monkeypatch.setattr(_FakeResource, verb, self._call(verb))
 
+    def seed_old_service(self):
+        """What Elpio 0.2.0 and the HTTP add-on made for a request metric."""
+        http = _left(name="hello", namespace="demo", uid=META["uid"])
+        http["metadata"].update(uid="uid-http")
+        http["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "elpio"
+        self.cluster.objects[HTTP] = http
+        self.act()
+        assert self.trigger == {"scalerAddress": SCALER, "httpScaledObject": "hello"}
+
     def _call(self, verb):
         keda = self
 
         def call(resource, body=None, name=None, **kwargs):
+            if kwargs.get("dry_run"):
+                return
             objects, kind = keda.cluster.objects, resource.key[1]
             key = (*resource.key, name)
             if verb == "delete":
@@ -597,6 +617,7 @@ class _Keda:
                 live = objects.setdefault(key, {})
                 _merge(live, json.loads(json.dumps(body)))
                 live["metadata"].setdefault("uid", f"uid-{kind}")
+            keda.check()
             keda.step(f"{verb} {kind}")
 
         return call
@@ -607,11 +628,19 @@ class _Keda:
             self.stop_after = None
             raise _Stop
 
+    def check(self):
+        """The trigger of the ScaledObject always asks for an object that is there."""
+        if SCALED in self.cluster.objects:
+            asked = self.trigger
+            if "interceptorRoute" in asked:
+                assert ROUTE in self.cluster.objects
+            if "httpScaledObject" in asked and not self.kind_removed:
+                assert HTTP in self.cluster.objects
+
     def finalize(self, key):
         live = self.cluster.objects.pop(key)
-        if key == SCALED and live["spec"]["advanced"]["restoreToOriginalReplicaCount"]:
-            self.pods = 0
-            self.drops.append("KEDA put the first number of pods back")
+        if key == SCALED:
+            self.drops.append(live)
 
     def sleep(self, seconds):
         self.now += seconds
@@ -621,22 +650,26 @@ class _Keda:
     def act(self):
         objects = self.cluster.objects
         http, scaled = objects.get(HTTP), objects.get(SCALED)
-        if http and http["metadata"]["annotations"][autoscalers.ORPHAN] == "true":
-            owners = [r for r in scaled["metadata"]["ownerReferences"] if r["kind"] != HTTP[1]]
-            scaled["metadata"]["ownerReferences"] = owners
-        elif http:
+        if not http:
+            # The garbage collector: what the add-on still held goes with its object.
+            if any(ref["kind"] == HTTP[1] for ref in self.owners):
+                self.finalize(SCALED)
+        elif http["metadata"].get("annotations", {}).get(autoscalers.ORPHAN) == "true":
+            if scaled:
+                scaled["metadata"]["ownerReferences"] = [
+                    ref for ref in self.owners if ref["kind"] != HTTP[1]
+                ]
+        else:
             owner = {"apiVersion": HTTP[0], "kind": HTTP[1], "name": "hello",
                      "uid": http["metadata"]["uid"], "controller": True}
             meta = {"name": "hello", "namespace": "demo", "ownerReferences": [owner],
                     "labels": http["metadata"]["labels"]}
+            trigger = {"scalerAddress": SCALER, "httpScaledObject": "hello"}
             _merge(objects.setdefault(SCALED, {}), {"metadata": meta, "spec": {
                 "advanced": {"restoreToOriginalReplicaCount": True},
                 "scaleTargetRef": {"name": "hello", "kind": "Deployment"},
-                "triggers": [{"type": "external-push"}],
+                "triggers": [{"type": "external-push", "metadata": trigger}],
             }})
-        elif scaled and scaled["metadata"]["ownerReferences"][0:1]:
-            if scaled["metadata"]["ownerReferences"][0]["kind"] == HTTP[1]:
-                self.finalize(SCALED)
 
     def scale_on(self, metric, status=None):
         patch = kopf.Patch()
@@ -646,104 +679,196 @@ class _Keda:
         return patch
 
     @property
+    def owners(self):
+        scaled = self.cluster.objects.get(SCALED) or {"metadata": {}}
+        return scaled["metadata"].get("ownerReferences", [])
+
+    @property
     def trigger(self):
         [trigger] = self.cluster.objects[SCALED]["spec"]["triggers"]
-        return trigger["type"]
+        return trigger["metadata"]
 
 
 @pytest.fixture
 def keda(monkeypatch, cluster, events):
     made = _Keda(monkeypatch, cluster)
-    made.scale_on("rps")
-    assert made.trigger == "external-push"
-    made.steps.clear()
+    made.seed_old_service()
     return made
 
 
-def _on_cpu(keda):
-    owner = keda.cluster.objects[SCALED]["metadata"]["ownerReferences"]
-    assert keda.trigger == "cpu"
-    assert HTTP not in keda.cluster.objects
-    assert [ref["kind"] for ref in owner] == ["ElpioService"]
-
-
-def test_service_takes_over_the_autoscaler_of_the_add_on(keda):
-    patch = keda.scale_on("cpu")
-    _on_cpu(keda)
-    assert _conditions(patch)["SpecApplied"]["status"] == "True"
-    assert keda.steps[:3] == ["patch HTTPScaledObject", "patch ScaledObject", "delete HTTPScaledObject"]
-
-    keda.scale_on("rps")
-    assert keda.trigger == "external-push"
-    keda.scale_on("cpu")
-    _on_cpu(keda)
+def _is_on(keda, metric):
+    """One autoscaler, ours, on this metric, and nothing left of the other one."""
+    objects = keda.cluster.objects
+    assert HTTP not in objects
+    assert [ref["kind"] for ref in keda.owners] == ["ElpioService"]
+    assert objects[SCALED]["spec"]["advanced"] == {"restoreToOriginalReplicaCount": False}
+    if metric == "cpu":
+        assert keda.trigger == {"value": "100"}
+        assert ROUTE not in objects
+    else:
+        assert keda.trigger == {"scalerAddress": SCALER, "interceptorRoute": "hello"}
+        assert ROUTE in objects
     assert not keda.drops
+
+
+@pytest.mark.parametrize("metric", ["rps", "cpu"])
+def test_service_takes_over_the_autoscaler_of_the_add_on(keda, metric):
+    patch = keda.scale_on(metric)
+    _is_on(keda, metric)
+    assert _conditions(patch)["SpecApplied"]["status"] == "True"
+    assert keda.steps[:2] == ["patch HTTPScaledObject", "patch ScaledObject"]
+    assert keda.steps[-1] == "delete HTTPScaledObject"
+
+
+def test_a_change_of_metric_keeps_the_same_autoscaler(keda):
+    keda.scale_on("rps")
+    for metric in ("cpu", "rps"):
+        keda.steps.clear()
+        keda.scale_on(metric)
+        _is_on(keda, metric)
+        assert not [step for step in keda.steps if step.startswith("patch")]
 
 
 @pytest.mark.parametrize("then", ["cpu", "rps"])
 @pytest.mark.parametrize(
-    "stop",
+    "metric, stop",
     [
-        "patch HTTPScaledObject",
-        "patch ScaledObject",
-        "delete HTTPScaledObject",
-        "server_side_apply Deployment",
-        "server_side_apply ScaledObject",
+        *itertools.product(
+            ["cpu", "rps"],
+            [
+                "patch HTTPScaledObject",
+                "patch ScaledObject",
+                "server_side_apply Deployment",
+                "server_side_apply ScaledObject",
+                "delete HTTPScaledObject",
+            ],
+        ),
+        ("rps", "server_side_apply InterceptorRoute"),
     ],
 )
 @pytest.mark.parametrize("acted", [True, False])
-def test_a_change_of_autoscaler_goes_on_after_a_stop(keda, stop, then, acted):
+def test_a_take_over_goes_on_after_a_stop(keda, stop, metric, then, acted):
     keda.stop_after = stop
     with pytest.raises(_Stop):
-        keda.scale_on("cpu")
+        keda.scale_on(metric)
     if acted:
         keda.act()
     keda.scale_on(then)
-    if then == "cpu":
-        _on_cpu(keda)
-    else:
-        assert keda.trigger == "external-push"
-        assert keda.cluster.objects[HTTP]["metadata"]["annotations"][autoscalers.ORPHAN] == "false"
-    assert not keda.drops
+    _is_on(keda, then)
 
 
-def test_nothing_is_deleted_while_the_add_on_holds_the_autoscaler(keda, events):
+def test_nothing_is_applied_while_the_add_on_holds_the_autoscaler(keda, events):
     events.clear()
     keda.stuck, status = True, {}
     for _ in range(2):
         with pytest.raises(kopf.TemporaryError) as failed:
-            keda.scale_on("cpu", status)
+            keda.scale_on("rps", status)
         assert failed.value.delay == 10
         status = {"conditions": [
             {"type": "SpecApplied", "status": "False", "message": str(failed.value)}
         ]}
     assert "still scales the service" in str(failed.value)
-    assert "no autoscaler" not in str(failed.value)
-    assert {HTTP, SCALED} <= set(keda.cluster.objects)
+    assert {HTTP, SCALED} == set(keda.cluster.objects)
     assert set(keda.steps) == {"patch HTTPScaledObject"}
     assert [e["reason"] for e in events] == ["AutoscalerLeaving"]
 
     keda.stuck = False
-    keda.scale_on("cpu")
-    _on_cpu(keda)
-    assert not keda.drops
+    keda.scale_on("rps")
+    _is_on(keda, "rps")
+
+
+def _nothing_touched(keda):
+    assert {HTTP, SCALED} == set(keda.cluster.objects)
+    assert not keda.steps
+    assert "annotations" not in keda.cluster.objects[HTTP]["metadata"]
 
 
 def test_an_autoscaler_of_another_target_is_not_taken_over(keda):
     target = {"name": "other", "kind": "Deployment"}
-    act = keda.act
-
-    def act_on_another():
-        act()
-        keda.cluster.objects[SCALED]["spec"]["scaleTargetRef"] = target
-
-    keda.act = act_on_another
+    keda.cluster.objects[SCALED]["spec"]["scaleTargetRef"] = target
     with pytest.raises(kopf.TemporaryError, match="ScaledObject hello already exists"):
         keda.scale_on("cpu")
-    assert {HTTP, SCALED} <= set(keda.cluster.objects)
+    _nothing_touched(keda)
 
 
-def test_a_refused_metric_says_that_the_previous_one_no_longer_counts(monkeypatch, keda):
+def test_a_scaler_at_another_address_is_told_before_anything_is_touched(monkeypatch, keda):
+    keda.trigger["scalerAddress"] = "scaler.other:9090"
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec={**CPU_SPEC, "scaling": {"metric": "rps"}})
+    shown = _conditions(patch)["SpecApplied"]
+    assert shown["reason"] == "ScalerAddress"
+    assert "set ELPIO_KEDA_HTTP_SCALER to scaler.other:9090" in shown["message"]
+    _nothing_touched(keda)
+
+    monkeypatch.setenv("ELPIO_KEDA_HTTP_SCALER", "scaler.other:9090")
+    keda.scale_on("rps")
+    assert keda.trigger == {"scalerAddress": "scaler.other:9090", "interceptorRoute": "hello"}
+
+
+@pytest.mark.parametrize(
+    "refusal, told",
+    [
+        (ResourceNotFoundError("InterceptorRoute"), "HTTP add-on has to be 0.14 or later"),
+        (ApiException(status=403), "apply its chart or its manifests"),
+    ],
+)
+def test_an_old_add_on_or_a_missing_right_is_told_before_anything_is_touched(
+    monkeypatch, keda, refusal, told
+):
+    apply = _FakeResource.server_side_apply
+
+    def refuse_it(self, body, **kwargs):
+        if body["kind"] == "InterceptorRoute":
+            raise refusal
+        return apply(self, body, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_it)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_service(patch, spec={**CPU_SPEC, "scaling": {"metric": "rps"}})
+    assert told in _conditions(patch)["SpecApplied"]["message"]
+    _nothing_touched(keda)
+
+
+def test_a_route_of_someone_else_is_told_before_anything_is_touched(keda):
+    keda.cluster.objects[ROUTE] = {"metadata": {"name": "hello"}}
+    with pytest.raises(kopf.TemporaryError, match="InterceptorRoute hello already exists"):
+        keda.scale_on("rps")
+    del keda.cluster.objects[ROUTE]
+    _nothing_touched(keda)
+
+
+@pytest.mark.parametrize("known_at_start", [True, False])
+@pytest.mark.parametrize("left", [True, False])
+def test_an_add_on_without_the_previous_kind_is_no_error(monkeypatch, keda, known_at_start, left):
+    # Version 1.0 removes the kind. Its ScaledObject can stay, with an owner that is gone.
+    keda.kind_removed = True
+    del keda.cluster.objects[HTTP]
+    if not left:
+        del keda.cluster.objects[SCALED]
+    get = _FakeResource.get
+
+    def removed(self, name=None, **kwargs):
+        if self.key == HTTP[:2]:
+            raise ApiException(status=404) if known_at_start else ResourceNotFoundError("gone")
+        return get(self, name=name, **kwargs)
+
+    monkeypatch.setattr(_FakeResource, "get", removed)
+    for metric in ("rps", "cpu", "rps"):
+        keda.scale_on(metric)
+        _is_on(keda, metric)
+
+
+def test_a_restored_service_removes_the_previous_object(keda):
+    # A backup gives the objects back with the uid that their owner had.
+    keda.cluster.objects[HTTP]["metadata"]["ownerReferences"] = [{"uid": "uid-before"}]
+    keda.scale_on("rps")
+    _is_on(keda, "rps")
+
+
+def test_a_refused_metric_says_that_the_previous_one_goes_on(monkeypatch, keda):
+    keda.scale_on("rps")
     apply = _FakeResource.server_side_apply
 
     def refuse_it(self, body, **kwargs):
@@ -752,20 +877,9 @@ def test_a_refused_metric_says_that_the_previous_one_no_longer_counts(monkeypatc
         return apply(self, body, **kwargs)
 
     monkeypatch.setattr(_FakeResource, "server_side_apply", refuse_it)
-    with pytest.raises(kopf.TemporaryError, match="still has the previous metric"):
+    with pytest.raises(kopf.TemporaryError, match="still follows the previous metric"):
         keda.scale_on("cpu")
-
-
-def test_service_keeps_its_autoscaler_when_the_next_name_is_taken(monkeypatch, cluster, events):
-    monkeypatch.setenv("ELPIO_ENGINE", "keda")
-    cluster.objects[SCALED] = _left(name="hello")
-    cluster.objects[HTTP] = _left(name="hello", uid="uid-2")
-    cluster.objects[HTTP]["metadata"]["labels"] = {}
-    patch = kopf.Patch()
-    with pytest.raises(kopf.TemporaryError, match="HTTPScaledObject hello already exists"):
-        _reconcile_service(patch, spec={**SERVICE_SPEC, "scaling": {"metric": "rps"}})
-    assert not cluster.deleted
-    assert not cluster.applied
+    assert ROUTE in keda.cluster.objects
 
 
 def _seed_http_autoscaler(cluster, uid):

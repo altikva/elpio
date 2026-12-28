@@ -261,11 +261,13 @@ def apply_object(
     field_manager: str = "elpio",
     dyn: Optional["dynamic.DynamicClient"] = None,
     force: bool = False,
+    dry_run: bool = False,
 ) -> Any:
     """Server-side apply an arbitrary Kubernetes object (CR or built-in).
 
     ``force`` takes the fields that someone else changed; without it they are a
-    conflict. ``dyn`` lets a caller target a specific cluster's client; it defaults
+    conflict. ``dry_run`` asks whether the cluster would accept it, and writes nothing.
+    ``dyn`` lets a caller target a specific cluster's client; it defaults
     to the in-cluster/default client.
     """
     dyn = dyn or client()
@@ -277,6 +279,7 @@ def apply_object(
             namespace=obj["metadata"].get("namespace"),
             field_manager=field_manager,
             force_conflicts=force,
+            **({"dry_run": "All"} if dry_run else {}),
         )
     except (ApiException, ResourceNotFoundError) as exc:
         raise ApplyFailed(obj, exc) from exc

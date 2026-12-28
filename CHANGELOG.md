@@ -6,6 +6,20 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Breaking changes
+- **KEDA engine: upgrade the KEDA HTTP add-on to 0.14 or later before Elpio.** A service with a request
+  metric now has an `InterceptorRoute` and a `ScaledObject` of Elpio, in place of the
+  `HTTPScaledObject` that the add-on is to remove in 1.0. When the new operator starts, it takes over
+  the `ScaledObject` of each service, then deletes the `HTTPScaledObject`. The address of the
+  services does not change. With an older add-on, `SpecApplied` says so, nothing is touched, and no
+  change of the spec is applied until the add-on is upgraded.
+  - Upgrade the add-on to 1.0 only after Elpio, once no `HTTPScaledObject` is left:
+    `kubectl get httpscaledobjects -A`.
+  - If the add-on is not in the namespace `keda`, set `keda.httpScaler` in the Helm chart, or
+    `ELPIO_KEDA_HTTP_SCALER` on the operator. Otherwise `SpecApplied` gives the address to set.
+  - To go back to 0.2.0, wait after the rollback until each `HTTPScaledObject` is `Ready`, then delete
+    the routes, which 0.2.0 does not know and which come first:
+    `kubectl delete interceptorroutes -A -l app.kubernetes.io/managed-by=elpio`. Until then, a new
+    host or port of a service has no effect. This is no longer possible with the add-on 1.0.
 - `ElpioTask`: without `dispatcherImage`, the dispatcher has the version of the operator,
   where it was `latest`. `ghcr.io/altikva/elpio-dispatcher:latest` counts as not set: 0.2.0
   wrote it in every task that named no image. To choose another image, name its version or
@@ -58,10 +72,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioTenant`: a key removed from `secrets` stayed in the `Secret`. It is now removed. One that was
   removed before the upgrade stays: delete it from the `Secret` yourself.
 - `ElpioService` on the KEDA engine: a change of `scaling.metric` from a request metric to `cpu` was
-  refused at each try, without a word in the status. To go to `cpu`, the operator now
-  takes over the autoscaler that the HTTP add-on made. To go back, it removes its own, waits until
-  it is gone, then applies the next one. The pods stay. Tried with the HTTP add-on 0.16.0 only. The
-  address that clients use changes: see "Changing the metric of a service" in the README first.
+  refused at each try, without a word in the status. Now the pods stay, both ways. The address
+  that clients use changes: see "Changing the metric of a service" in the README first.
 - An object with the labels of Elpio that another controller made is no longer taken for one of
   ours: it is reported with `NameTaken`.
 - Shorter operator logs: an unexpected error is given by its type and its calls.

@@ -180,7 +180,7 @@ diagnose() {
   echo "::group::objects"
   kubectl get nodes,elpiotenants -o wide
   kubectl get esvc,efn,elpiotasks,pvc,deploy,hpa,pods -n "$NS" -o wide
-  for pod in ksvc domainmapping certificate externalsecret scaledobject httpscaledobject pipelinerun; do
+  for pod in ksvc domainmapping certificate externalsecret scaledobject interceptorroute httpscaledobject pipelinerun; do
     kubectl get "$pod" -n "$NS" -o wide
     kubectl describe "$pod" -n "$NS"
   done

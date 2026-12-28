@@ -10,8 +10,9 @@
 
 Renders a Deployment + Service plus an autoscaler chosen by the scaling metric:
 
-- **concurrency / rps** (request-driven): an ``HTTPScaledObject`` from the
-  keda-http-add-on. Traffic flows through the add-on's interceptor, which gives
+- **concurrency / rps** (request-driven): an ``InterceptorRoute`` of the
+  keda-http-add-on, and a KEDA ``ScaledObject`` that asks the add-on for the load of
+  that route. Traffic flows through the add-on's interceptor, which gives
   true request-driven **scale-to-zero** (0 ↔ N on load). Requires the
   keda-http-add-on in the cluster (``task keda-http-install``).
 - **cpu**: a plain KEDA ``ScaledObject`` with a cpu trigger. A cpu/memory trigger
@@ -21,6 +22,7 @@ Renders a Deployment + Service plus an autoscaler chosen by the scaling metric:
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional
 
 from elpio.engines.base import (
@@ -36,20 +38,27 @@ from elpio.models.service import ElpioServiceSpec
 # everything else falls back to a cpu-triggered ScaledObject.
 _HTTP_METRICS = ("concurrency", "rps")
 
+# The oldest KEDA HTTP add-on that the checks ran with.
+HTTP_ADD_ON = "0.14"
 
-# On an HTTPScaledObject, "true" makes the HTTP add-on let go of the ScaledObject it made.
-# Deleted, that one would put the Deployment back to its first number of pods, often zero.
-ORPHAN = "httpscaledobject.keda.sh/orphan-scaledobject"
+
+# Where KEDA asks the HTTP add-on for the load of a route: by default, the address that the
+# chart of the add-on gives it in the namespace "keda".
+SCALER_SETTING = "ELPIO_KEDA_HTTP_SCALER"
+_SCALER = "keda-add-ons-http-external-scaler.keda:9090"
+
+
+def http_scaler() -> str:
+    return os.getenv(SCALER_SETTING) or _SCALER
 
 
 class KedaEngine(ServingEngine):
     name = "keda"
     replaceable = (
+        ("http.keda.sh/v1beta1", "InterceptorRoute"),
+        # What Elpio 0.2.0 made in its place.
         ("http.keda.sh/v1alpha1", "HTTPScaledObject"),
-        ("keda.sh/v1alpha1", "ScaledObject"),
     )
-    # The HTTP add-on makes a ScaledObject of its own, with the name of the service.
-    autoscalers = replaceable
 
     def render(
         self,
@@ -67,13 +76,10 @@ class KedaEngine(ServingEngine):
 
         deployment = self._deployment(name, namespace, spec, labels, http)
         service = self._service(name, namespace, spec, labels)
-        autoscaler = (
-            self._http_scaled_object(name, namespace, spec, labels)
-            if http
-            else self._cpu_scaled_object(name, namespace, spec, labels)
-        )
-
-        objects = [deployment, service, autoscaler]
+        objects = [deployment, service]
+        if http:
+            objects.append(self._interceptor_route(name, namespace, spec, labels))
+        objects.append(self._scaled_object(name, namespace, spec, labels, http))
         for es in spec.externalSecrets:
             objects.append(external_secret(es, namespace, labels))
         if owner:
@@ -101,7 +107,7 @@ class KedaEngine(ServingEngine):
         if spec.serviceAccount:
             pod_spec["serviceAccountName"] = spec.serviceAccount
 
-        # The HTTP add-on can hold the deployment at 0; a cpu ScaledObject can't.
+        # A request metric can hold the deployment at 0; cpu can't.
         replicas = spec.scaling.minScale if http else max(spec.scaling.minScale, 1)
         return {
             "apiVersion": "apps/v1",
@@ -125,7 +131,7 @@ class KedaEngine(ServingEngine):
             },
         }
 
-    def _http_scaled_object(self, name, namespace, spec, labels) -> Dict[str, Any]:
+    def _interceptor_route(self, name, namespace, spec, labels) -> Dict[str, Any]:
         # NB: custom-domain + automatic-TLS (DomainMapping / cert-manager
         # Certificate) is a Knative-engine feature. The KEDA path only uses
         # ingress.host as the interceptor routing host and ignores ingress.tls.
@@ -142,50 +148,43 @@ class KedaEngine(ServingEngine):
             scaling_metric = {"concurrency": {"targetValue": spec.scaling.target}}
 
         return {
-            "apiVersion": "http.keda.sh/v1alpha1",
-            "kind": "HTTPScaledObject",
-            "metadata": {
-                "name": name,
-                "namespace": namespace,
-                "labels": labels,
-                # Written out: a change to the cpu metric given up halfway left "true".
-                "annotations": {ORPHAN: "false"},
-            },
+            "apiVersion": "http.keda.sh/v1beta1",
+            "kind": "InterceptorRoute",
+            "metadata": {"name": name, "namespace": namespace, "labels": labels},
             "spec": {
-                "hosts": [host],
-                "scaleTargetRef": {
-                    "name": name,
-                    "kind": "Deployment",
-                    "apiVersion": "apps/v1",
-                    "service": name,
-                    "port": spec.port,
-                },
-                "replicas": {"min": spec.scaling.minScale, "max": spec.scaling.maxScale or 10},
-                "scaledownPeriod": 300,
+                "target": {"service": name, "port": spec.port},
+                "rules": [{"hosts": [host]}],
                 "scalingMetric": scaling_metric,
             },
         }
 
-    def _cpu_scaled_object(self, name, namespace, spec, labels) -> Dict[str, Any]:
+    def _scaled_object(self, name, namespace, spec, labels, http) -> Dict[str, Any]:
+        scaling: Dict[str, Any] = {
+            "scaleTargetRef": {"name": name},
+            # A cpu/memory trigger cannot scale to zero; KEDA rejects min 0.
+            "minReplicaCount": spec.scaling.minScale if http else max(spec.scaling.minScale, 1),
+            "maxReplicaCount": spec.scaling.maxScale or 10,
+            # Written out: this can be the object that the HTTP add-on made.
+            "advanced": {"restoreToOriginalReplicaCount": False},
+        }
+        if http:
+            # The add-on wrote the same two on the ones it made.
+            scaling.update(pollingInterval=15, cooldownPeriod=300)
+            trigger = {
+                "type": "external-push",
+                "metadata": {"scalerAddress": http_scaler(), "interceptorRoute": name},
+            }
+        else:
+            trigger = {
+                "type": "cpu",
+                "metricType": "Utilization",
+                "metadata": {"value": str(spec.scaling.target)},
+            }
         return {
             "apiVersion": "keda.sh/v1alpha1",
             "kind": "ScaledObject",
             "metadata": {"name": name, "namespace": namespace, "labels": labels},
-            "spec": {
-                "scaleTargetRef": {"name": name},
-                # A cpu/memory trigger cannot scale to zero; KEDA rejects min 0.
-                "minReplicaCount": max(spec.scaling.minScale, 1),
-                "maxReplicaCount": spec.scaling.maxScale or 10,
-                # Written out: this can be the object that the HTTP add-on made.
-                "advanced": {"restoreToOriginalReplicaCount": False},
-                "triggers": [
-                    {
-                        "type": "cpu",
-                        "metricType": "Utilization",
-                        "metadata": {"value": str(spec.scaling.target)},
-                    }
-                ],
-            },
+            "spec": {**scaling, "triggers": [trigger]},
         }
 
     def url_for(self, name: str, namespace: str) -> str:

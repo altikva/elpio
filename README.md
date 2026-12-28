@@ -142,12 +142,14 @@ To go back:
 3. Once `SpecApplied` is `True` and the service is `Ready`, move the clients to the interceptor.
 4. Lower `scaling.minScale` again, to 0 if the service can rest.
 
-To go to `cpu`, the operator takes over the `ScaledObject` that the HTTP add-on made, then deletes the
-`HTTPScaledObject`: removing both would put the service back to its first number of pods, often zero. To
-go back, it deletes its own `ScaledObject` and the add-on makes the next. If a step lasts,
-`SpecApplied` has the reason `AutoscalerLeaving`, and its message says whether the previous
-autoscaler still works. This change relies on how the HTTP add-on lets go of its `ScaledObject`: it
-was tried with version 0.16.0 only.
+The service keeps the same `ScaledObject` during the change: only what it measures is replaced.
+
+### HTTP add-on in another namespace (KEDA engine)
+
+KEDA asks the HTTP add-on for the load of a service at the address that the add-on's chart gives it in
+the namespace `keda`: `keda-add-ons-http-external-scaler.keda:9090`. If yours is elsewhere, give the
+operator its address as `<service>.<namespace>:<port>`, with `keda.httpScaler` in the Helm chart or
+`ELPIO_KEDA_HTTP_SCALER` in its environment. With a wrong address, a service at zero does not wake up.
 
 ## Versions
 
@@ -158,7 +160,7 @@ others may work and have not been tried.
 |------|--------------|-------------|
 | Knative Serving | 1.15, 1.24 | |
 | KEDA | 2.15, 2.21 | |
-| KEDA HTTP add-on (`keda` engine) | 0.16.0 | older than 1.0, which is to remove `HTTPScaledObject` |
+| KEDA HTTP add-on (`keda` engine) | 0.14.0, 0.16.0, 0.16.1 | 0.14 or later |
 | Tekton Pipelines | 1.18 | |
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |

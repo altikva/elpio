@@ -65,7 +65,7 @@ change_told() { # <version> <service> <value>
 }
 UIDS='{range .items[*]}{.kind}/{.metadata.name} {.metadata.uid}{"\n"}{end}'
 identities() {
-  kubectl get esvc,elpiotasks,scaledobject,httpscaledobject -n "$NS" -o jsonpath="$UIDS"
+  kubectl get esvc,elpiotasks,scaledobject -n "$NS" -o jsonpath="$UIDS"
   kubectl get deploy,svc -n "$NS" -l app.kubernetes.io/managed-by=elpio -o jsonpath="$UIDS"
 }
 kept() {

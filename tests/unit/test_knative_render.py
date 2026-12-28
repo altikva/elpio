@@ -165,25 +165,50 @@ def _cr(metric, minscale=0):
     )
 
 
-def test_keda_concurrency_renders_http_scaled_object_with_scale_to_zero():
-    # The default (concurrency) metric is request-driven → keda-http-add-on, which
-    # gives true scale-to-zero (replicas.min == 0).
-    objs = KedaEngine().render("api", "demo", SPEC)
-    by = {o["kind"]: o for o in objs}
-    assert set(by) == {"Deployment", "Service", "HTTPScaledObject"}
-    hso = by["HTTPScaledObject"]
-    assert hso["apiVersion"] == "http.keda.sh/v1alpha1"
-    assert hso["spec"]["replicas"]["min"] == 0  # scales to zero
-    assert hso["spec"]["scalingMetric"]["concurrency"]["targetValue"] == 50
-    assert hso["spec"]["scaleTargetRef"] == {
-        "name": "api", "kind": "Deployment", "apiVersion": "apps/v1", "service": "api", "port": 9000
+def _http_scaled_object_of_0_2_0(name, namespace, spec):
+    """What that version rendered for a request metric, and the add-on scaled on."""
+    if spec.scaling.metric == "rps":
+        rate = {"granularity": "1s", "targetValue": spec.scaling.target, "window": "1m"}
+        metric = {"requestRate": rate}
+    else:
+        metric = {"concurrency": {"targetValue": spec.scaling.target}}
+    return {
+        "hosts": [spec.ingress.host or f"{name}.{namespace}"],
+        "scaleTargetRef": {"name": name, "service": name, "port": spec.port},
+        "replicas": {"min": spec.scaling.minScale, "max": spec.scaling.maxScale or 10},
+        "scaledownPeriod": 300,
+        "scalingMetric": metric,
     }
-    assert by["Deployment"]["spec"]["replicas"] == 0  # the add-on holds it at zero
 
 
-def test_keda_rps_uses_request_rate_metric():
-    hso = next(o for o in KedaEngine().render("api", "demo", _cr("rps")) if o["kind"] == "HTTPScaledObject")
-    assert hso["spec"]["scalingMetric"]["requestRate"]["targetValue"] == 50
+@pytest.mark.parametrize("metric", ["concurrency", "rps"])
+@pytest.mark.parametrize("scaling", [{}, {"minScale": 2, "maxScale": 7, "target": 33}])
+@pytest.mark.parametrize("more", [{}, {"port": 9000, "ingress": {"host": "api.example.com"}}])
+def test_keda_request_metric_means_the_same_as_in_0_2_0(metric, scaling, more):
+    spec = ElpioServiceSpec.from_cr(
+        {"image": "x:1", "scaling": {"metric": metric, **scaling}, **more}
+    )
+    by = {o["kind"]: o for o in KedaEngine().render("api", "demo", spec)}
+    assert set(by) == {"Deployment", "Service", "InterceptorRoute", "ScaledObject"}
+    route, scaled = by["InterceptorRoute"]["spec"], by["ScaledObject"]["spec"]
+    before = _http_scaled_object_of_0_2_0("api", "demo", spec)
+
+    assert route["rules"] == [{"hosts": before["hosts"]}]
+    target = before["scaleTargetRef"]
+    assert route["target"] == {"service": target["service"], "port": target["port"]}
+    assert route["scalingMetric"] == before["scalingMetric"]
+    # No delay of our own in either: the ones of the interceptor hold.
+    assert set(route) == {"target", "rules", "scalingMetric"}
+    assert scaled["scaleTargetRef"] == {"name": target["name"]}
+    assert scaled["minReplicaCount"] == before["replicas"]["min"]
+    assert scaled["maxReplicaCount"] == before["replicas"]["max"]
+    assert scaled["cooldownPeriod"] == before["scaledownPeriod"]
+    # What the add-on wrote on its own.
+    assert scaled["pollingInterval"] == 15
+    [trigger] = scaled["triggers"]
+    assert trigger["type"] == "external-push"
+    assert trigger["metadata"]["interceptorRoute"] == "api"
+    assert by["Deployment"]["spec"]["replicas"] == spec.scaling.minScale
 
 
 def test_keda_cpu_metric_uses_cpu_scaledobject_floored_at_one():
