@@ -7,6 +7,7 @@ on:
     paths:
       - src/elpio/engines/keda.py
       - src/elpio/operator/autoscalers.py
+      - src/elpio/k8s.py
       - hack/checks/upgrade-keda.sh
       - .github/workflows/upgrade-keda.yml
   workflow_dispatch:
