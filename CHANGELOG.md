@@ -10,9 +10,9 @@ All notable changes to Elpio are documented here. Format loosely follows
   KEDA HTTP add-on 0.14 or later.** 0.2.0 worked with KEDA 2.15. Upgrade KEDA first, then the add-on,
   then Elpio.
   - **Requests can hang while the add-on is upgraded**, since they go through it. From 0.13.0, with one
-    client per service, one to five requests per service got no answer before the client gave up at 60
-    seconds. Choose a quiet moment, and give the clients a timeout. In the same trial, the upgrades of
-    KEDA from 2.15.1 to 2.21.2 and of Elpio lost no request.
+    client per service, a few requests per service got no answer before the client gave up at 60
+    seconds (up to five in our trials). Choose a quiet moment, and give the clients a timeout. In the
+    same trials, the upgrades of KEDA from 2.15.1 to 2.21.2 and of Elpio lost no request.
   - Not concerned: the Knative engine, services with the metric `cpu`, and every `ElpioTask`. KEDA 2.15
     still serves them.
   - With an older KEDA or add-on, a request may not wake a service. So Elpio refuses it before it
