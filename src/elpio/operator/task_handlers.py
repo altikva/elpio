@@ -32,7 +32,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import kopf
 
-from elpio.k8s import get_object
+from elpio.k8s import ApplyFailed, get_object
 from elpio.models.task import GROUP, PLURAL, VERSION, TaskSpec
 from elpio.operator.common import (
     NAME_TAKEN,
@@ -42,6 +42,9 @@ from elpio.operator.common import (
     owner_reference,
     ready_reason,
     refuse,
+    show_applied,
+    show_not_applied,
+    show_spec,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
 from elpio.task import PROGRESS_SECONDS, env_names, malformed_address, render_task, secret_keys
@@ -265,6 +268,8 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
         apply_all(objects, logger, "task child")
     except NameTaken as exc:
         raise refuse(exc, status, patch, body) from exc
+    except ApplyFailed as exc:
+        raise show_not_applied(exc, status, patch, body) from exc
     after = _own_dispatcher(name, namespace)
     if before and after and before["spec"]["template"] != after["spec"]["template"]:
         # Another replacement begins, even if the last one was not over: so does its time.
@@ -278,6 +283,10 @@ def reconcile_task(spec, meta, name, namespace, patch, logger, status, body, **_
     _tell_unverified(patch, status, parsed, body)
     now = now_rfc3339()
     _write_rollout(patch, status, *_rollout(name, namespace, status, running, now), now)
+    if objects:
+        show_applied(patch, status)
+    else:
+        show_spec(patch, status, False, "InvalidAddress", "broker.address must be one server: see Ready")
     return {"queue": parsed.queue, "objects": len(objects)}
 
 

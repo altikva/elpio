@@ -41,7 +41,7 @@ def test_owner_reference_shape_task():
 def test_apply_all_applies_each_object(monkeypatch):
     applied = []
     monkeypatch.setattr(common, "read_object", lambda obj: None)
-    monkeypatch.setattr(common, "apply_object", applied.append)
+    monkeypatch.setattr(common, "apply_object", lambda obj, force: applied.append(obj))
 
     objects = [
         {"kind": "Service", "metadata": {"name": "a"}},
@@ -54,11 +54,18 @@ def test_apply_all_applies_each_object(monkeypatch):
 
 
 def test_apply_all_empty(monkeypatch):
-    monkeypatch.setattr(common, "apply_object", lambda obj: None)
+    monkeypatch.setattr(common, "apply_object", lambda obj, force: None)
     assert common.apply_all([], logging.getLogger("test"), "child") == 0
 
 
 MARKS = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/task": "a"}
+OWNER = {"kind": "ElpioTask", "name": "a", "uid": "u1", "controller": True}
+
+
+def _controlled(kind, name):
+    """Our labels, on an object with a controller of an unknown uid."""
+    owner = {"kind": kind, "name": name, "uid": "u0", "controller": True}
+    return {"ownerReferences": [owner], "labels": MARKS}
 
 
 @pytest.mark.parametrize(
@@ -71,15 +78,20 @@ MARKS = {"app.kubernetes.io/managed-by": "elpio", "elpio.io/task": "a"}
         ("Deployment", {"labels": {**MARKS, "elpio.io/task": "b"}}, False),
         ("Deployment", {"labels": {"app.kubernetes.io/managed-by": "elpio"}}, False),
         ("ServiceAccount", {}, False),
+        # The autoscaler that another controller makes and names like ours.
+        ("ScaledObject", _controlled("HTTPScaledObject", "a"), False),
+        # Restored from a backup, or made for a resource of the same name since recreated.
+        ("Deployment", _controlled("ElpioTask", "a"), True),
+        ("Deployment", _controlled("ElpioTask", "b"), False),
     ],
 )
 def test_an_object_of_someone_else_stops_everything(monkeypatch, kind, live, ours):
     applied = []
-    monkeypatch.setattr(common, "apply_object", applied.append)
+    monkeypatch.setattr(common, "apply_object", lambda obj, force: applied.append(obj))
     monkeypatch.setattr(
         common, "read_object", lambda obj: {"metadata": live} if obj["kind"] == kind else None
     )
-    meta = {"name": "a", "namespace": "demo", "labels": MARKS, "ownerReferences": [{"uid": "u1"}]}
+    meta = {"name": "a", "namespace": "demo", "labels": MARKS, "ownerReferences": [OWNER]}
     objects = [
         {"kind": "ConfigMap", "metadata": meta},
         {"kind": kind, "metadata": meta, "spec": {"replicas": 0}},
@@ -95,11 +107,22 @@ def test_an_object_of_someone_else_stops_everything(monkeypatch, kind, live, our
 
 def test_the_default_service_account_can_be_used(monkeypatch):
     applied = []
-    monkeypatch.setattr(common, "apply_object", applied.append)
+    monkeypatch.setattr(common, "apply_object", lambda obj, force: applied.append(obj))
     monkeypatch.setattr(common, "read_object", lambda obj: {"metadata": {"name": "default"}})
     account = {"kind": "ServiceAccount", "metadata": {"name": "default", "namespace": "demo"}}
     common.apply_owned(account)
     assert applied == [account]
+
+
+def test_the_objects_of_the_spec_are_forced(monkeypatch):
+    forced = {}
+    monkeypatch.setattr(common, "read_object", lambda obj: None)
+    monkeypatch.setattr(
+        common, "apply_object", lambda obj, force: forced.update({obj["kind"]: force})
+    )
+    for kind in ("ConfigMap", "Secret"):
+        common.apply_owned({"kind": kind, "metadata": {"name": "a"}})
+    assert forced == {"ConfigMap": True, "Secret": False}
 
 
 def _with_conditions(conditions):

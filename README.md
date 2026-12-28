@@ -125,6 +125,17 @@ others may work and have not been tried.
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |
 
+## Changes made by hand
+
+The spec decides. A field that Elpio writes and that someone changes on the `Deployment`, the
+Knative `Service` or another object goes back to the spec the next time the operator applies the
+resource: when the resource changes, and when the operator starts. Change the resource itself. A
+field that Elpio does not write is left alone. The number of replicas is left to the autoscaler.
+
+The fleet API does not take a field from someone else. When a field of an `ElpioService` was changed
+with another tool, a request that gives it another value gets a 409, which names the field and that
+tool.
+
 ## Observability
 
 The operator emits Kubernetes **Events** on reconcile transitions and, when `ELPIO_METRICS=1`,
@@ -133,7 +144,9 @@ exposes **Prometheus** metrics on `:9095` (`ELPIO_METRICS_PORT` to change it):
 `elpio_services_ready`. An `ElpioService` only reports `Ready` once its rendered child (Knative
 Service or KEDA `ScaledObject`) is itself Ready. An object that already
 exists under the name a CR needs, and that the CR did not make, is left as it is: the CR reports
-`NameTaken` with the name of the object. Because every CR exposes `status.conditions`, you
+`NameTaken` with the name of the object. The `SpecApplied` condition tells whether the objects of
+the last spec are in the cluster. When it is `False`, it names the object and the fields that the
+cluster refused, while `Ready` still tells whether what runs does. Because every CR exposes `status.conditions`, you
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
