@@ -6,5 +6,5 @@ for engine in knative keda; do
   sleep 45; served_by $engine; look "$engine, 45 s after the change"
 done
 kubectl get ksvc hello -n default -o jsonpath='{.metadata.ownerReferences}{"\n"}'
-kubectl delete ksvc hello -n default --timeout=60s; echo "exit $?"
+must kubectl delete ksvc hello -n default --timeout=60s
 sleep 10; until_200 keda; look "after the Knative object is removed"

@@ -21,9 +21,10 @@ look() {
 }
 Y
 cat >> look.sh <<'Y'
+must() { "$@" || echo "::error::failed: $*"; }
 engine() {
-  kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=$1
-  kubectl -n elpio-system rollout status deployment/elpio-operator --timeout=120s
+  must kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=$1
+  must kubectl -n elpio-system rollout status deployment/elpio-operator --timeout=120s
 }
 served_by() {
   local now; now=$(kubectl get elpioservice hello -n default -o jsonpath='{.status.engine}')
@@ -44,11 +45,11 @@ Y
 look "on KEDA"
 for engine in knative keda; do
   from=$SECONDS
-  time kubectl delete elpioservice hello -n default --cascade=foreground
+  time must timeout 120 kubectl delete elpioservice hello -n default --cascade=foreground
   kubectl get ksvc,deployment,scaledobject,interceptorroute,service -n default
   engine $engine
   elpio deploy -f hello.yaml
-  kubectl wait --for=condition=Ready elpioservice/hello -n default --timeout=120s
+  must kubectl wait --for=condition=Ready elpioservice/hello -n default --timeout=120s
   served_by $engine
   until_200 $engine && echo "::notice::to $engine: no answer for $((SECONDS - from)) s, from the deletion to the first 200"
   look "on $engine, deployed again"
