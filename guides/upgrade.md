@@ -48,7 +48,9 @@ helm rollback elpio <revision> -n elpio-system --wait
 kubectl get mutatingwebhookconfiguration elpio-service-defaults
 ```
 
-`elpio` is the name of the Helm release: put yours. **From the first command to the end of the rollback,
+`elpio` is the name of the Helm release: put yours. If the first command finds nothing, list the
+configurations with `kubectl get mutatingwebhookconfiguration`, and use the name of the one that belongs to
+Elpio, in the last command too. **From the first command to the end of the rollback,
 services are accepted without the checks of the webhook**, the allowed registries included. So run the rollback
 at once, and check with the last command that the configuration is back.
 
