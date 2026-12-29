@@ -15,13 +15,17 @@ an admin VM — all mutation happens in-cluster via the operator.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 import click
 
+from elpio import rollback as revisions_of
 from elpio.banner import render_banner, render_landing
 from elpio.version import __version__
 
@@ -156,6 +160,65 @@ def logs(name: str, namespace: str, follow: bool) -> None:
     if follow:
         args.append("--follow")
     _kubectl(*args)
+
+
+def _get(*args: str) -> dict[str, Any]:
+    return json.loads(_kubectl("get", *args, "-o", "json", capture=True))
+
+
+@main.command()
+@click.argument("name")
+@click.option("-n", "--namespace", default="default", help="Service namespace.")
+@click.option("--to", "wanted", default=None, help="Go to this revision, not the one before.")
+@click.option("--to-latest", is_flag=True, help="End a rollback: follow the latest revision again.")
+@click.option("--timeout", default=60, show_default=True, help="Seconds to wait for the traffic.")
+def rollback(
+    name: str, namespace: str, wanted: str | None, to_latest: bool, timeout: int
+) -> None:
+    """Send the traffic of a service back to its previous revision (Knative)."""
+    if wanted and to_latest:
+        raise click.UsageError("pass either --to or --to-latest, not both")
+    service = _get("elpioservice.elpio.io", name, "-n", namespace)
+    engine = (service.get("status") or {}).get("engine")
+    if engine != "knative":
+        why = (
+            f"the {engine} engine keeps no previous revision; deploy the previous file again"
+            if engine
+            else "the operator has not handled this service yet"
+        )
+        raise click.ClickException(f"cannot roll back {name}: {why}. Nothing was changed.")
+
+    child = ("services.serving.knative.dev", name, "-n", namespace)
+    target = None
+    if not to_latest:
+        label = f"serving.knative.dev/service={name}"
+        listed = _get("revisions.serving.knative.dev", "-l", label, "-n", namespace)
+        try:
+            target = revisions_of.choose(_get(*child), listed["items"], wanted)
+        except revisions_of.CannotRollBack as exc:
+            message = f"cannot roll back {name}: {exc}. Nothing was changed."
+            raise click.ClickException(message) from exc
+
+    traffic = revisions_of.pin(service["spec"].get("traffic"), target)
+    _kubectl(
+        "patch", "elpioservice.elpio.io", name, "-n", namespace, "--type", "merge",
+        "-p", json.dumps({"spec": {"traffic": traffic}}), capture=True,
+    )  # fmt: skip
+    where = target or "the latest revision"
+    deadline = time.monotonic() + timeout
+    while not revisions_of.moved(_get(*child), target):
+        if time.monotonic() >= deadline:
+            raise click.ClickException(
+                f"{name} is asked to serve {where}, but does not after {timeout} seconds: "
+                f"see kubectl describe elpioservice {name} -n {namespace}"
+            )
+        time.sleep(1)
+    click.echo(f"{name}: all the traffic goes to {where}")
+    if target:
+        click.echo(
+            "A new version gets no traffic until you run: "
+            f"elpio rollback {name} -n {namespace} --to-latest"
+        )
 
 
 @main.command()

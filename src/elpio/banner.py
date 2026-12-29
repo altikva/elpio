@@ -57,6 +57,7 @@ _COMMANDS = [
     ("services", "List ElpioServices"),
     ("status", "Show an ElpioService's readiness (ready/engine/url)"),
     ("logs", "Tail logs for an ElpioService's pods (-f to follow)"),
+    ("rollback", "Send the traffic back to the previous revision (Knative)"),
     ("delete", "Delete an ElpioService by name or from a YAML file"),
     ("operator", "Run the Elpio operator (kopf) in the foreground"),
     ("version", "Print the Elpio version"),

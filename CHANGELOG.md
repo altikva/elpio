@@ -5,6 +5,11 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+- `elpio rollback <service>`: sends the traffic of a service back to its previous revision with the
+  Knative engine, or to the one named with `--to`. `--to-latest` ends it. With the KEDA engine, which
+  keeps no previous revision, it says so and changes nothing.
+
 ## [0.3.1] - 2026-12-29
 
 ### Upgrading from 0.3.0

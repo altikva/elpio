@@ -225,6 +225,7 @@ elpio services                     # list ElpioServices
 elpio status hello                 # readiness, conditions, URL
 elpio logs hello                   # logs of its running pods: none before it is
                                    # reconciled, or once scaled to zero
+elpio rollback hello               # back to the previous revision (Knative engine)
 elpio delete hello
 ```
 
@@ -234,6 +235,25 @@ elpio delete hello
 
 Working from a clone instead? `task e2e-up` provisions kind + Knative/KEDA, and
 `task operator-run` runs the operator locally (`kopf run -m elpio.operator.handlers`).
+
+## Going back to the previous version
+
+```bash
+elpio rollback hello               # all the traffic to the revision before the one that serves
+elpio rollback hello --to hello-00003   # or to a revision that you name
+elpio rollback hello --to-latest   # follow the latest version again
+```
+
+The command sets `traffic` in the `ElpioService` and waits until the requests go there. Nothing is
+built or started again but the pods of that revision. When the last change never became ready,
+Knative still serves the version before it: the command then keeps that one.
+
+- **After a rollback, a new version gets no traffic until `--to-latest`**, `elpio deploy` included.
+- A tool that applies your files again, such as Argo CD or Flux, can undo it when the files set
+  `traffic`: change them too.
+- The previous revision reads its Secrets and ConfigMaps as they are now.
+- With the KEDA engine there is no previous revision: the command says so and changes nothing. Deploy
+  the previous file again.
 
 ## Tenants and existing namespaces
 
