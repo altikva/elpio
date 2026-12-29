@@ -6,6 +6,9 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on
+  an operator set to `keda`: an upgrade with this command changed the engine. It now says which engine it
+  leaves, and `--engine`, or `ELPIO_ENGINE` in its environment, changes it.
 - A restart of the operator with many services no longer slows down when the cluster lacks a kind that the
   operator looks for: a `Certificate` without cert-manager, or an `HTTPScaledObject` with a KEDA HTTP add-on
   that no longer has it. Each service made the operator read the list of the API again. With 100 services and

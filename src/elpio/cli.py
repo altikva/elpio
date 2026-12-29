@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 import click
+import yaml
 
 from elpio import rollback as revisions_of
 from elpio.banner import render_banner, render_landing
@@ -37,9 +38,11 @@ def _deploy_dir() -> Path:
     return bundled if bundled.is_dir() else package.parents[1] / "deploy"
 
 
-def _kubectl(*args: str, capture: bool = False) -> str:
-    """Run kubectl and return what it printed when ``capture`` is set."""
-    options = {"stdout": subprocess.PIPE, "text": True} if capture else {}
+def _kubectl(*args: str, capture: bool = False, feed: str | None = None) -> str:
+    """Run kubectl and return what it printed when ``capture`` is set. ``feed`` is its input."""
+    options: dict[str, Any] = {"stdout": subprocess.PIPE, "text": True} if capture else {}
+    if feed is not None:
+        options.update(input=feed, text=True)
     try:
         return subprocess.run(["kubectl", *args], check=True, **options).stdout or ""
     except FileNotFoundError:
@@ -74,15 +77,63 @@ def version() -> None:
     click.echo(__version__)
 
 
+_OPERATOR = "elpio-operator"
+_ENGINE = "ELPIO_ENGINE"
+
+
+def _operator_env(deployment: dict[str, Any]) -> list[dict[str, Any]]:
+    """The environment of the operator in its Deployment, to read or to change."""
+    return deployment["spec"]["template"]["spec"]["containers"][0].setdefault("env", [])
+
+
+def _engine_in_place() -> str | None:
+    """The engine of the operator of the cluster, or ``None`` when there is no operator."""
+    found = _kubectl(
+        "get", "deployment", _OPERATOR, "-n", "elpio-system", "--ignore-not-found", "-o", "json",
+        capture=True,
+    )
+    if not found.strip():
+        return None
+    named = [e.get("value") for e in _operator_env(json.loads(found)) if e["name"] == _ENGINE]
+    # What the operator does without the variable.
+    return (named and named[0] or "knative").lower()
+
+
+def _operator_manifests(folder: Path, engine: str) -> str:
+    """The manifests of the operator as one list, with its engine and without its rights."""
+    items = [
+        doc
+        for file in sorted(folder.glob("*.y*ml"))
+        if file.name != "rbac.yaml"
+        for doc in yaml.safe_load_all(file.read_text())
+        if doc
+    ]
+    for item in items:
+        if (item["kind"], item["metadata"]["name"]) == ("Deployment", _OPERATOR):
+            env = _operator_env(item)
+            env[:] = [e for e in env if e["name"] != _ENGINE] + [{"name": _ENGINE, "value": engine}]
+    return json.dumps({"apiVersion": "v1", "kind": "List", "items": items})
+
+
 @main.command()
+@click.option(
+    "--engine",
+    type=click.Choice(["knative", "keda"], case_sensitive=False),
+    envvar=_ENGINE,
+    default=None,
+    help="Serving engine. By default the one in place, or knative for a first installation. "
+    "ELPIO_ENGINE sets it too.",
+)
 @click.option(
     "--manifests",
     type=click.Path(exists=True, file_okay=False),
     default=None,
     help="Path to the deploy/ dir (defaults to the manifests of this version).",
 )
-def install(manifests: str | None) -> None:
+def install(engine: str | None, manifests: str | None) -> None:
     """Install Elpio CRDs + operator into the current kube-context."""
+    before = _engine_in_place()
+    wanted = (engine or before or "knative").lower()
     deploy = Path(manifests) if manifests else _deploy_dir()
     _kubectl("apply", "-f", str(deploy / "crds"))
     # The operator Deployment is namespaced in elpio-system, which rbac.yaml
@@ -90,8 +141,17 @@ def install(manifests: str | None) -> None:
     # Deployment would otherwise race ahead of its namespace. Apply the namespace
     # + RBAC first, then the rest of the operator manifests.
     _kubectl("apply", "-f", str(deploy / "operator" / "rbac.yaml"))
-    _kubectl("apply", "-f", str(deploy / "operator"))
+    # With its engine from the start: an operator that runs with the wrong one, even for
+    # a moment, would render the services for an engine that the cluster may not have.
+    _kubectl("apply", "-f", "-", feed=_operator_manifests(deploy / "operator", wanted))
     click.echo("elpio: CRDs + operator applied")
+    if before and before != wanted:
+        click.echo(f"elpio: engine changed from {before} to {wanted}")
+    elif before:
+        click.echo(f"elpio: engine {wanted}, unchanged")
+    else:
+        default = "" if engine else ", the default: --engine keda for KEDA"
+        click.echo(f"elpio: engine {wanted}{default}")
 
 
 @main.command()
