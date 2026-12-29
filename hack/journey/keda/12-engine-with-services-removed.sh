@@ -20,14 +20,30 @@ look() {
   kubectl get ksvc,deployment,scaledobject,interceptorroute,service -n default
 }
 Y
+cat >> look.sh <<'Y'
+until_200() {
+  local ns=keda svc=keda-add-ons-http-interceptor-proxy port=8080 host=hello.default pid code
+  [ "$1" = keda ] || { ns=kourier-system; svc=kourier; port=80; host=hello.default.example.test; }
+  for _ in $(seq 60); do
+    kubectl -n $ns port-forward svc/$svc 18090:$port >/dev/null 2>&1 & pid=$!
+    sleep 1; code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' -H "Host: $host" http://127.0.0.1:18090/)
+    kill $pid; [ "$code" = 200 ] && return 0
+  done
+  echo "no 200 on $1"; return 1
+}
+Y
 . ./look.sh; set +x
 look "on KEDA"
 for engine in knative keda; do
+  from=$SECONDS
   elpio delete hello; kubectl wait --for=delete elpioservice/hello -n default --timeout=60s
-  sleep 20; kubectl get ksvc,deployment,scaledobject,interceptorroute,service -n default
+  # The objects of the former engine have to be gone before the name is free.
+  kubectl wait --for=delete deployment,ksvc,service -l elpio.io/service=hello -n default --timeout=60s
+  kubectl get ksvc,deployment,scaledobject,interceptorroute,service -n default
   elpio install --engine $engine
   kubectl -n elpio-system rollout status deployment/elpio-operator --timeout=120s
   elpio deploy -f hello.yaml
   kubectl wait --for=condition=Ready elpioservice/hello -n default --timeout=120s
+  until_200 $engine; echo "::notice::to $engine: no answer for $((SECONDS - from)) s, from the deletion to the first 200"
   look "on $engine, deployed again"
 done
