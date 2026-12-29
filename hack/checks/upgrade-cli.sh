@@ -64,6 +64,24 @@ elpio delete hello
 left() { [ -z "$(kubectl get esvc,ksvc -n default -o name)" ]; }
 until_ok 60 "the service is gone" left
 note "the quickstart of the README works to the end"
+
+step "The engine stays when the command runs again"
+engine() { kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="ELPIO_ENGINE")].value}'; }
+installs() { # <what it says> <engine that it leaves> [options]
+  local said=$1 left=$2
+  shift 2
+  elpio install "$@" | tee installed.txt
+  grep -qF "$said" installed.txt || fail "elpio install $* does not say: $said"
+  [ "$(engine)" = "$left" ] || fail "elpio install $* leaves the engine $(engine), expected $left"
+}
+installs "engine changed from knative to keda" keda --engine keda
+# A setting made by hand has to stay as well.
+kubectl set env deploy/elpio-operator -n elpio-system ELPIO_CLUSTER_ISSUER=company-ca
+installs "engine keda, unchanged" keda
+kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env}' | grep -q company-ca ||
+  fail "elpio install removes a setting of the operator"
+operator_runs "$VERSION"
+note "elpio install keeps the engine and the settings of the operator"
 kind delete cluster --name "$CLUSTER"
 
 step "Another cluster, for the upgrade"
