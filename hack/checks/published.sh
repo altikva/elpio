@@ -1,105 +1,112 @@
 #!/usr/bin/env bash
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# __creation__ = 2026-12-27
+# __creation__ = 2026-12-29
 # __author__ = "jndjama (Joy Ndjama)"
 # __copyright__ = "Copyright 2026 ALTIKVA."
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# Description: A new installation of a published release: the package from PyPI,
-#              the images from the registry, on an empty cluster. Nothing is
-#              built. Give the tag of the release as the code under test.
+# Description: The admission webhooks through an upgrade and a rollback, with Helm 4
+#              and Helm 3: what they let in and refuse meanwhile, and the way
+#              back from the versions that Helm 4 cannot roll back alone.
 set -euo pipefail
-. "$(dirname "$0")/lib.sh"
+# shellcheck source=hack/checks/previous.sh
+. "$(dirname "$0")/previous.sh"
 
-IMAGE=ghcr.io/altikva/elpio
-digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
-# The image a running pod uses, as the node reports it.
-runs() { kubectl get pods -n "$1" -l "$2" -o jsonpath='{.items[0].status.containerStatuses[0].image} {.items[0].status.containerStatuses[0].imageID}'; }
+BEFORE=0.3.2 # one webhook; 0.3.3 to 0.3.5 have two in one object
+TWO=0.3.5
+HELM3=v3.19.0
+hooks() { kubectl get mutatingwebhookconfigurations -o jsonpath='{range .items[*]}{.metadata.name}{":"}{range .webhooks[*]}{" "}{.name}{end}{"\n"}{end}' | grep elpio; }
+service() { printf '{"apiVersion":"elpio.io/v1alpha1","kind":"ElpioService","metadata":{"name":"%s"},"spec":{"image":{"repository":"%s"}}}' "$1" "$2"; }
+create() { service "$@" | kubectl create -n "$NS" --dry-run=server -f - 2>&1; }
+admits() { create good ghcr.io/knative/helloworld-go >/dev/null; }
+denies() { [[ "$(create bad docker.io/library/nginx || true)" == *"image registry not allowed"* ]]; }
+guards() { admits && denies; }
+chart() { # <version>: its chart, taken from its tag
+  [ -d "$WORK/$1" ] || { mkdir "$WORK/$1"; git -C "$product" archive "v$1" deploy | tar -x -C "$WORK/$1"; }
+  echo "$WORK/$1/deploy/helm/elpio"
+}
+start() { # <version>: a new installation of it
+  if helm status elpio -n elpio-system >/dev/null 2>&1; then helm uninstall elpio -n elpio-system --wait >/dev/null; fi
+  "${HELM:-helm}" install elpio "$(chart "$1")" -n elpio-system --create-namespace \
+    --set webhook.allowedRegistries=ghcr.io/knative --wait --timeout 5m >/dev/null
+  until_ok 60 "$1: the webhook guards the services" guards
+}
+upgrade() { "${HELM:-helm}" upgrade elpio "$1" -n elpio-system --reuse-values --wait --timeout 5m >/dev/null; }
+back() { "${HELM:-helm}" rollback elpio 1 -n elpio-system --wait --timeout 5m >/dev/null; }
 
-step "What is published as $VERSION"
-published=$(digest "$IMAGE:$VERSION")
-latest=$(digest "$IMAGE:latest")
-echo "$IMAGE:$VERSION is $published"
-[ "$published" = "$latest" ] || fail "$IMAGE:latest is $latest, not $VERSION"
-echo "$IMAGE-dispatcher:$VERSION is $(digest "$IMAGE-dispatcher:$VERSION")"
-# The operator of 0.2.0 starts this one: it must not go to a later version.
-[ "$(digest "$IMAGE-dispatcher:latest")" = "$(digest "$IMAGE-dispatcher:0.2.0")" ] ||
-  fail "$IMAGE-dispatcher:latest is no longer 0.2.0: it changes the dispatcher of the clusters on 0.2.0"
-echo "ok: latest is $VERSION for the operator, and 0.2.0 for the dispatcher"
+# watched <what> <command...>: ask for a good and a bad service without a pause while it runs.
+watched() {
+  local what=$1 good bad
+  shift
+  rm -f "$WORK/stop"
+  while [ ! -f "$WORK/stop" ]; do
+    if out=$(create good ghcr.io/knative/helloworld-go); then echo "$(date +%T.%N) admitted"; else echo "$(date +%T.%N) REFUSED $out"; fi
+  done >"$WORK/good" &
+  good=$!
+  while [ ! -f "$WORK/stop" ]; do
+    if out=$(create bad docker.io/library/nginx); then echo "$(date +%T.%N) LET IN"
+    elif [[ "$out" == *"image registry not allowed"* ]]; then echo "$(date +%T.%N) denied"
+    else echo "$(date +%T.%N) REFUSED $out"; fi
+  done >"$WORK/bad" &
+  bad=$!
+  sleep 3
+  "$@"
+  sleep 10
+  touch "$WORK/stop"
+  wait "$good" "$bad"
+  awk '/REFUSED/ && n++ < 5 { print substr($0, 1, 300) } /LET IN/' "$WORK/good" "$WORK/bad"
+  note "$what: a good service: $(awk '/ admitted/ { ok++ } / REFUSED/ { no++; if (!first) first = $1; last = $1 }
+    END { printf "%d admitted, %d refused", ok, no; if (no) printf " (%s to %s)", first, last }' "$WORK/good")$(
+    awk '/ LET IN/ { in_++; next } { out++ } END { printf "; one that the policy denies: %d stopped, %d let in", out, in_ }' "$WORK/bad")"
+  if grep -q 'LET IN' "$WORK/bad"; then fail "$what: a service went in without the policy"; fi
+}
 
-step "The package from PyPI, in an empty environment"
-export UV_TOOL_DIR="$WORK/tools" UV_TOOL_BIN_DIR="$WORK/bin"
-export PATH="$WORK/bin:$PATH"
-cp "$PRODUCT_DIR/README.md" "$WORK/README.md"
-cd "$WORK"
-# Just after a release, the index does not show the new version everywhere yet.
-for try in $(seq 20); do
-  uv tool install -q --no-cache --default-index https://pypi.org/simple "elpio==$VERSION" && break
-  [ "$try" -lt 20 ] || fail "elpio $VERSION does not install from PyPI after $try tries"
-  sleep 15
-done
-home=$("$WORK/tools/elpio/bin/python" -c 'import elpio, os; print(os.path.dirname(elpio.__file__))')
-case "$home" in "$WORK/tools/"*) ;; *) fail "elpio runs from $home, not from the installed package" ;; esac
-[ "$(elpio version 2>/dev/null)" = "$VERSION" ] || fail "the installed package is not $VERSION"
-note "elpio $VERSION installed from PyPI"
-
-step "elpio install, on an empty cluster"
+step "Cluster, cert-manager, images"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
-install_serving
-start_client
-elpio install
-kubectl rollout status deploy/elpio-operator -n elpio-system --timeout=5m
-version=$(kubectl exec -n elpio-system deploy/elpio-operator -- elpio version 2>/dev/null)
-[ "$version" = "$VERSION" ] || fail "the operator in the cluster is $version, expected $VERSION"
-echo "operator: $(runs elpio-system app.kubernetes.io/name=elpio-operator)"
-note "the published operator $VERSION runs"
+install_cert_manager
+load_product_images
+new="$PRODUCT_DIR/deploy/helm/elpio"
 
-step "The first service of the README"
-awk '/^```yaml$/ { on = 1; next } /^```$/ { if (on) exit } on' README.md >hello.yaml
-cat hello.yaml
-elpio deploy -f hello.yaml
-ready() { [ "$(kubectl get esvc hello -n default -o jsonpath='{.status.ready}')" = true ]; }
-until_ok 300 "the service is Ready" ready
-elpio status hello
-answer=$(ask http://hello.default.svc.cluster.local)
-[[ "$answer" == *Hello* ]] || fail "the service answers: $answer"
-note "a service answers"
+step "$TWO to $VERSION and back, Helm 4"
+helm version --short
+start "$TWO"
+hooks
+watched "$TWO to $VERSION" upgrade "$new"
+hooks
+watched "$VERSION back to $TWO" back
+until_ok 60 "back on $TWO, the webhook guards the services" guards
 
-step "A Redis task at rest, with the default dispatcher image"
-start_counter
-kubectl apply -n "$NS" -f - <<EOF
-apiVersion: apps/v1
-kind: Deployment
-metadata: { name: redis }
-spec:
-  selector: { matchLabels: { app: redis } }
-  template:
-    metadata: { labels: { app: redis } }
-    spec:
-      containers: [{ name: redis, image: "redis:7-alpine", ports: [{ containerPort: 6379 }] }]
----
-apiVersion: v1
-kind: Service
-metadata: { name: redis }
-spec: { selector: { app: redis }, ports: [{ port: 6379 }] }
----
-apiVersion: elpio.io/v1alpha1
-kind: ElpioTask
-metadata: { name: worker }
-spec:
-  broker: { type: redis, address: "redis.$NS.svc.cluster.local:6379" }
-  queue: jobs
-  handlerService: counter
-EOF
-kubectl wait deploy/redis deploy/counter -n "$NS" --for=condition=Available --timeout=3m
-until_ok 180 "the task is Ready" is elpiotask/worker '{.status.conditions[?(@.type=="Ready")].status}' True
-for n in 1 2 3; do
-  kubectl exec -n "$NS" deploy/redis -- redis-cli RPUSH jobs "{\"id\": \"job-$n\"}" >/dev/null
-done
-received() { [ "$(ask http://counter/job)" = "3 3" ]; }
-until_ok 300 "three messages received, each once" received
-echo "dispatcher: $(runs "$NS" elpio.io/task=worker)"
-tag=$VERSION
-[ "$VERSION" != 0.2.0 ] || tag=latest
-[ "$(field deploy/worker '{.spec.template.spec.containers[0].image}')" = "$IMAGE-dispatcher:$tag" ] || fail "the dispatcher is not $tag"
-note "the published dispatcher $VERSION delivers"
+step "$BEFORE to $VERSION and back, Helm 4"
+start "$BEFORE"
+upgrade "$new"
+until_ok 60 "$VERSION: the webhook guards the services" guards
+back
+hooks
+until_ok 60 "back on $BEFORE, the webhook guards the services" guards
+note "Helm 4 goes from $VERSION back to $BEFORE"
+
+step "$BEFORE to $TWO, which Helm 4 cannot take back alone"
+start "$BEFORE"
+upgrade "$(chart "$TWO")"
+if back 2>"$WORK/refused"; then fail "Helm takes $TWO back to $BEFORE: the changelog is out of date"; fi
+grep -o 'webhooks\[1\].sideEffects: Required value' "$WORK/refused" | head -1
+kubectl delete mutatingwebhookconfiguration elpio-service-defaults
+back
+hooks
+until_ok 60 "back on $BEFORE, the webhook guards the services" guards
+note "$TWO goes back to $BEFORE once its webhook configuration is deleted"
+
+step "$BEFORE to $VERSION and back, Helm 3"
+arch=$(docker version -f '{{.Server.Arch}}')
+curl -fsSL "https://get.helm.sh/helm-$HELM3-linux-$arch.tar.gz" -o "$WORK/helm3.tar.gz"
+echo "$(curl -fsSL "https://get.helm.sh/helm-$HELM3-linux-$arch.tar.gz.sha256")  $WORK/helm3.tar.gz" | sha256sum -c -
+tar -xzf "$WORK/helm3.tar.gz" -C "$WORK"
+HELM="$WORK/linux-$arch/helm"
+"$HELM" version --short
+start "$BEFORE"
+upgrade "$new"
+until_ok 60 "$VERSION: the webhook guards the services" guards
+back
+hooks
+until_ok 60 "back on $BEFORE, the webhook guards the services" guards
+note "Helm 3 goes from $VERSION back to $BEFORE"
