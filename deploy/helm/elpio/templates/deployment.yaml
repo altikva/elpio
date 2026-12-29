@@ -29,5 +29,9 @@ spec:
             - name: ELPIO_KEDA_HTTP_SCALER
               value: {{ . | quote }}
             {{- end }}
+            {{- with (.Values.tenants).allowedNamespaces }}
+            - name: ELPIO_TENANT_ALLOWED_NAMESPACES
+              value: {{ join "," . | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}

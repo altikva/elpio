@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.0).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.1).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -246,6 +246,27 @@ tenant do not give.
 ```bash
 kubectl label namespace <namespace> app.kubernetes.io/managed-by=elpio elpio.io/tenant=<tenant>
 ```
+
+## Isolation between tenants
+
+`networkIsolation`, on by default, closes the namespace of a tenant to the pods of the other
+namespaces. It needs a cluster that applies network policies. It lets in:
+
+- the pods of the tenant itself;
+- the parts that bring requests to its services: `knative-serving` and `kourier-system` with Knative,
+  the namespace of the HTTP add-on with KEDA;
+- `keda`, which reads the queue of an `ElpioTask`;
+- the namespaces of `tenants.allowedNamespaces` in the Helm chart, or of
+  `ELPIO_TENANT_ALLOWED_NAMESPACES` on the operator, separated by commas: name there the one of another
+  gateway, or of an ingress controller that calls a service itself.
+
+What it does not do:
+
+- **A service stays reachable through the gateway, by another tenant too.** One that is exposed on the
+  Internet answers everyone, and `visibility: cluster-local` answers the whole cluster. A service that
+  is not for everyone has to check who calls it.
+- It does not limit what goes out of the namespace.
+- Tenants share the nodes and their kernel. It suits teams that trust each other, not unknown code.
 
 ## Task brokers
 

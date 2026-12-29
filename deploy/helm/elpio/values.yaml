@@ -9,6 +9,12 @@ keda:
   # keda-add-ons-http-external-scaler.keda:9090
   httpScaler: ""
 
+tenants:
+  # An isolated tenant lets in its own pods, the gateway of the engine and KEDA. Other
+  # namespaces to let in, for every tenant: the one of an ingress controller that calls the
+  # services itself, for example.
+  allowedNamespaces: []
+
 image:
   repository: ghcr.io/altikva/elpio
   tag: ""            # defaults to .Chart.AppVersion

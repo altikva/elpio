@@ -6,8 +6,10 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the tenant render.
 
+import pytest
+
 from elpio.models.tenant import TenantSpec
-from elpio.tenant import render_tenant
+from elpio.tenant import platform_namespaces, render_tenant
 
 FULL = TenantSpec.from_cr(
     {
@@ -79,3 +81,61 @@ def test_defaults_minimal_tenant():
     # no quota/limits/secrets requested → just ns + sa + isolation + rbac
     assert kinds == {"Namespace", "ServiceAccount", "NetworkPolicy", "RoleBinding"}
     assert objs[0]["metadata"]["name"] == "solo"
+
+
+def _sources(spec, **kwargs):
+    policy = _by_kind(render_tenant("acme", TenantSpec.from_cr(spec), **kwargs))["NetworkPolicy"][0]
+    assert policy["spec"]["podSelector"] == {} and policy["spec"]["policyTypes"] == ["Ingress"]
+    (rule,) = policy["spec"]["ingress"]
+    return rule["from"]
+
+
+def test_isolation_lets_in_the_tenant_and_the_named_namespaces_only():
+    assert _sources({}) == [{"podSelector": {}}]
+    assert _sources({}, allowed=["keda", "kourier-system"]) == [
+        {"podSelector": {}},
+        {
+            "namespaceSelector": {
+                "matchExpressions": [
+                    {
+                        "key": "kubernetes.io/metadata.name",
+                        "operator": "In",
+                        "values": ["keda", "kourier-system"],
+                    }
+                ]
+            }
+        },
+    ]
+
+
+def test_no_policy_without_isolation():
+    spec = TenantSpec.from_cr({"networkIsolation": False})
+    assert "NetworkPolicy" not in _by_kind(render_tenant("acme", spec, allowed=["keda"]))
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, ["keda", "knative-serving", "kourier-system"]),
+        ({"ELPIO_ENGINE": "keda"}, ["keda"]),
+        (
+            {"ELPIO_ENGINE": "keda", "ELPIO_KEDA_HTTP_SCALER": "scaler.http-add-on:9090"},
+            ["http-add-on", "keda"],
+        ),
+        (
+            {"ELPIO_ENGINE": "keda", "ELPIO_KEDA_HTTP_SCALER": "scaler.other.svc.cluster.local:9090"},
+            ["keda", "other"],
+        ),
+        ({"ELPIO_ENGINE": "keda", "ELPIO_KEDA_HTTP_SCALER": "scaler:9090"}, ["keda"]),
+        (
+            {"ELPIO_ENGINE": "keda", "ELPIO_TENANT_ALLOWED_NAMESPACES": " ingress-nginx, ,keda,"},
+            ["ingress-nginx", "keda"],
+        ),
+    ],
+)
+def test_platform_namespaces(monkeypatch, env, expected):
+    for name in ("ELPIO_ENGINE", "ELPIO_KEDA_HTTP_SCALER", "ELPIO_TENANT_ALLOWED_NAMESPACES"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert platform_namespaces() == expected

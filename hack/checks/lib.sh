@@ -179,6 +179,9 @@ diagnose() {
   trap - ERR
   echo "::group::objects"
   kubectl get nodes,elpiotenants -o wide
+  # Why a pod waits for a place, and what the others have reserved.
+  kubectl get events -A --field-selector reason=FailedScheduling | tail -20
+  kubectl describe nodes | grep -A6 '^Allocated resources'
   kubectl get esvc,efn,elpiotasks,pvc,deploy,hpa,pods -n "$NS" -o wide
   for pod in ksvc domainmapping certificate externalsecret scaledobject interceptorroute httpscaledobject pipelinerun; do
     kubectl get "$pod" -n "$NS" -o wide

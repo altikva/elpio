@@ -2380,6 +2380,18 @@ def test_tenant_reconcile_applies_guardrails_and_writes_status(cluster, spec, na
     assert result == {"namespace": namespace, "objects": 4}
 
 
+def test_an_isolated_tenant_lets_the_gateway_of_the_engine_in(cluster, monkeypatch):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    monkeypatch.setenv("ELPIO_KEDA_HTTP_SCALER", "scaler.http-add-on:9090")
+
+    _reconcile_tenant(kopf.Patch(), {})
+
+    (policy,) = [o for o in cluster.applied if o["kind"] == "NetworkPolicy"]
+    itself, others = policy["spec"]["ingress"][0]["from"]
+    assert itself == {"podSelector": {}}
+    assert others["namespaceSelector"]["matchExpressions"][0]["values"] == ["http-add-on", "keda"]
+
+
 @pytest.mark.parametrize(
     "spec, error", [({"rbac": {"role": "root"}}, ValidationError), ({}, RuntimeError)]
 )

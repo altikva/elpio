@@ -1,0 +1,86 @@
+name: k3s-trial
+
+# A published Elpio on k3s, on throwaway nodes with the limits of small machines:
+# a front end and an API over HTTPS, memory and processor at rest, what a node
+# downloads, and one node of three that stops.
+# The trial is hack/checks/k3s.sh, which prints its figures in the log, in the
+# summary of the job and in its notices.
+#
+# On demand only. It never runs on a pull request, needs no secret, and reads
+# the repository and nothing else. The scripts come from the branch the run is
+# started on; the version of Elpio comes from `product_ref`, and its published
+# images are used.
+
+on:
+  workflow_dispatch:
+    inputs:
+      product_ref:
+        description: "Tag of the published version under trial."
+        required: false
+        default: v0.3.0
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k3s-trial-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  trial:
+    name: ${{ matrix.engine }}, ${{ matrix.nodes }} node(s), spread ${{ matrix.spread }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [knative, keda]
+        nodes: ["1", "3"]
+        # yes: two copies or more of what carries the requests, on different nodes.
+        spread: ["no", "yes"]
+        exclude:
+          - { nodes: "1", spread: "yes" }
+    env:
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+      K3D_VERSION: v5.9.0
+      K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
+    steps:
+      - name: Scripts, from the branch of this run
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: checks
+          persist-credentials: false
+      - name: Version under trial
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ inputs.product_ref }}
+          path: product
+          persist-credentials: false
+      - uses: azure/setup-helm@1a275c3b69536ee54be43f2070a358922e12c8d4 # v4
+      - name: k3d, checked against its published checksum
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL --retry 4 -o "$RUNNER_TEMP/bin/k3d" \
+            "https://github.com/k3d-io/k3d/releases/download/$K3D_VERSION/k3d-linux-amd64"
+          echo "$K3D_SHA256  $RUNNER_TEMP/bin/k3d" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/bin/k3d"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Host and tool versions
+        run: |
+          nproc
+          free -m
+          df -h /
+          k3d version
+          kubectl version --client
+          helm version --short
+          docker version --format '{{.Server.Version}}'
+          git -C product rev-parse HEAD
+      - name: Trial
+        env:
+          ENGINE: ${{ matrix.engine }}
+          NODES: ${{ matrix.nodes }}
+          SPREAD: ${{ matrix.spread }}
+        run: |
+          export PRODUCT_DIR="$GITHUB_WORKSPACE/product"
+          bash checks/hack/checks/k3s.sh

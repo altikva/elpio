@@ -5,6 +5,30 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-29
+
+### Upgrading from 0.3.0
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.1`, or `elpio install`
+from the 0.3.1 package. The CRDs do not change.
+
+- After the upgrade, a service of an isolated tenant answers through the gateway, on the Internet if it
+  is exposed. Check that a service that is not for everyone verifies who calls it.
+- `helm rollback` to 0.3.0 brings the previous policy back, and what it blocked.
+
+### Fixed
+- `ElpioTenant` with the KEDA engine: on a cluster that applies network policies, the services of an
+  isolated tenant did not answer through the gateway.
+
+### Changed
+- `ElpioTenant`: the policy of an isolated tenant lets in the namespaces of the engine
+  (`knative-serving` and `kourier-system`, or the one of the KEDA HTTP add-on) and `keda`, so that
+  requests sent through the gateway reach the services of an isolated tenant. The pods of two tenants
+  still cannot call each other. The policy of an existing tenant changes when the operator starts.
+
+### Added
+- `tenants.allowedNamespaces` in the Helm chart, or `ELPIO_TENANT_ALLOWED_NAMESPACES`: other namespaces
+  that isolated tenants let in, such as the one of another gateway. Empty by default.
+
 ## [0.3.0] - 2026-12-28
 
 ### Upgrading from 0.2.0
@@ -357,7 +381,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/altikva/elpio/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/altikva/elpio/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/altikva/elpio/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/altikva/elpio/releases/tag/v0.1.0
