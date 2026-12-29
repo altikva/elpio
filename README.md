@@ -214,6 +214,10 @@ others may work and have not been tried.
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |
 
+An engine or an add-on can be installed while the operator runs, with no restart. The operator remembers
+for ten seconds that a kind is absent, so it can take that long to see the new one. A service that was
+refused because of it is tried again every minute.
+
 ## Changes made by hand
 
 The spec decides. A field that Elpio writes and that someone changes on the `Deployment`, the
