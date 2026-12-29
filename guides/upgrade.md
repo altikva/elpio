@@ -22,6 +22,10 @@ kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=keda
 
 From 0.3.6 the command keeps the engine that is in place, and says which one it is.
 
+`elpio install` does not touch the admission webhook. If you installed it from `deploy/webhook/webhook.yaml`,
+that file has an empty list of allowed registries, which lets every image in: write your own list in the new
+file **before** you apply it.
+
 ## With Helm
 
 Helm does not upgrade the CRDs: apply them first. From a clone at the tag of the new version:
