@@ -7,13 +7,14 @@
 # Description: Unit tests for the choice of a revision and the rollback command.
 
 import json
+import shlex
 
 import pytest
 from click.testing import CliRunner
 
 from elpio.cli import main
 from elpio.models.service import ElpioServiceSpec
-from elpio.rollback import CannotRollBack, choose, moved, pin
+from elpio.rollback import CannotRollBack, choose, moved, pin, replaced
 
 
 def _revision(number, ready=True):
@@ -32,8 +33,17 @@ def _revision(number, ready=True):
     }
 
 
-def _service(*traffic, created="api-00010"):
-    return {"status": {"traffic": list(traffic), "latestCreatedRevisionName": created}}
+def _service(*traffic, created="api-00010", asked=None, generation=2):
+    """A Knative Service that serves ``traffic``, as ``asked`` unless said otherwise."""
+    return {
+        "metadata": {"generation": generation},
+        "spec": {"traffic": list(traffic) if asked is None else asked},
+        "status": {
+            "observedGeneration": 2,
+            "traffic": list(traffic),
+            "latestCreatedRevisionName": created,
+        },
+    }
 
 
 def _to(number, percent=100, **more):
@@ -89,6 +99,24 @@ def test_moved():
     assert not moved(_service(), "api-00009")
     assert moved(_service(_to(10, latestRevision=True)), None)
     assert not moved(_service(_to(9)), None)
+    # Knative follows the latest when nothing is asked.
+    assert moved(_service(_to(10, latestRevision=True), asked=[]), None)
+
+
+def test_moved_waits_until_the_setting_is_read():
+    # Revision 10 serves already, as the latest: it is not pinned yet.
+    latest = _to(10, latestRevision=True)
+    assert not moved(_service(latest, asked=[]), "api-00010")
+    assert not moved(_service(latest, asked=[{"latestRevision": True, "percent": 100}]), "api-00010")
+    assert not moved(_service(latest, asked=[_to(10)], generation=3), "api-00010")
+    assert moved(_service(_to(10), asked=[_to(10)]), "api-00010")
+
+
+def test_replaced_is_for_a_split_only():
+    split = [_to(9, 90), {"latestRevision": True, "percent": 10}]
+    assert replaced(split) == split
+    for traffic in (None, [_to(9)], [_to(9), _to(10, 0, tag="next")]):
+        assert replaced(traffic) is None
 
 
 @pytest.fixture
@@ -99,6 +127,7 @@ def cluster(monkeypatch):
         engine = "knative"
         follows = True
         traffic = [_to(10, latestRevision=True)]
+        asked = None  # what the ElpioService sets
         patches = []
 
         def run(self, argv, **_):
@@ -109,7 +138,7 @@ def cluster(monkeypatch):
                 if self.follows:
                     self.traffic = wanted or [_to(10, latestRevision=True)]
             elif argv[2] == "elpioservice.elpio.io":
-                out = {"spec": {}, "status": {"engine": self.engine} if self.engine else {}}
+                out = {"spec": {"traffic": self.asked}, "status": {"engine": self.engine} if self.engine else {}}
             elif argv[2] == "revisions.serving.knative.dev":
                 out = {"items": REVISIONS}
             else:
@@ -159,3 +188,20 @@ def test_command_refuses_two_targets(cluster):
     res = CliRunner().invoke(main, ["rollback", "api", "--to", "api-00007", "--to-latest"])
     assert res.exit_code == 2
     assert cluster.patches == []
+
+
+@pytest.mark.parametrize("option", [[], ["--to-latest"]])
+def test_command_shows_how_to_put_a_split_back(cluster, option):
+    cluster.asked = [_to(9, 90), {"latestRevision": True, "percent": 10, "tag": "next"}]
+    cluster.traffic = [_to(9, 90), _to(10, 10, latestRevision=True, tag="next")]
+    res = CliRunner().invoke(main, ["rollback", "api", "-n", "demo", *option])
+    assert res.exit_code == 0, res.output
+    (line,) = [x for x in res.stdout.splitlines() if x.startswith("kubectl patch")]
+    argv = shlex.split(line)
+    assert argv[2:6] == ["elpioservice", "api", "-n", "demo"]
+    assert json.loads(argv[argv.index("-p") + 1]) == {"spec": {"traffic": cluster.asked}}
+
+
+def test_command_says_nothing_of_a_split_without_one(cluster):
+    res = CliRunner().invoke(main, ["rollback", "api"])
+    assert "split" not in res.stdout

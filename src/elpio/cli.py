@@ -199,11 +199,18 @@ def rollback(
             message = f"cannot roll back {name}: {exc}. Nothing was changed."
             raise click.ClickException(message) from exc
 
-    traffic = revisions_of.pin(service["spec"].get("traffic"), target)
+    before = service["spec"].get("traffic")
+    traffic = revisions_of.pin(before, target)
     _kubectl(
         "patch", "elpioservice.elpio.io", name, "-n", namespace, "--type", "merge",
         "-p", json.dumps({"spec": {"traffic": traffic}}), capture=True,
     )  # fmt: skip
+    if split := revisions_of.replaced(before):
+        click.echo("This replaces the traffic split of the service. To put it back:")
+        click.echo(
+            f"kubectl patch elpioservice {name} -n {namespace} --type merge "
+            f"-p '{json.dumps({'spec': {'traffic': split}})}'"
+        )
     where = target or "the latest revision"
     deadline = time.monotonic() + timeout
     while not revisions_of.moved(_get(*child), target):

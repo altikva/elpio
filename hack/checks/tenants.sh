@@ -5,7 +5,7 @@
 # __copyright__ = "Copyright 2026 ALTIKVA."
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# Description: Two isolated tenants on the published 0.3.0, and a service outside
+# Description: Two isolated tenants on the published 0.3.1, and a service outside
 #              of them, upgraded to the code under test: the services of a tenant
 #              answer through the gateway, its task reads its own queue, and the
 #              pods of the two tenants still cannot call each other.
@@ -15,7 +15,7 @@
 # Needs a kind whose network applies the network policies: the script checks it first.
 set -euo pipefail
 
-OLD=0.3.0
+OLD=0.3.1
 ENGINE="${ENGINE:-knative}"
 
 # Between two releases the code still has the version of the last one, and the upgrade would
