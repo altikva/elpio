@@ -294,7 +294,8 @@ pip install elpio                  # the elpio CLI
 
 # point kubectl at any cluster (kind, minikube, GKE, EKS, ...) that has a
 # serving engine installed — Knative Serving (default) or KEDA.
-elpio install                      # applies the CRDs + operator
+elpio install                      # applies the CRDs + operator, for Knative the first time
+                                   # with KEDA: elpio install --engine keda
 elpio deploy -f hello.yaml         # the ElpioService shown above
 elpio services                     # list ElpioServices
 elpio status hello                 # readiness, its reason, URL
