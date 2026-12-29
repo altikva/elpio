@@ -175,9 +175,8 @@ class KnativeEngine(ServingEngine):
                 o["metadata"]["ownerReferences"] = [owner]
         return objects
 
-    def url_for(self, name: str, namespace: str) -> str:
-        # The authoritative URL comes from the KnativeService status; this is a
-        # cluster-local fallback for status before the route is provisioned.
+    def url_for(self, name: str, namespace: str, spec: ElpioServiceSpec) -> Optional[str]:
+        # For the pods of the cluster. It wakes the service up too.
         return f"http://{name}.{namespace}.svc.cluster.local"
 
     def entrances(self) -> Tuple[str, ...]:

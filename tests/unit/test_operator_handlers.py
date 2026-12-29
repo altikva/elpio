@@ -160,7 +160,7 @@ class FakeEngine:
             }
         ]
 
-    def url_for(self, name, namespace):
+    def url_for(self, name, namespace, spec):
         return f"http://{name}.{namespace}.test"
 
     def domain_refs(self, spec):
@@ -387,7 +387,7 @@ def test_service_settle_is_silent_when_readiness_is_unchanged(monkeypatch, clust
     _use_engine(monkeypatch, FakeEngine())
     patch = kopf.Patch()
 
-    _settle_service(patch, {"ready": False})
+    _settle_service(patch, {"ready": False, "url": "http://hello.demo.test"})
 
     assert not patch.status
     assert not events
@@ -397,6 +397,7 @@ HOST = "api.example.com"
 MAPPING = ("serving.knative.dev/v1beta1", "DomainMapping", HOST)
 CERTIFICATE = ("cert-manager.io/v1", "Certificate", HOST)
 DOMAIN_SPEC = {**SERVICE_SPEC, "ingress": {"host": HOST, "tls": True}}
+INSIDE = "http://hello.demo.svc.cluster.local"
 
 
 def _ready(status, reason="", message=""):
@@ -642,7 +643,7 @@ def test_keda_service_settle_tells_once_that_the_domain_is_not_in_https(monkeypa
     assert "ready" not in first.status
     assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
 
-    status = {"ready": False, "conditions": first.status["conditions"]}
+    status = {"ready": False, "url": first.status["url"], "conditions": first.status["conditions"]}
     second = kopf.Patch()
     _settle_service(second, status, spec=DOMAIN_SPEC)
     assert not second.status
@@ -652,6 +653,63 @@ def test_keda_service_settle_tells_once_that_the_domain_is_not_in_https(monkeypa
     _settle_service(third, status, spec={**SERVICE_SPEC, "ingress": {"host": HOST}})
     assert set(_conditions(third)) == {"Ready"}
     assert len(events) == 1
+
+
+def test_keda_service_that_runs_stays_ready_when_its_domain_is_not_in_https(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    monkeypatch.setattr(handlers, "_serves", lambda child: True)
+    ready = {"type": "Ready", "status": "True", "reason": "Reconciled", "lastTransitionTime": EARLIER}
+    monkeypatch.setattr(handlers, "start_condition", lambda *_: {k: ready[k] for k in ("type", "status", "reason")})
+    patch = kopf.Patch()
+
+    _settle_service(patch, {"ready": True, "conditions": [ready]}, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)
+    assert shown["DomainReady"]["reason"] == "TlsNotSupported"
+    assert (shown["Ready"]["status"], shown["Ready"]["lastTransitionTime"]) == ("True", EARLIER)
+    assert "ready" not in patch.status
+    assert [e["reason"] for e in events] == ["DomainNotReady"]
+
+
+@pytest.mark.parametrize(
+    "engine_name, ingress, mapping, certificate, metric, url",
+    [
+        ("knative", {}, None, None, "concurrency", INSIDE),
+        ("knative", {"host": HOST}, "True", None, "concurrency", f"http://{HOST}"),
+        ("knative", {"host": HOST}, "False", None, "concurrency", INSIDE),
+        ("knative", {"host": HOST, "tls": True}, "True", "True", "concurrency", f"https://{HOST}"),
+        # Never in HTTPS before the certificate is there.
+        ("knative", {"host": HOST, "tls": True}, "True", "False", "concurrency", INSIDE),
+        # Only the interceptor wakes the service up, and no URL alone can name it to the interceptor.
+        ("keda", {}, None, None, "concurrency", None),
+        ("keda", {}, None, None, "rps", None),
+        ("keda", {"host": HOST}, None, None, "concurrency", f"http://{HOST}"),
+        ("keda", {"host": HOST, "tls": True}, None, None, "concurrency", f"http://{HOST}"),
+        # On cpu the service does not sleep, and the interceptor has no route to it.
+        ("keda", {"host": HOST}, None, None, "cpu", f"{INSIDE}:8080"),
+    ],
+)
+def test_service_shows_an_address_that_answers(
+    monkeypatch, cluster, events, engine_name, ingress, mapping, certificate, metric, url
+):
+    monkeypatch.setenv("ELPIO_ENGINE", engine_name)
+    if mapping:
+        cluster.seed(*MAPPING, _ready(mapping))
+    if certificate:
+        cluster.seed(*CERTIFICATE, _ready(certificate))
+    spec = {**SERVICE_SPEC, "ingress": ingress, "scaling": {"metric": metric}}
+    patch = kopf.Patch()
+    _reconcile_service(patch, spec=spec)
+    assert patch.status["url"] == url
+
+    # The timer corrects what an earlier version wrote, with nothing else to say.
+    status = {**patch.status, "url": "http://wrong.example.com"}
+    later = kopf.Patch()
+    _settle_service(later, status, spec=spec)
+    assert later.status == {"url": url}
+    again = kopf.Patch()
+    _settle_service(again, {**status, "url": url}, spec=spec)
+    assert not again.status
 
 
 def _settled_domain(monkeypatch, cluster, status=None):
@@ -670,7 +728,9 @@ def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, clust
     assert _conditions(first)["DomainReady"]["reason"] == "DomainAlreadyClaimed"
     assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
 
-    status = {"ready": True, "conditions": first.status["conditions"]}
+    # Its domain does not answer: the address inside the cluster does.
+    assert first.status["url"] == INSIDE
+    status = {"ready": True, "url": INSIDE, "conditions": first.status["conditions"]}
     assert not _settled_domain(monkeypatch, cluster, status).status
     assert len(events) == 1
 
@@ -682,8 +742,9 @@ def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, clust
     assert len(events) == 1
 
     cluster.seed(*MAPPING, _ready("True"))
-    status = {"ready": True, "conditions": second.status["conditions"]}
+    status = {"ready": True, "url": INSIDE, "conditions": second.status["conditions"]}
     last = _settled_domain(monkeypatch, cluster, status)
+    assert last.status["url"] == f"https://{HOST}"
     assert _conditions(last)["DomainReady"]["status"] == "True"
     assert _conditions(last)["Ready"]["status"] == "True"
     assert [(e["type"], e["reason"]) for e in events[1:]] == [("Normal", "DomainReady")]

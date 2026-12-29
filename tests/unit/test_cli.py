@@ -165,6 +165,17 @@ def test_install_changes_nothing_when_the_engine_cannot_be_read(monkeypatch):
     assert cluster.targets == []
 
 
+@pytest.mark.parametrize("args", [[], ["--engine", "keda"]])
+def test_install_changes_nothing_when_the_engine_is_a_reference(monkeypatch, args):
+    cluster = _Cluster(monkeypatch, engine="keda")
+    entry = {"name": "ELPIO_ENGINE", "valueFrom": {"configMapKeyRef": {"name": "elpio", "key": "engine"}}}
+    monkeypatch.setattr("elpio.cli._operator_env", lambda deployment: [entry])
+    res = CliRunner().invoke(main, ["install", *args])
+    assert res.exit_code == 1
+    assert "kubectl set env deployment/elpio-operator" in res.output
+    assert cluster.targets == []
+
+
 def test_the_package_ships_what_install_applies():
     root = Path(__file__).resolve().parents[2]
     build = (root / "pyproject.toml").read_text()
@@ -211,6 +222,22 @@ def test_status_gets_the_service_with_readiness_columns(monkeypatch):
         assert col in out_flag
     assert BANNER_MARK in res.stderr  # banner still on stderr
     assert res.stdout == ""  # stdout stays clean (kubectl owns it)
+
+
+@pytest.mark.parametrize(
+    "found, told",
+    [
+        ("knative http://hello.demo.svc.cluster.local", "answers inside the cluster only"),
+        ("keda ", 'curl -H "Host: hello.demo" http://'),
+        ("knative https://api.example.com", None),
+        ("", None),
+    ],
+)
+def test_status_says_from_where_the_url_answers(monkeypatch, found, told):
+    _record_kubectl(monkeypatch, stdout=found)
+    res = CliRunner().invoke(main, ["status", "hello", "-n", "demo"])
+    assert res.exit_code == 0
+    assert told in res.stderr if told else "elpio: " not in res.stderr
 
 
 def test_status_defaults_namespace_to_default(monkeypatch):

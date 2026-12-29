@@ -182,6 +182,15 @@ def _domain_condition(
     )
 
 
+def _url(
+    engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, domain: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    """The domain once it is served, in HTTPS only if it has its certificate, else the address of the engine."""
+    if domain and domain["status"] == "True":
+        return f"{'https' if spec.ingress.tls else 'http'}://{spec.ingress.host}"
+    return engine.url_for(name, namespace, spec)
+
+
 def _ready_state(
     engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, shown: Optional[Dict[str, Any]]
 ) -> Dict[str, Any]:
@@ -282,7 +291,7 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         domain = _domain_condition(engine, parsed, namespace)
 
         patch.status["engine"] = engine.name
-        patch.status["url"] = engine.url_for(name, namespace)
+        patch.status["url"] = _url(engine, parsed, name, namespace, domain)
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
         patch.status["conditions"] = _merged(status, state, domain)
@@ -327,6 +336,10 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
 
     domain = _domain_condition(engine, parsed, namespace)
     shown = _shown(status, "DomainReady")
+
+    url = _url(engine, parsed, name, namespace, domain)
+    if url != status.get("url"):
+        patch.status["url"] = url
 
     turned = ready != status.get("ready")
     started = engine.name == "keda" and state["reason"] != (before or {}).get("reason")
