@@ -20,7 +20,7 @@ vault() { kubectl exec -n vault deploy/vault -- env VAULT_ADDR=http://127.0.0.1:
 https() { ask "$@" --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.local:443" "https://$HOST/"; }
 says() { https --cacert /tmp/ca.crt | grep -q "Hello $1!"; }
 secret_is() { [ "$(field secret/greeting '{.data.word}' | base64 -d)" = "$1" ]; }
-no_pod() { [ -z "$(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name)" ]; }
+no_pod() { local pods; pods=$(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name) && [ -z "$pods" ]; }
 copies() { kubectl get deploy -n "$NS" -l serving.knative.dev/service=hello -o jsonpath='{.items[*].spec.replicas}'; }
 asleep() { [ "$(copies)" = 0 ]; }
 gone() { [ -z "$(kubectl get "$1" -n "$NS" --ignore-not-found -o name)" ]; }
@@ -275,7 +275,11 @@ moves_to() { # <new host> <old host>
   until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
   until_ok 60 "the service says that $1 is served" is esvc/hello "$domain.status}" True
 }
+# A route that was just made, and no pod left at all: the first request has to wake the
+# service through this route. Only a pod can give the answer.
+until_ok 240 "no pod is left before the domain changes" no_pod
 moves_to "other.$HOST" "$HOST"
+note "a route just made wakes a service that has no pod left"
 moves_to "$HOST" "other.$HOST"
 note "a domain that the service leaves is removed, with its certificate"
 
