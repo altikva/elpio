@@ -229,6 +229,7 @@ def test_status_gets_the_service_with_readiness_columns(monkeypatch):
     [
         ("knative http://hello.demo.svc.cluster.local", "answers inside the cluster only"),
         ("keda ", 'curl -H "Host: hello.demo" http://'),
+        ("keda ", "the default namespace of the add-on"),
         ("knative https://api.example.com", None),
         ("", None),
     ],

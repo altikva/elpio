@@ -212,7 +212,8 @@ def status(name: str, namespace: str) -> None:
     elif engine == "keda" and not url:
         click.echo(
             "elpio: no URL alone reaches this service. Inside the cluster, ask the HTTP add-on: "
-            f'curl -H "Host: {name}.{namespace}" http://keda-add-ons-http-interceptor-proxy.keda:8080/',
+            f'curl -H "Host: {name}.{namespace}" http://keda-add-ons-http-interceptor-proxy.keda:8080/\n'
+            'elpio: "keda", before the port, is the default namespace of the add-on. Put yours if it is another one',
             err=True,
         )
 
