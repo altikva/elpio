@@ -466,7 +466,7 @@ src/elpio/
   tenant.py    ElpioTenant rendering (namespace, RBAC, quotas, NetworkPolicy)
   cli.py       the `elpio` command
 deploy/        CRDs + operator manifests (+ Helm chart, optional Spero)
-docs/          architecture & guides
+guides/        from an empty cluster to the first answer; uninstalling
 ```
 
 ## License
