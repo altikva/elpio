@@ -9,7 +9,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ### Upgrading from 0.3.0
 Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.1`, or `elpio install`
-from the 0.3.1 package. The CRDs do not change.
+from the 0.3.1 package. The CRDs do not change. The dispatchers of the tasks that name no image restart
+on 0.3.1.
 
 - After the upgrade, a service of an isolated tenant answers through the gateway, on the Internet if it
   is exposed. Check that a service that is not for everyone verifies who calls it.
