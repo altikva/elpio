@@ -5,6 +5,12 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+- `ElpioService`: `DomainReady` names the `ClusterIssuer` that is missing (`IssuerNotFound`) or not ready
+  (`IssuerNotReady`), and shows why a request of a certificate was refused. It used to say only that the
+  certificate was being issued. The role of the operator gets the right to read the `ClusterIssuers`,
+  one by its name: with a role of your own, add it, or the state stays as before.
+
 ## [0.3.4] - 2026-12-29
 
 ### Upgrading from 0.3.3

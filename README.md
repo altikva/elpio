@@ -109,12 +109,17 @@ public authority limits how many certificates it issues: with many domains, read
 
 **With an issuer that does not exist or is not ready, nothing breaks at once**: the domain keeps its
 previous certificate, and fails when that one expires. After a change, check that `DomainReady` is
-`True` on each service. When it is not, the cause is in the request of the certificate:
+`True` on each service. When it is not, its reason and its message say why:
 
-```bash
-kubectl get certificates -A
-kubectl describe certificaterequests -n <namespace>
-```
+| Reason | What to do |
+|--------|------------|
+| `IssuerNotFound` | create the `ClusterIssuer`, or name another one |
+| `IssuerNotReady` | read the message, which is the one of the `ClusterIssuer` |
+| another one | read the message, then `kubectl describe certificaterequests -n <namespace>` |
+
+The domain comes back by itself once the issuer is ready. `DomainReady` stays `True` while the current
+certificate is the right one: an issuer that is deleted later shows only when a certificate has to be
+issued again.
 
 ### Changing the domain of a service
 
