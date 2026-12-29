@@ -11,6 +11,11 @@ All notable changes to Elpio are documented here. Format loosely follows
   that no longer has it. Each service made the operator read the list of the API again. With 100 services and
   a simulated API server, this took up to 12 times longer. A kind that is absent is now remembered for ten
   seconds: one that is installed is seen after that time.
+- `helm rollback` with Helm 4 from 0.3.3, 0.3.4 or 0.3.5 to an earlier version was refused, with
+  `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
+  and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
+  a service can be refused for a few seconds: try again. To go back from one of these three versions without
+  upgrading, first run `kubectl delete mutatingwebhookconfiguration elpio-service-defaults`.
 
 ## [0.3.5] - 2026-12-29
 

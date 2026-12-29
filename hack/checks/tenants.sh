@@ -116,8 +116,8 @@ reserved() { [ "$(tenant later '{.status.conditions[?(@.type=="Ready")].reason}'
 new_tenant_is_refused() {
   until_ok 120 "the webhook refuses a new tenant" refused
   # Without the webhook, the operator refuses it.
-  kubectl get mutatingwebhookconfiguration elpio-service-defaults -o yaml >"$WORK/webhook.yaml"
-  kubectl delete mutatingwebhookconfiguration elpio-service-defaults
+  kubectl get mutatingwebhookconfiguration elpio-tenants -o yaml >"$WORK/webhook.yaml"
+  kubectl delete mutatingwebhookconfiguration elpio-tenants
   new_tenant
   until_ok 60 "the operator refuses it too" reserved
   tenant later '{.status.conditions[?(@.type=="Ready")].message}{"\n"}'
