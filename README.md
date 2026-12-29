@@ -174,6 +174,25 @@ To go back:
 
 The service keeps the same `ScaledObject` during the change: only what it measures is replaced.
 
+### Copies on different nodes
+
+To keep a service answering when a node is lost, set `scaling.minScale` to 2 or more. Elpio adds no
+placement rule of its own, since a preference for different nodes is already there:
+
+- **Knative engine:** from Knative 1.15.0, each revision prefers nodes that do not run it yet. This is
+  the default of `default-affinity-type` in the ConfigMap `config-deployment` of `knative-serving`. An
+  administrator can turn it off, and an older Knative does not have it.
+- **Both engines:** the default scheduler of Kubernetes prefers to spread the pods of a Deployment over
+  the nodes and the zones.
+
+It is a preference, not a guarantee: two copies can share a node, for example when the other nodes are
+full. Pods that run are not moved when a node comes back. To see where the copies are:
+
+```bash
+kubectl get pods -o wide -l serving.knative.dev/service=hello   # Knative engine
+kubectl get pods -o wide -l elpio.io/service=hello              # KEDA engine
+```
+
 ### HTTP add-on in another namespace (KEDA engine)
 
 KEDA asks the HTTP add-on for the load of a service at the address that the add-on's chart gives it in
