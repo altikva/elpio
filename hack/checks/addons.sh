@@ -22,6 +22,33 @@ secret_is() { [ "$(field secret/greeting '{.data.word}' | base64 -d)" = "$1" ]; 
 no_pod() { [ -z "$(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name)" ]; }
 gone() { [ -z "$(kubectl get "$1" -n "$NS" --ignore-not-found -o name)" ]; }
 
+# until_https <what> <value> [curl options]: wait for the value behind the certificate of
+# $HOST. It tells how long that took since $start, and what a visitor got before.
+until_https() {
+  local what=$1 value=$2 answer seen=""
+  shift 2
+  until answer=$(https "$@" --cacert /tmp/ca.crt -w ' HTTP %{http_code}' 2>&1) && [[ $answer == *"Hello $value!"* ]]; do
+    answer=$(grep -vE "^(command terminated|::error::)" <<<"$answer" | tr '\n' ' ' | cut -c1-200) || true
+    [[ $seen == *"[$answer]"* ]] || { seen+=" [$answer]"; echo "after $((SECONDS - start))s: $answer"; }
+    [ $((SECONDS - start)) -lt 120 ] || fail "$what: not within 120s, answers:$seen"
+    sleep 1
+  done
+  note "$what: $((SECONDS - start))s; answers before:${seen:- none}"
+}
+# Called by the report of a failure, last: these requests may wake the service. Each one
+# leaves out a part of the path, so that the part that does not answer has a name.
+diagnose_more() {
+  echo "::group::requests, one part of the path less each time"
+  echo "--- the domain, over HTTPS"
+  https -m 20 --cacert /tmp/ca.crt -v 2>&1 | tail -40
+  echo "--- the name of the service, through the internal gateway"
+  ask -m 20 -v "http://hello.$NS.svc.cluster.local/" 2>&1 | tail -20
+  echo "--- the revision, without the gateway"
+  ask -m 20 -v "http://$(field ksvc/hello '{.status.latestReadyRevisionName}').$NS.svc.cluster.local/" 2>&1 | tail -20
+  kubectl get pods -n "$NS" -o wide
+  echo "::endgroup::"
+}
+
 step "Cluster, Knative, cert-manager $CERT_MANAGER_VERSION, External Secrets Operator $ESO_VERSION"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
 install_serving
@@ -148,7 +175,8 @@ until_ok 60 "the service says that its domain is served" is esvc/hello "$domain.
 step "HTTPS, checked against the authority"
 field secret/local-ca '{.data.tls\.crt}' cert-manager | base64 -d \
   | kubectl exec -i -n "$NS" client -- sh -c 'cat >/tmp/ca.crt'
-until_ok 120 "HTTPS answers with the value of the vault" says first
+start=$SECONDS
+until_https "HTTPS answers with the value of the vault" first
 if https >/dev/null 2>&1; then fail "the certificate is accepted without the authority: the check proves nothing"; fi
 https --cacert /tmp/ca.crt -v 2>&1 | grep -iE "subject:|issuer:|SSL connection|Hello" || true
 
@@ -194,25 +222,13 @@ until_ok 240 "the old pod is gone" no_pod
 until_ok 120 "the next pod reads the new value" says second
 
 step "The service changes its domain, then takes the first one back"
-# until_https <what>: wait for the value behind the certificate of $HOST. It tells how long
-# that took since $start, and what a visitor got before.
-until_https() {
-  local answer seen=""
-  until answer=$(https -m 5 --cacert /tmp/ca.crt 2>&1) && [[ $answer == *"Hello second!"* ]]; do
-    answer=$(grep -v "^command terminated" <<<"$answer" | head -1 | cut -c1-160)
-    [[ $seen == *"[$answer]"* ]] || { seen+=" [$answer]"; echo "after $((SECONDS - start))s: $answer"; }
-    [ $((SECONDS - start)) -lt 120 ] || fail "$1: not within 120s, answers:$seen"
-    sleep 1
-  done
-  note "$1: $((SECONDS - start))s after the change; answers before:${seen:- none}"
-}
 moves_to() { # <new host> <old host>
   local HOST=$1 start=$SECONDS
   kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"ingress\":{\"host\":\"$1\"}}}"
   # Not "kubectl wait --for=create": with two objects that are both missing, it fails at once.
   until_ok 60 "the mapping of $1 is asked for" kubectl get "domainmapping/$1" -n "$NS"
   until_ok 60 "the certificate of $1 is asked for" kubectl get "certificate/$1" -n "$NS"
-  until_https "HTTPS answers at $1 with its own certificate"
+  until_https "HTTPS answers at $1 with its own certificate" second -m 5
   until_ok 60 "the mapping of $2 is removed" gone "domainmapping/$2"
   until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
   until_ok 60 "the service says that $1 is served" is esvc/hello "$domain.status}" True
