@@ -264,22 +264,22 @@ until_ok 240 "the old pod is gone" no_pod
 until_ok 120 "the next pod reads the new value" says second
 
 step "The service changes its domain, then takes the first one back"
+# No pod is left at all before each change: the first request has to wake the service through
+# a route that was just made. Only a pod can give the answer.
 moves_to() { # <new host> <old host>
-  local HOST=$1 start=$SECONDS
+  local HOST=$1 start
+  until_ok 240 "no pod is left before the domain changes to $1" no_pod
+  start=$SECONDS
   kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"ingress\":{\"host\":\"$1\"}}}"
   # Not "kubectl wait --for=create": with two objects that are both missing, it fails at once.
   until_ok 60 "the mapping of $1 is asked for" kubectl get "domainmapping/$1" -n "$NS"
   until_ok 60 "the certificate of $1 is asked for" kubectl get "certificate/$1" -n "$NS"
-  until_https "HTTPS answers at $1 with its own certificate" second -m 5
+  until_https "HTTPS answers at $1 with its own certificate, from no pod at all" second -m 5
   until_ok 60 "the mapping of $2 is removed" gone "domainmapping/$2"
   until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
   until_ok 60 "the service says that $1 is served" is esvc/hello "$domain.status}" True
 }
-# A route that was just made, and no pod left at all: the first request has to wake the
-# service through this route. Only a pod can give the answer.
-until_ok 240 "no pod is left before the domain changes" no_pod
 moves_to "other.$HOST" "$HOST"
-note "a route just made wakes a service that has no pod left"
 moves_to "$HOST" "other.$HOST"
 note "a domain that the service leaves is removed, with its certificate"
 
