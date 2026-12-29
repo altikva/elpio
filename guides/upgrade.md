@@ -61,5 +61,53 @@ at once, and check with the last command that the configuration is back. Tested 
 
 ## Changing the engine
 
-`elpio install --engine keda`, or `--engine knative`, changes the engine of the operator, for all the
-services. The engine has to be installed in the cluster first.
+**The services do not answer during the change.** The engine is the same for all the services, and a service
+does not move from one to the other by itself: remove the services, change the engine, deploy them again. The
+new engine has to be installed in the cluster first, and you need the file of each service.
+
+```bash
+kubectl delete elpioservices --all -A --cascade=foreground
+elpio install --engine knative     # or --engine keda
+kubectl -n elpio-system rollout status deployment/elpio-operator --timeout=180s
+elpio deploy -f hello.yaml
+kubectl wait --for=condition=Ready elpioservice/hello -n default --timeout=240s
+elpio status hello
+```
+
+`elpio install` says `engine changed from keda to knative`, and `elpio status` shows the new engine in the
+column `ENGINE`. With a version before 0.3.6, or with Helm, the second command is another one:
+
+- before 0.3.6: `kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=knative`
+- with Helm: `helm upgrade elpio deploy/helm/elpio -n elpio-system --reuse-values --set engine=knative --wait`
+  (this one was not part of the trials below)
+
+The requests also go to another entrance: the one of [the new engine](getting-started.md#4-send-the-first-request).
+If a domain points to the former one, change its DNS record or your ingress.
+
+Time without an answer, from the deletion to the first `200`, measured once in each direction. It was one
+service with a small image already on the node, and a script that did not wait between the commands:
+
+| From | To | No answer for |
+|---|---|---|
+| KEDA | Knative | 22 seconds |
+| Knative | KEDA | 54 seconds |
+
+Count more with more services, larger images, or commands typed by hand.
+
+### The engine was changed while services ran
+
+They go on answering through the former engine, but are no longer ready, and their changes are not applied:
+
+- from KEDA to Knative, `Ready` stays `False` with the reason `Progressing`;
+- from Knative to KEDA, it is `False` with the reason `NameTaken`.
+
+Either end the change: remove each of these services with `--cascade=foreground`, then deploy it again (tried from
+Knative to KEDA). Or put the former engine back. From Knative back to KEDA, the services are ready again, but each one leaves an object of
+Knative with its name, which does not serve. Remove it:
+
+```bash
+kubectl get ksvc -A -l app.kubernetes.io/managed-by=elpio
+kubectl delete ksvc hello -n default
+```
+
+The service goes on answering through KEDA. This was tried once, with one service.
