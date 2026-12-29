@@ -84,8 +84,9 @@ column `ENGINE`. With a version before 0.3.6, or with Helm, the second command i
 The requests also go to another entrance: the one of [the new engine](getting-started.md#4-send-the-first-request).
 If a domain points to the former one, change its DNS record or your ingress.
 
-Time without an answer, from the deletion to the first `200`, measured once in each direction. It was one
-service with a small image already on the node, and a script that did not wait between the commands:
+Time without an answer, from the deletion to the first `200`, measured once in each direction with Elpio 0.3.5,
+where `kubectl set env` changed the engine. It was one service with a small image already on the node, and a
+script that did not wait between the commands:
 
 | From | To | No answer for |
 |---|---|---|
