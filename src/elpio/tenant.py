@@ -38,7 +38,8 @@ def reserved_message(namespace: str) -> str:
     """Why a tenant cannot take one of ``platform_namespaces``."""
     return (
         f"the namespace {namespace} has a part in the platform, and every isolated tenant lets it "
-        "in: a tenant cannot take it. Use another name, or another spec.namespace"
+        "in: a tenant cannot take it. Use another name or another spec.namespace, or remove it from "
+        "tenants.allowedNamespaces if it is there and does not have to reach the other tenants"
     )
 
 
