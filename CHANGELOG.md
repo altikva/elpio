@@ -5,6 +5,13 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- A restart of the operator with many services no longer slows down when the cluster lacks a kind that the
+  operator looks for: a `Certificate` without cert-manager, or an `HTTPScaledObject` with a KEDA HTTP add-on
+  that no longer has it. Each service made the operator read the list of the API again. With 100 services and
+  a simulated API server, this took up to 12 times longer. A kind that is absent is now remembered for ten
+  seconds: one that is installed is seen after that time.
+
 ## [0.3.5] - 2026-12-29
 
 ### Upgrading from 0.3.4

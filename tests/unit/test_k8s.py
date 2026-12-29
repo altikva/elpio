@@ -320,6 +320,75 @@ def _real_client(monkeypatch, answers):
     return dynamic.DynamicClient(kclient.ApiClient(config), **cache), sent
 
 
+class _Cluster:
+    """The real client, with a count of what it reads to know the kinds, and a clock."""
+
+    def __init__(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+        base, _ = _real_client(monkeypatch, (200, CONFIG_MAP))
+        answer = urllib3.PoolManager.request
+        self.reads, self.now, self.widgets, self.down = 0, 1000.0, False, False
+
+        def request(pool, method, url, **kwargs):
+            self.reads += 1
+            if self.down:
+                raise ConnectionError("no answer")
+            reply = answer(pool, method, url, **kwargs)
+            if self.widgets and urlsplit(url).path == "/api/v1":
+                known = json.loads(reply.data)
+                widget = {"name": "widgets", "kind": "Widget", "namespaced": True, "verbs": ["get"]}
+                known["resources"].append(widget)
+                return urllib3.HTTPResponse(body=json.dumps(known).encode(), status=200)
+            return reply
+
+        monkeypatch.setattr(urllib3.PoolManager, "request", request)
+        monkeypatch.setattr(k8s, "time", SimpleNamespace(monotonic=lambda: self.now))
+        self.dyn = k8s._dynamic(base.client)
+
+    def has(self, kind):
+        try:
+            return self.dyn.resources.get(api_version="v1", kind=kind).kind == kind
+        except ResourceNotFoundError:
+            return False
+
+
+def test_an_absent_kind_is_not_looked_for_again_at_once(monkeypatch, tmp_path):
+    cluster = _Cluster(monkeypatch, tmp_path)
+    assert not cluster.has("Widget")
+    before = cluster.reads
+    assert not any(cluster.has("Widget") for _ in range(100))
+    assert cluster.has("ConfigMap")
+    assert cluster.reads == before
+
+
+def test_a_kind_installed_later_is_seen(monkeypatch, tmp_path):
+    cluster = _Cluster(monkeypatch, tmp_path)
+    assert not cluster.has("Widget")
+    cluster.widgets = True
+    cluster.now += k8s.ABSENT_SECONDS - 1
+    assert not cluster.has("Widget")
+    cluster.now += 1
+    assert cluster.has("Widget")
+
+
+def test_a_kind_that_another_look_up_found_is_seen_at_once(monkeypatch, tmp_path):
+    cluster = _Cluster(monkeypatch, tmp_path)
+    assert not cluster.has("Widget")
+    cluster.widgets = True
+    assert not cluster.has("Gadget")
+    assert cluster.has("Widget")
+
+
+def test_a_cluster_that_does_not_answer_says_nothing_of_a_kind(monkeypatch, tmp_path):
+    cluster = _Cluster(monkeypatch, tmp_path)
+    assert cluster.has("ConfigMap")
+    cluster.widgets = cluster.down = True
+    with pytest.raises(ConnectionError):
+        cluster.has("Widget")
+    cluster.down = False
+    assert cluster.has("Widget")
+
+
 def test_a_missing_kind_does_not_disturb_the_other_handlers(monkeypatch, tmp_path):
     # Each look-up of a missing kind makes the client forget all kinds and read them again.
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))

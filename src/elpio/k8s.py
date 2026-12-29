@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from kubernetes import config, dynamic
@@ -33,21 +34,51 @@ from kubernetes.dynamic.exceptions import ResourceNotFoundError
 logger = logging.getLogger("elpio.k8s")
 
 
+# How long a kind that the cluster does not have is taken as absent without asking again.
+ABSENT_SECONDS = 10.0
+
+
 class _OneAtATime(LazyDiscoverer):
     """The kinds of a cluster, looked up by one thread at a time.
 
     The handlers share a client. To look for a kind that the cluster does not have, the
     library empties what it knows and reads it again: another thread that looks up any kind
     in the meantime fails with a ``KeyError``.
+
+    Each such reading costs a request for the list of the groups, then one for each group
+    that is needed next. With a service for each lookup, a restart of the operator would
+    spend most of its time there. So a kind that was just found absent is not looked for
+    again during ``ABSENT_SECONDS``: a kind that is installed is seen after that time.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         self._lock = threading.RLock()
+        self._absent_until: Dict[Any, float] = {}
+        self._keep = False
         super().__init__(*args, **kwargs)
 
+    def invalidate_cache(self) -> None:
+        if not self._keep:
+            super().invalidate_cache()
+
     def search(self, **kwargs: Any) -> Any:
+        wanted = tuple(sorted(kwargs.items()))
         with self._lock:
-            return super().search(**kwargs)
+            # What is known is still searched: another lookup may have read the kind since.
+            self._keep = time.monotonic() < self._absent_until.get(wanted, 0.0)
+            found: Any = None
+            try:
+                found = super().search(**kwargs)
+                return found
+            except ResourceNotFoundError:
+                found = []
+                raise
+            finally:
+                if found:
+                    self._absent_until.pop(wanted, None)
+                elif found is not None and not self._keep:
+                    self._absent_until[wanted] = time.monotonic() + ABSENT_SECONDS
+                self._keep = False
 
 
 def _dynamic(api: Any) -> "dynamic.DynamicClient":
