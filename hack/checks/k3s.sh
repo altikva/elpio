@@ -453,6 +453,16 @@ spec:
   scaling: { minScale: 1, maxScale: 2 }
   ingress: { host: $WALLED }
 EOF
+  # A first answer can come before the policy reaches the new pod.
+  sleep 30
+  if [ "$ENGINE" = knative ]; then
+    # Nor does an open connection prove anything: it can outlive the policy.
+    kubectl rollout restart deploy/activator -n knative-serving
+    kubectl rollout restart deploy/3scale-kourier-gateway -n kourier-system
+    kubectl rollout status deploy/activator -n knative-serving --timeout=5m
+    kubectl rollout status deploy/3scale-kourier-gateway -n kourier-system --timeout=5m
+    sleep 30
+  fi
   if answers_within 180; then
     note "$ENGINE: a service of an isolated tenant answers through the gateway"
     return 0

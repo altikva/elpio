@@ -32,7 +32,7 @@ from elpio.operator.common import (
     show_not_applied,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
-from elpio.tenant import render_tenant
+from elpio.tenant import platform_namespaces, render_tenant
 
 
 def _was_there_before(namespace: Any, tenant_created: Any) -> bool:
@@ -62,7 +62,7 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
     parsed = TenantSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTenant", name, meta["uid"])
 
-    objects = render_tenant(name, parsed, owner=owner)
+    objects = render_tenant(name, parsed, owner=owner, allowed=platform_namespaces())
     namespace = next(obj for obj in objects if obj["kind"] == "Namespace")
     kept = _was_there_before(read_object(namespace), meta.get("creationTimestamp"))
     if kept:

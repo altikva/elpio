@@ -24,7 +24,7 @@ Renders a Deployment + Service plus an autoscaler chosen by the scaling metric:
 from __future__ import annotations
 
 import os
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.engines.base import (
     ServingEngine,
@@ -213,6 +213,11 @@ class KedaEngine(ServingEngine):
             "metadata": {"name": name, "namespace": namespace, "labels": labels},
             "spec": {**scaling, "triggers": [trigger]},
         }
+
+    def entrances(self) -> Tuple[str, ...]:
+        # The interceptor is installed with the scaler: "<service>.<namespace>[...]:<port>".
+        parts = http_scaler().rpartition(":")[0].split(".")
+        return (parts[1],) if len(parts) > 1 and parts[1] else ()
 
     def url_for(self, name: str, namespace: str) -> str:
         return f"http://{name}.{namespace}.svc.cluster.local"
