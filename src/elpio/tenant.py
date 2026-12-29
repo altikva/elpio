@@ -16,14 +16,20 @@ the serving engines, so it is unit-testable without a cluster. The reconciler in
 
 from __future__ import annotations
 
+import os
 from base64 import b64encode
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Sequence
 
+from elpio.engines import get_engine
 from elpio.models.tenant import TenantSpec
 
 _MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
 # A Tenant's RBAC level maps onto a built-in Kubernetes ClusterRole.
 _ROLE_CLUSTERROLE = {"admin": "admin", "edit": "edit", "view": "view"}
+# Other namespaces whose pods may call those of every tenant, separated by commas.
+ALLOWED_SETTING = "ELPIO_TENANT_ALLOWED_NAMESPACES"
+# KEDA reads the queue of a task, which can be a broker of the tenant.
+_KEDA = "keda"
 # Opt-in annotation understood by the emberstack reflector controller.
 _REFLECT_ANNOTATIONS = {"reflector.v1.k8s.emberstack.com/reflection-allowed": "true"}
 
@@ -95,13 +101,28 @@ def _limit_range(
     }
 
 
+def platform_namespaces() -> List[str]:
+    """Namespaces that an isolated tenant still lets in.
+
+    Without them a tenant is cut from its own services: requests come through the gateway
+    of the engine, whose pods are not in the namespace of the tenant.
+    """
+    asked = (name.strip() for name in os.getenv(ALLOWED_SETTING, "").split(","))
+    return sorted({*get_engine().entrances(), _KEDA, *(name for name in asked if name)})
+
+
 def _network_policy(
-    spec: TenantSpec, ns: str, labels: Dict[str, Any]
+    spec: TenantSpec, ns: str, labels: Dict[str, Any], allowed: Sequence[str]
 ) -> Optional[Dict[str, Any]]:
     if not spec.networkIsolation:
         return None
-    # Default-deny cross-namespace ingress: only same-namespace pods may reach
-    # pods in this namespace (an empty ``from.podSelector`` means this ns).
+    # Default-deny cross-namespace ingress: the pods of this namespace (an empty
+    # ``from.podSelector``) may reach each other, and those of ``allowed`` may reach them.
+    sources: List[Dict[str, Any]] = [{"podSelector": {}}]
+    if allowed:
+        # The API server sets this label itself: no one can take the name of another.
+        named = {"key": "kubernetes.io/metadata.name", "operator": "In", "values": list(allowed)}
+        sources.append({"namespaceSelector": {"matchExpressions": [named]}})
     return {
         "apiVersion": "networking.k8s.io/v1",
         "kind": "NetworkPolicy",
@@ -109,7 +130,7 @@ def _network_policy(
         "spec": {
             "podSelector": {},
             "policyTypes": ["Ingress"],
-            "ingress": [{"from": [{"podSelector": {}}]}],
+            "ingress": [{"from": sources}],
         },
     }
 
@@ -164,7 +185,9 @@ def render_tenant(
     name: str,
     spec: TenantSpec,
     owner: Optional[Dict[str, Any]] = None,
+    allowed: Sequence[str] = (),
 ) -> List[Dict[str, Any]]:
+    """The objects of a tenant. ``allowed``: namespaces that its isolation lets in."""
     ns = spec.namespace_for(name)
     sa = spec.service_account_for(name)
     labels = {**_MANAGED, "elpio.io/tenant": name, **spec.labels}
@@ -176,7 +199,7 @@ def render_tenant(
     for obj in (
         _resource_quota(spec, ns, labels),
         _limit_range(spec, ns, labels),
-        _network_policy(spec, ns, labels),
+        _network_policy(spec, ns, labels, allowed),
     ):
         if obj is not None:
             objs.append(obj)

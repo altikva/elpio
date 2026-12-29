@@ -173,6 +173,10 @@ class KnativeEngine(ServingEngine):
         # cluster-local fallback for status before the route is provisioned.
         return f"http://{name}.{namespace}.svc.cluster.local"
 
+    def entrances(self) -> Tuple[str, ...]:
+        # The activator and the autoscaler, which reads the load in each pod, then the gateway.
+        return ("knative-serving", "kourier-system")
+
     def domain_refs(self, spec: ElpioServiceSpec) -> List[Tuple[str, str, str]]:
         host = spec.ingress.host
         if not host:

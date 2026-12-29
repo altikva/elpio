@@ -31,6 +31,9 @@ spec:
             # With "keda", when the HTTP add-on is not in the namespace "keda":
             # - name: ELPIO_KEDA_HTTP_SCALER
             #   value: "keda-add-ons-http-external-scaler.<namespace>:9090"
+            # Other namespaces that isolated tenants let in, separated by commas:
+            # - name: ELPIO_TENANT_ALLOWED_NAMESPACES
+            #   value: "ingress-nginx"
           resources:
             requests:
               cpu: "50m"

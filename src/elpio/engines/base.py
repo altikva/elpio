@@ -53,6 +53,10 @@ class ServingEngine(ABC):
         """
         return []
 
+    def entrances(self) -> Tuple[str, ...]:
+        """Namespaces of the parts that bring the requests to the pods of a service."""
+        return ()
+
 
 def get_engine(name: Optional[str] = None) -> ServingEngine:
     """Resolve the active engine from an explicit name or ``ELPIO_ENGINE``."""

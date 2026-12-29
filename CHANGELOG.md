@@ -5,6 +5,17 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Fixed
+- `ElpioTenant`: on a cluster that applies network policies, the isolation of a tenant also blocked
+  the gateway, so the services of the tenant did not answer. It now lets in the namespaces of the
+  engine (`knative-serving` and `kourier-system`, or the one of the KEDA HTTP add-on) and `keda`,
+  which reads the queue of a task. The pods of two tenants still cannot call each other. The policy
+  of an existing tenant changes when the operator starts.
+
+### Added
+- `tenants.allowedNamespaces` in the Helm chart, or `ELPIO_TENANT_ALLOWED_NAMESPACES`: other namespaces
+  that isolated tenants let in, such as the one of another gateway. Empty by default.
+
 ## [0.3.0] - 2026-12-28
 
 ### Upgrading from 0.2.0
