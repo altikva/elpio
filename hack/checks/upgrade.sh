@@ -297,3 +297,8 @@ echo "Upgrade and rollback went as expected."
 step "The same upgrade with the command line, on a cluster of its own"
 kind delete cluster --name "$CLUSTER"
 CLUSTER=elpio-checks-cli bash "$(dirname "$0")/upgrade-cli.sh"
+
+step "The admission webhooks through an upgrade and a rollback, on a cluster of their own"
+kind delete cluster --name elpio-checks-cli
+CLUSTER=elpio-checks-webhook bash "$(dirname "$0")/upgrade-webhook.sh"
+kind delete cluster --name elpio-checks-webhook
