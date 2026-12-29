@@ -102,11 +102,7 @@ def _limit_range(
 
 
 def platform_namespaces() -> List[str]:
-    """Namespaces that an isolated tenant still lets in.
-
-    Without them a tenant is cut from its own services: requests come through the gateway
-    of the engine, whose pods are not in the namespace of the tenant.
-    """
+    """Namespaces that an isolated tenant lets in: the engine, KEDA and the setting."""
     asked = (name.strip() for name in os.getenv(ALLOWED_SETTING, "").split(","))
     return sorted({*get_engine().entrances(), _KEDA, *(name for name in asked if name)})
 

@@ -159,13 +159,6 @@ until_ok 180 "the service outside of the tenants answers" served web "$NS"
 restart_gateway
 # Without this, nothing below would prove anything: the cluster applies the policies.
 two_walls "on $OLD"
-for ns in red blue; do
-  if served_for 20 web "$ns"; then
-    note "$ENGINE, $OLD: the service of the isolated tenant $ns answers through the gateway"
-  else
-    note "$ENGINE, $OLD: the service of the isolated tenant $ns does not answer through the gateway"
-  fi
-done
 
 step "The upgrade from $OLD to the code under test, with requests all along"
 # shellcheck disable=SC2016
