@@ -1175,7 +1175,7 @@ REFUSED = {"type": "Issuing", "status": "False", "reason": "Failed", "message": 
     "issuer, issuing, reason, message",
     [
         (None, None, "IssuerNotFound", "the ClusterIssuer company-ca does not exist"),
-        (_ready("False", "ErrGetKeyPair", "no key"), None, "IssuerNotReady", "company-ca is not ready: no key"),
+        (_ready("False", "ErrGetKeyPair", "no key"), None, "IssuerNotReady", "company-ca is not ready: ErrGetKeyPair"),
         ({}, None, "IssuerNotReady", "company-ca is not ready: no status yet"),
         (_ready("True"), REFUSED, "Failed", "the authority said no"),
         (_ready("True"), {**REFUSED, "reason": "Issued"}, "DoesNotExist", "no secret yet"),
@@ -1204,6 +1204,18 @@ def test_service_says_why_its_certificate_is_not_issued(
     cluster.seed(*CERTIFICATE, {**own, **_ready("True")})
     settled = _settled_domain(monkeypatch, cluster, {"ready": True, **patch.status})
     assert _conditions(settled)["DomainReady"]["status"] == "True"
+
+
+def test_service_does_not_show_the_message_of_the_issuer(monkeypatch, cluster, events):
+    cluster.seed(*MAPPING, _ready("True"))
+    cluster.seed(*CERTIFICATE, {**ISSUING, "spec": {"issuerRef": COMPANY}})
+    cluster.seed(*ISSUER, _ready("False", "ErrGetKeyPair", 'secrets "platform-key" not found'))
+
+    patch = _settled_domain(monkeypatch, cluster)
+
+    message = _conditions(patch)["DomainReady"]["message"]
+    assert "ErrGetKeyPair, see kubectl describe clusterissuer company-ca" in message
+    assert "platform-key" not in f"{patch.status} {events}"
 
 
 def test_service_with_a_role_that_does_not_read_the_issuers(monkeypatch, cluster, events):

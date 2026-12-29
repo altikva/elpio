@@ -119,8 +119,10 @@ def _issuer_problem(certificate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 return {"status": "False", "reason": "IssuerNotFound", "message": message}
             ready = ready_condition(issuer)
             if ready.get("status") != "True":
-                why = ready.get("message") or ready.get("reason") or "no status yet"
-                message = f"the ClusterIssuer {name} is not ready: {why}"
+                # Its message stays out: it can name a server, an account or a Secret of the
+                # platform, and anyone who reads the service would see it.
+                why = ready.get("reason") or "no status yet"
+                message = f"the ClusterIssuer {name} is not ready: {why}, see kubectl describe clusterissuer {name}"
                 return {"status": "False", "reason": "IssuerNotReady", "message": message}
     for shown in (certificate.get("status") or {}).get("conditions") or []:
         if (shown.get("type"), shown.get("status")) == ("Issuing", "False") and shown.get("reason") != "Issued":

@@ -114,7 +114,7 @@ previous certificate, and fails when that one expires. After a change, check tha
 | Reason | What to do |
 |--------|------------|
 | `IssuerNotFound` | create the `ClusterIssuer`, or name another one |
-| `IssuerNotReady` | read the message, which is the one of the `ClusterIssuer` |
+| `IssuerNotReady` | `kubectl describe clusterissuer <name>`: its own message is not shown on the service, since it can name objects of the platform |
 | another one | read the message, then `kubectl describe certificaterequests -n <namespace>` |
 
 The domain comes back by itself once the issuer is ready. `DomainReady` stays `True` while the current
