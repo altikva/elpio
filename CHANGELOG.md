@@ -5,10 +5,21 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-29
+
+### Upgrading from 0.3.1
+Only the command line changes: upgrade the `elpio` package. The operator, the chart and the CRDs only
+take the new version. When you upgrade the operator too, the dispatchers of the tasks that name no image
+restart on 0.3.2.
+
 ### Added
 - `elpio rollback <service>`: sends the traffic of a service back to its previous revision with the
-  Knative engine, or to the one named with `--to`. `--to-latest` ends it. With the KEDA engine, which
-  keeps no previous revision, it says so and changes nothing.
+  Knative engine, or to the one named with `--to`. When the last change never became ready, it keeps the
+  revision that serves. With the KEDA engine, which keeps no previous revision, it says so and changes
+  nothing.
+  - **After a rollback, a new version gets no traffic until `elpio rollback <service> --to-latest`.**
+  - It replaces a traffic split, and prints the command that puts it back. `--to-latest` sends everything
+    to the latest version: it does not bring the split back.
 
 ## [0.3.1] - 2026-12-29
 
@@ -387,7 +398,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/altikva/elpio/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/altikva/elpio/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/altikva/elpio/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/altikva/elpio/compare/v0.1.0...v0.2.0
