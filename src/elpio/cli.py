@@ -121,7 +121,7 @@ def services(namespace: str | None) -> None:
 @click.argument("name")
 @click.option("-n", "--namespace", default="default", help="Service namespace.")
 def status(name: str, namespace: str) -> None:
-    """Show an ElpioService's readiness (ready/engine/url)."""
+    """Show an ElpioService's readiness, with its reason, its engine and its URL."""
     _kubectl(
         "get",
         "elpioservice.elpio.io",
@@ -133,7 +133,9 @@ def status(name: str, namespace: str) -> None:
         "NAME:.metadata.name,"
         "READY:.status.ready,"
         "ENGINE:.status.engine,"
-        "URL:.status.url",
+        "URL:.status.url,"
+        'REASON:.status.conditions[?(@.type=="Ready")].reason,'
+        'MESSAGE:.status.conditions[?(@.type=="Ready")].message',
     )
 
 

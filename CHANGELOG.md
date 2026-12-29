@@ -14,6 +14,11 @@ All notable changes to Elpio are documented here. Format loosely follows
 - With the KEDA engine, `ingress.tls: true` had no effect and nothing said so. The service now has a
   `DomainReady` condition that is `False`, with the reason `TlsNotSupported`: this engine makes no
   certificate. The service goes on in HTTP, and its `Ready` condition does not change.
+- With the KEDA engine, a service whose image does not exist, or whose pod stops at once, was shown as ready.
+  `Ready` is now `False` in that case, with the reason `PodCannotStart` and a message that has the reason of
+  Kubernetes and the image. A service of which no pod has started since its last change stays ready, with the
+  reason `NotStarted`. `elpio status` shows the reason and the message. The role of the operator gets the right
+  to list the pods: with a role of your own, add `list` on `pods`, or the state stays `NotStarted`.
 
 ## [0.3.5] - 2026-12-29
 

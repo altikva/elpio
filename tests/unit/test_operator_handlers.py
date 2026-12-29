@@ -327,7 +327,7 @@ def test_service_readiness_reads_the_engine_primary_child(
 
     result = _reconcile_service(kopf.Patch(), spec=spec)
 
-    assert cluster.reads[-1] == (api_version, kind, "hello", "demo")
+    assert (api_version, kind, "hello", "demo") in cluster.reads
     assert result["ready"] is True
 
 
@@ -474,6 +474,137 @@ def test_service_domain_without_tls_does_not_look_for_a_certificate(monkeypatch,
 
     assert _conditions(patch)["DomainReady"]["status"] == "True"
     assert "Certificate" not in {read[1] for read in cluster.reads}
+
+
+IMAGE = "ghcr.io/acme/hello:1"
+
+
+def _pods(cluster, *pods, total=None, updated=None, available=0, seen=1):
+    """The Deployment of the service, and its pods as ``(image, waiting reason)``."""
+    total = len(pods) if total is None else total
+    container = {"name": "hello", "image": IMAGE}
+    deployment = {
+        "metadata": {"generation": 1, "ownerReferences": [{"uid": META["uid"]}]},
+        "spec": {"template": {"spec": {"containers": [container]}}},
+        "status": {
+            "observedGeneration": seen,
+            "replicas": total,
+            "updatedReplicas": total if updated is None else updated,
+            "availableReplicas": available,
+        },
+    }
+    cluster.seed("apps/v1", "Deployment", "hello", deployment)
+    for key in [key for key in cluster.objects if key[1] == "Pod"]:
+        del cluster.objects[key]
+    for number, (image, reason) in enumerate(pods):
+        state = {"waiting": {"reason": reason}} if reason else {"running": {}}
+        pod = {
+            "metadata": {"labels": {"elpio.io/service": "hello"}},
+            "spec": {"containers": [{"image": image}]},
+            "status": {"containerStatuses": [{"state": state}]},
+        }
+        cluster.seed("v1", "Pod", f"hello-{number}", pod)
+
+
+@pytest.fixture
+def on_keda(monkeypatch, cluster, events):
+    """Run the timer or the reconciliation, and keep the status as the cluster would."""
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    cluster.seed("keda.sh/v1alpha1", "ScaledObject", "hello", _ready_child())
+    status = {}
+
+    def run(handler=_settle_service):
+        patch = kopf.Patch()
+        handler(patch, status)
+        status.update(patch.status)
+        ready = next(c for c in status["conditions"] if c["type"] == "Ready")
+        assert status["ready"] is (ready["status"] == "True")
+        return ready["status"], ready["reason"], ready["message"]
+
+    run.status = status
+    return run
+
+
+def test_keda_service_that_never_started_says_so_then_is_proved(on_keda, cluster):
+    _pods(cluster)
+    ready, reason, message = on_keda(_reconcile_service)
+    assert (ready, reason) == ("True", "NotStarted")
+    assert "no pod has started since the last change" in message
+
+    _pods(cluster, (IMAGE, "ContainerCreating"))
+    assert on_keda()[:2] == ("True", "NotStarted")
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+    # Asleep, then the operator starts again: what was seen still holds.
+    _pods(cluster)
+    assert on_keda()[:2] == ("True", "Reconciled")
+    assert on_keda(_reconcile_service)[:2] == ("True", "Reconciled")
+    # On its way up again.
+    _pods(cluster, (IMAGE, "ContainerCreating"))
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+
+@pytest.mark.parametrize("why", ["ErrImagePull", "CrashLoopBackOff", "CreateContainerConfigError"])
+def test_keda_service_whose_pod_does_not_start_is_not_ready(on_keda, cluster, events, why):
+    _pods(cluster)
+    on_keda(_reconcile_service)
+    events.clear()
+
+    _pods(cluster, (IMAGE, why))
+    ready, reason, message = on_keda()
+    assert (ready, reason) == ("False", "PodCannotStart")
+    assert message == f"its pod does not start: {why}, image {IMAGE}"
+    assert [(e["type"], e["reason"], e["message"]) for e in events] == [("Warning", "PodCannotStart", message)]
+
+    # Kubernetes goes from one reason to another between two attempts, then KEDA gives up.
+    for pods in ([(IMAGE, "ImagePullBackOff")], [(IMAGE, "")], []):
+        _pods(cluster, *pods)
+        assert on_keda() == (ready, reason, message)
+    assert len(events) == 1
+
+
+def test_keda_service_is_ready_again_once_a_pod_starts(on_keda, cluster):
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    assert on_keda(_reconcile_service)[0] == "False"
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+
+def test_keda_service_forgets_a_failure_when_its_spec_changes(on_keda, cluster):
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    assert on_keda(_reconcile_service)[0] == "False"
+
+    on_keda.status["observedGeneration"] = META["generation"] - 1
+    # The controller of the Deployment has not seen the new version yet: its pods are those of before.
+    _pods(cluster, (IMAGE, "ErrImagePull"), seen=0)
+    assert on_keda(_reconcile_service)[:2] == ("True", "NotStarted")
+
+
+def test_keda_service_says_when_only_the_version_before_answers(on_keda, cluster):
+    _pods(cluster, ("ghcr.io/acme/hello:0", ""), (IMAGE, "ErrImagePull"), updated=1, available=1)
+    ready, reason, message = on_keda(_reconcile_service)
+    assert (ready, reason) == ("False", "PodCannotStart")
+    assert message.endswith(f"image {IMAGE}. The version before still answers")
+
+
+def test_keda_service_is_not_blamed_for_the_pods_of_the_version_before(on_keda, cluster):
+    _pods(cluster, ("ghcr.io/acme/hello:0", "ErrImagePull"), (IMAGE, "ContainerCreating"), updated=1)
+    assert on_keda(_reconcile_service)[:2] == ("True", "NotStarted")
+
+
+def test_keda_service_with_a_pod_that_runs_is_ready_whatever_another_does(on_keda, cluster):
+    _pods(cluster, (IMAGE, ""), (IMAGE, "CrashLoopBackOff"), available=1)
+    assert on_keda(_reconcile_service)[:2] == ("True", "Reconciled")
+
+
+def test_keda_service_without_the_right_to_read_pods_is_as_before(on_keda, cluster):
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    cluster.errors["list"] = ApiException(status=403)
+    assert on_keda()[:2] == ("True", "NotStarted")
+    cluster.errors["list"] = ApiException(status=500)
+    with pytest.raises(Exception):
+        on_keda()
 
 
 @pytest.mark.parametrize("engine_name", ["knative", "keda"])
