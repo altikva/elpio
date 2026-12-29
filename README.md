@@ -289,6 +289,11 @@ A few install-time knobs harden a deployment:
 
 ## Quickstart
 
+New to it? [From an empty cluster to the first answer](https://github.com/altikva/elpio/blob/main/guides/getting-started.md)
+installs an engine and Elpio, sends the first request, then sets up HTTPS. See also how to
+[upgrade and go back](https://github.com/altikva/elpio/blob/main/guides/upgrade.md) and how to
+[uninstall](https://github.com/altikva/elpio/blob/main/guides/uninstall.md).
+
 ```bash
 pip install elpio                  # the elpio CLI
 
@@ -478,7 +483,7 @@ src/elpio/
   tenant.py    ElpioTenant rendering (namespace, RBAC, quotas, NetworkPolicy)
   cli.py       the `elpio` command
 deploy/        CRDs + operator manifests (+ Helm chart, optional Spero)
-guides/        from an empty cluster to the first answer; uninstalling
+guides/        first steps, upgrade, uninstall
 ```
 
 ## License

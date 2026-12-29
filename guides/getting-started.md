@@ -259,4 +259,5 @@ real domain, point its DNS record to the external address of the Service `traefi
 - Remove the service: `elpio delete hello`. With Knative, the Secret of its certificate stays:
   `kubectl delete secret hello-tls -n default`. With KEDA, remove your Ingress and its Secret:
   `kubectl delete -f hello-ingress.yaml`, then `kubectl delete secret hello-example-test-tls -n keda`.
+- [Upgrade Elpio, and go back](upgrade.md).
 - [Uninstall Elpio](uninstall.md).
