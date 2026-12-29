@@ -7,7 +7,11 @@ elpio deploy -f hello.yaml
 must kubectl wait --for=condition=Ready elpioservice/hello -n default --timeout=120s
 served_by knative; until_200 knative; look "on Knative"
 engine keda
-sleep 60; served_by keda; look "60 s after the change to KEDA"
+sleep 60; served_by knative
+# The name belongs to the object of Knative: the service stays there, and says so.
+kubectl get elpioservice hello -n default -o jsonpath='{.status.conditions[?(@.type=="Ready")].reason}' | grep -qx NameTaken ||
+  echo "::error::the service does not say NameTaken"
+look "60 s after the change to KEDA"
 echo "--- the way out: remove it, then deploy it again"
 must timeout 120 kubectl delete elpioservice hello -n default --cascade=foreground
 elpio deploy -f hello.yaml
