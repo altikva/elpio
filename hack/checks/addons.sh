@@ -247,7 +247,9 @@ late_ca() { kubectl apply -f - <<<"{\"apiVersion\":\"cert-manager.io/v1\",\"kind
 late_ca no-such-secret
 until_ok 120 "the state says that the issuer is not ready" \
   domain_tells IssuerNotReady "the ClusterIssuer late-ca is not ready: "
-field esvc/hello "$domain.message}{\"\\n\"}"
+said=$(field esvc/hello "$domain.message}")
+echo "$said"
+[[ $said != *no-such-secret* ]] || fail "the service shows the message of the issuer, which names a secret of the platform"
 # Nothing is told to Elpio: the state comes back by itself.
 late_ca company-ca
 until_ok 180 "the state says that the domain is served" is esvc/hello "$domain.status}" True
