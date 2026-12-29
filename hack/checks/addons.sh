@@ -7,7 +7,8 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: A custom domain served over HTTPS with a real cert-manager, and a
 #              secret read from a real vault by External Secrets Operator. It starts from
-#              the last published version, then changes the issuer of the certificates.
+#              the last published version, then changes the issuer of the certificates,
+#              one that does not exist included.
 set -euo pipefail
 # shellcheck source=hack/checks/previous.sh
 . "$(dirname "$0")/previous.sh"
@@ -20,7 +21,36 @@ https() { ask "$@" --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.lo
 says() { https --cacert /tmp/ca.crt | grep -q "Hello $1!"; }
 secret_is() { [ "$(field secret/greeting '{.data.word}' | base64 -d)" = "$1" ]; }
 no_pod() { [ -z "$(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name)" ]; }
+copies() { kubectl get deploy -n "$NS" -l serving.knative.dev/service=hello -o jsonpath='{.items[*].spec.replicas}'; }
+asleep() { [ "$(copies)" = 0 ]; }
 gone() { [ -z "$(kubectl get "$1" -n "$NS" --ignore-not-found -o name)" ]; }
+
+# until_https <what> <value> [curl options]: wait for the value behind the certificate of
+# $HOST. It tells how long that took since $start, and what a visitor got before.
+until_https() {
+  local what=$1 value=$2 answer seen=""
+  shift 2
+  until answer=$(https "$@" --cacert /tmp/ca.crt -w ' HTTP %{http_code}' 2>&1) && [[ $answer == *"Hello $value!"* ]]; do
+    answer=$(grep -vE "^(command terminated|::error::)" <<<"$answer" | tr '\n' ' ' | cut -c1-200) || true
+    [[ $seen == *"[$answer]"* ]] || { seen+=" [$answer]"; echo "after $((SECONDS - start))s: $answer"; }
+    [ $((SECONDS - start)) -lt 120 ] || fail "$what: not within 120s, answers:$seen"
+    sleep 1
+  done
+  note "$what: $((SECONDS - start))s; answers before:${seen:- none}"
+}
+# Called by the report of a failure, last: these requests may wake the service. Each one
+# leaves out a part of the path, so that the part that does not answer has a name.
+diagnose_more() {
+  echo "::group::requests, one part of the path less each time"
+  echo "--- the domain, over HTTPS"
+  https -m 20 --cacert /tmp/ca.crt -v 2>&1 | tail -40
+  echo "--- the name of the service, through the internal gateway"
+  ask -m 20 -v "http://hello.$NS.svc.cluster.local/" 2>&1 | tail -20
+  echo "--- the revision, without the gateway"
+  ask -m 20 -v "http://$(field ksvc/hello '{.status.latestReadyRevisionName}').$NS.svc.cluster.local/" 2>&1 | tail -20
+  kubectl get pods -n "$NS" -o wide
+  echo "::endgroup::"
+}
 
 step "Cluster, Knative, cert-manager $CERT_MANAGER_VERSION, External Secrets Operator $ESO_VERSION"
 create_cluster "$PRODUCT_DIR/tests/e2e/kind-config.yaml"
@@ -140,6 +170,9 @@ note "domain claim before any setting: $(field "domainmapping/$HOST" "$claimed.s
 domain='{.status.conditions[?(@.type=="DomainReady")]'
 until_ok 60 "the service is Ready and says why its domain is not" is esvc/hello "$domain.reason}" DomainAlreadyClaimed
 is esvc/hello '{.status.ready}' true || fail "the domain changes the readiness of the service"
+# The hardest case for a new domain: its route is made just after the service went to zero,
+# and the first request has to wake it.
+until_ok 240 "the service sleeps before its domain is allowed" asleep
 kubectl patch configmap/config-network -n knative-serving --type merge \
   -p '{"data":{"autocreate-cluster-domain-claims":"true"}}'
 kubectl wait "domainmapping/$HOST" -n "$NS" --for=condition=Ready --timeout=5m
@@ -148,7 +181,10 @@ until_ok 60 "the service says that its domain is served" is esvc/hello "$domain.
 step "HTTPS, checked against the authority"
 field secret/local-ca '{.data.tls\.crt}' cert-manager | base64 -d \
   | kubectl exec -i -n "$NS" client -- sh -c 'cat >/tmp/ca.crt'
-until_ok 120 "HTTPS answers with the value of the vault" says first
+asleep || fail "the service does not sleep before the first request: $(copies) copies asked for"
+note "before the first request: $(copies) copies asked for, $(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name | wc -l | tr -d ' ') pods, those that stop included"
+start=$SECONDS
+until_https "HTTPS answers with the value of the vault" first
 if https >/dev/null 2>&1; then fail "the certificate is accepted without the authority: the check proves nothing"; fi
 https --cacert /tmp/ca.crt -v 2>&1 | grep -iE "subject:|issuer:|SSL connection|Hello" || true
 
@@ -169,23 +205,57 @@ step "Another issuer, for the service that runs"
 # At each second: the previous certificate or the new one, never a failure.
 field secret/company-ca '{.data.tls\.crt}' cert-manager | base64 -d \
   | kubectl exec -i -n "$NS" client -- sh -c 'cat >/tmp/company.crt; cat /tmp/ca.crt /tmp/company.crt >/tmp/both.crt'
-# shellcheck disable=SC2016
-kubectl exec -n "$NS" client -- sh -c 'rm -f /tmp/stop; while [ ! -e /tmp/stop ]; do
-  curl -s -o /dev/null -m 10 -w "%{http_code}\n" --cacert /tmp/both.crt "$@" || true; sleep 0.5; done' loop \
-  --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.local:443" "https://$HOST/" >"$WORK/codes" &
+all_along() { # <file>
+  # shellcheck disable=SC2016
+  kubectl exec -n "$NS" client -- sh -c 'rm -f /tmp/stop; while [ ! -e /tmp/stop ]; do
+    curl -s -o /dev/null -m 10 -w "%{http_code}\n" --cacert /tmp/both.crt "$@" || true; sleep 0.5; done' loop \
+    --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.local:443" "https://$HOST/" >"$1"
+}
+none_failed() { # <file>: ends all_along, whose process is $requests
+  sleep 10
+  kubectl exec -n "$NS" client -- touch /tmp/stop
+  wait "$requests"
+  sort "$1" | uniq -c
+  [ "$(sort -u "$1")" = 200 ] || fail "requests failed during the change of issuer"
+}
+all_along "$WORK/codes" &
 requests=$!
 helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values \
   --set certificates.clusterIssuer=company-ca --wait --timeout 5m
 by_company() { https --cacert /tmp/company.crt | grep "Hello first!"; }
 until_ok 120 "HTTPS answers with a certificate of the other issuer" by_company
-sleep 10
-kubectl exec -n "$NS" client -- touch /tmp/stop
-wait "$requests"
-sort "$WORK/codes" | uniq -c
-[ "$(sort -u "$WORK/codes")" = 200 ] || fail "requests failed during the change of issuer"
+none_failed "$WORK/codes"
 if says first; then fail "the previous issuer still signs the certificate"; fi
 note "$(wc -l <"$WORK/codes") HTTPS requests during the change of issuer, none failed"
 kubectl exec -n "$NS" client -- cp /tmp/company.crt /tmp/ca.crt
+
+step "An issuer that does not exist, then one that is not ready, then a good one"
+to_issuer() { # <name>
+  helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values \
+    --set "certificates.clusterIssuer=$1" --wait --timeout 5m
+}
+domain_tells() { [[ "$(field esvc/hello "$domain.reason} $domain.message}")" == "$1 "*"$2"* ]]; }
+before=$(serial)
+all_along "$WORK/missing" &
+requests=$!
+to_issuer late-ca
+until_ok 120 "the state says that the issuer does not exist" \
+  domain_tells IssuerNotFound "the ClusterIssuer late-ca does not exist"
+is esvc/hello '{.status.ready}' true || fail "the issuer changes the readiness of the service"
+[ "$(serial)" = "$before" ] || fail "the certificate changed without an issuer"
+late_ca() { kubectl apply -f - <<<"{\"apiVersion\":\"cert-manager.io/v1\",\"kind\":\"ClusterIssuer\",\"metadata\":{\"name\":\"late-ca\"},\"spec\":{\"ca\":{\"secretName\":\"$1\"}}}"; }
+late_ca no-such-secret
+until_ok 120 "the state says that the issuer is not ready" \
+  domain_tells IssuerNotReady "the ClusterIssuer late-ca is not ready: "
+said=$(field esvc/hello "$domain.message}")
+echo "$said"
+[[ $said != *no-such-secret* ]] || fail "the service shows the message of the issuer, which names a secret of the platform"
+# Nothing is told to Elpio: the state comes back by itself.
+late_ca company-ca
+until_ok 180 "the state says that the domain is served" is esvc/hello "$domain.status}" True
+[ "$(serial)" != "$before" ] || fail "the certificate was not issued again"
+none_failed "$WORK/missing"
+note "$(wc -l <"$WORK/missing") HTTPS requests without an issuer, then with a new one, none failed"
 
 step "The value changes in the vault"
 vault kv put secret/hello word=second
@@ -194,23 +264,13 @@ until_ok 240 "the old pod is gone" no_pod
 until_ok 120 "the next pod reads the new value" says second
 
 step "The service changes its domain, then takes the first one back"
-# until_https <what>: wait for the value behind the certificate of $HOST. It tells how long
-# that took since $start, and what a visitor got before.
-until_https() {
-  local answer seen=""
-  until answer=$(https -m 5 --cacert /tmp/ca.crt 2>&1) && [[ $answer == *"Hello second!"* ]]; do
-    answer=$(grep -v "^command terminated" <<<"$answer" | head -1 | cut -c1-160)
-    [[ $seen == *"[$answer]"* ]] || { seen+=" [$answer]"; echo "after $((SECONDS - start))s: $answer"; }
-    [ $((SECONDS - start)) -lt 120 ] || fail "$1: not within 120s, answers:$seen"
-    sleep 1
-  done
-  note "$1: $((SECONDS - start))s after the change; answers before:${seen:- none}"
-}
 moves_to() { # <new host> <old host>
   local HOST=$1 start=$SECONDS
   kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"ingress\":{\"host\":\"$1\"}}}"
-  kubectl wait --for=create "domainmapping/$1" "certificate/$1" -n "$NS" --timeout=60s
-  until_https "HTTPS answers at $1 with its own certificate"
+  # Not "kubectl wait --for=create": with two objects that are both missing, it fails at once.
+  until_ok 60 "the mapping of $1 is asked for" kubectl get "domainmapping/$1" -n "$NS"
+  until_ok 60 "the certificate of $1 is asked for" kubectl get "certificate/$1" -n "$NS"
+  until_https "HTTPS answers at $1 with its own certificate" second -m 5
   until_ok 60 "the mapping of $2 is removed" gone "domainmapping/$2"
   until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
   until_ok 60 "the service says that $1 is served" is esvc/hello "$domain.status}" True

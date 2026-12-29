@@ -9,7 +9,7 @@
 # shellcheck shell=bash
 set -euo pipefail
 
-OLD=0.3.3
+OLD=0.3.4
 
 # Between two releases the code still has the version of the last one, and the upgrade would
 # keep its image: try a copy of it with a version of its own.

@@ -94,13 +94,50 @@ def _secret_conflict(certificate: Dict[str, Any], namespace: str) -> Optional[Di
     return None
 
 
+def _issuer_problem(certificate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Say why the issuer does not sign this ``Certificate``.
+
+    cert-manager only tells on the ``CertificateRequest`` that an issuer is missing or not
+    ready: the ``Certificate`` says that it is being issued, for as long as it takes. The
+    domain can still answer with its previous certificate, until that one expires.
+    """
+    ref = (certificate.get("spec") or {}).get("issuerRef") or {}
+    if ref.get("kind") == "ClusterIssuer":
+        name = ref.get("name")
+        try:
+            issuer = read_object(
+                {"apiVersion": certificate["apiVersion"], "kind": "ClusterIssuer", "metadata": {"name": name}}
+            )
+        except Exception as exc:
+            if getattr(exc, "status", None) != 403:
+                raise
+            # A role of an earlier version, or one that the administrator wrote: cert-manager
+            # still says that the certificate is not ready.
+        else:
+            if issuer is None:
+                message = f"the ClusterIssuer {name} does not exist: create it, or name another one"
+                return {"status": "False", "reason": "IssuerNotFound", "message": message}
+            ready = ready_condition(issuer)
+            if ready.get("status") != "True":
+                # Its message stays out: it can name a server, an account or a Secret of the
+                # platform, and anyone who reads the service would see it.
+                why = ready.get("reason") or "no status yet"
+                message = f"the ClusterIssuer {name} is not ready: {why}, see kubectl describe clusterissuer {name}"
+                return {"status": "False", "reason": "IssuerNotReady", "message": message}
+    for shown in (certificate.get("status") or {}).get("conditions") or []:
+        if (shown.get("type"), shown.get("status")) == ("Issuing", "False") and shown.get("reason") != "Issued":
+            return {**shown, "reason": shown.get("reason") or "Failed"}
+    return None
+
+
 def _domain_condition(
     engine: ServingEngine, spec: ElpioServiceSpec, namespace: str
 ) -> Optional[Dict[str, Any]]:
     """The ``DomainReady`` condition, or ``None`` for a service without a domain.
 
     It carries the reason and the words of Knative or cert-manager, or names the
-    ``Certificate`` of someone else that takes the Secret of this one. The reason is
+    ``Certificate`` of someone else that takes the Secret of this one, or the issuer
+    that is missing or not ready. The reason is
     the one of the first object that failed, else of the first that is not ready;
     the message tells about each object that is not ready.
     """
@@ -114,7 +151,8 @@ def _domain_condition(
         ready = ready_condition(live)
         if ready.get("status") != "True":
             if live and kind == "Certificate":
-                ready = _secret_conflict({**ref, **live}, namespace) or ready
+                live = {**ref, **live}
+                ready = _secret_conflict(live, namespace) or _issuer_problem(live) or ready
             waiting.append((kind, name, ready))
     if not waiting:
         return condition("DomainReady", True, message=f"{refs[0][2]} is served")

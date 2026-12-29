@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.4).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.5).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -109,12 +109,17 @@ public authority limits how many certificates it issues: with many domains, read
 
 **With an issuer that does not exist or is not ready, nothing breaks at once**: the domain keeps its
 previous certificate, and fails when that one expires. After a change, check that `DomainReady` is
-`True` on each service. When it is not, the cause is in the request of the certificate:
+`True` on each service. When it is not, its reason and its message say why:
 
-```bash
-kubectl get certificates -A
-kubectl describe certificaterequests -n <namespace>
-```
+| Reason | What to do |
+|--------|------------|
+| `IssuerNotFound` | create the `ClusterIssuer`, or name another one |
+| `IssuerNotReady` | `kubectl describe clusterissuer <name>`: its own message is not shown on the service, since it can name objects of the platform |
+| another one | read the message, then `kubectl describe certificaterequests -n <namespace>` |
+
+The domain comes back by itself once the issuer is ready. `DomainReady` stays `True` while the current
+certificate is the right one: an issuer that is deleted later shows only when a certificate has to be
+issued again.
 
 ### Changing the domain of a service
 

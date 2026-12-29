@@ -1166,6 +1166,75 @@ def test_service_names_the_certificate_of_someone_else_on_its_secret(monkeypatch
     assert _conditions(settled)["DomainReady"]["reason"] == "DoesNotExist"
 
 
+COMPANY = {"name": "company-ca", "kind": "ClusterIssuer", "group": "cert-manager.io"}
+ISSUER = ("cert-manager.io/v1", "ClusterIssuer", "company-ca")
+REFUSED = {"type": "Issuing", "status": "False", "reason": "Failed", "message": "the authority said no"}
+
+
+@pytest.mark.parametrize(
+    "issuer, issuing, reason, message",
+    [
+        (None, None, "IssuerNotFound", "the ClusterIssuer company-ca does not exist"),
+        (_ready("False", "ErrGetKeyPair", "no key"), None, "IssuerNotReady", "company-ca is not ready: ErrGetKeyPair"),
+        ({}, None, "IssuerNotReady", "company-ca is not ready: no status yet"),
+        (_ready("True"), REFUSED, "Failed", "the authority said no"),
+        (_ready("True"), {**REFUSED, "reason": "Issued"}, "DoesNotExist", "no secret yet"),
+        (_ready("True"), None, "DoesNotExist", "no secret yet"),
+    ],
+)
+def test_service_says_why_its_certificate_is_not_issued(
+    monkeypatch, cluster, events, issuer, issuing, reason, message
+):
+    cluster.seed(*MAPPING, _ready("True"))
+    conditions = ISSUING["status"]["conditions"] + ([issuing] if issuing else [])
+    own = {"spec": {"secretName": "hello-tls", "issuerRef": COMPANY}, "status": {"conditions": conditions}}
+    cluster.seed(*CERTIFICATE, own)
+    if issuer is not None:
+        cluster.seed(*ISSUER, issuer)
+
+    patch = _settled_domain(monkeypatch, cluster)
+
+    shown = _conditions(patch)["DomainReady"]
+    assert (shown["status"], shown["reason"]) == ("False", reason)
+    assert message in shown["message"]
+    # The service itself still answers.
+    assert _conditions(patch)["Ready"]["status"] == "True"
+
+    # The domain comes back by itself.
+    cluster.seed(*CERTIFICATE, {**own, **_ready("True")})
+    settled = _settled_domain(monkeypatch, cluster, {"ready": True, **patch.status})
+    assert _conditions(settled)["DomainReady"]["status"] == "True"
+
+
+def test_service_does_not_show_the_message_of_the_issuer(monkeypatch, cluster, events):
+    cluster.seed(*MAPPING, _ready("True"))
+    cluster.seed(*CERTIFICATE, {**ISSUING, "spec": {"issuerRef": COMPANY}})
+    cluster.seed(*ISSUER, _ready("False", "ErrGetKeyPair", 'secrets "platform-key" not found'))
+
+    patch = _settled_domain(monkeypatch, cluster)
+
+    message = _conditions(patch)["DomainReady"]["message"]
+    assert "ErrGetKeyPair, see kubectl describe clusterissuer company-ca" in message
+    assert "platform-key" not in f"{patch.status} {events}"
+
+
+def test_service_with_a_role_that_does_not_read_the_issuers(monkeypatch, cluster, events):
+    cluster.seed(*MAPPING, _ready("True"))
+    cluster.seed(*CERTIFICATE, {**ISSUING, "spec": {"issuerRef": COMPANY}})
+    read = handlers.read_object
+
+    def refused(obj):
+        if obj["kind"] == "ClusterIssuer":
+            raise ApiException(status=403)
+        return read(obj)
+
+    monkeypatch.setattr(handlers, "read_object", refused)
+
+    patch = _settled_domain(monkeypatch, cluster)
+
+    assert _conditions(patch)["DomainReady"]["reason"] == "DoesNotExist"
+
+
 def test_service_reconcile_without_the_optional_kinds(monkeypatch, cluster, events):
     monkeypatch.delenv("ELPIO_ENGINE", raising=False)
     cluster.errors["list"] = ResourceNotFoundError("no such kind")
