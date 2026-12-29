@@ -6,6 +6,11 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on
+  an operator set to `keda`: an upgrade with this command changed the engine. It now says which engine it
+  leaves, and `--engine`, or `ELPIO_ENGINE` in its environment, changes it. After that, the services
+  went on answering, but their changes were no longer applied, while they were still shown as ready. To get out
+  of it: `elpio install --engine keda`. The changes that were waiting are then applied.
 - `helm rollback` with Helm 4 from 0.3.3, 0.3.4 or 0.3.5 to an earlier version was refused, with
   `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
   and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
