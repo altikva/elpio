@@ -243,6 +243,20 @@ cluster refused, while `Ready` still tells whether what runs does. Because every
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
+## Is my image good? (KEDA engine)
+
+The `REASON` that `elpio status` shows, from the `Ready` condition, tells what is known of the image:
+
+| Reason | `READY` | Meaning |
+|--------|---------|---------|
+| `NotStarted` | `true` | a request can wake the service, but no pod has started since the last change of the spec |
+| `Reconciled` | `true` | a pod of this version has started; the service can be asleep since |
+| `PodCannotStart` | `false` | its pod does not start: the message has the reason of Kubernetes and the image. It ends by itself when a pod starts, or when the spec changes |
+
+**`kubectl wait --for=condition=Ready` does not prove the image with this engine**: nothing starts a pod
+before the first request. To prove a new version, send it a request, then look at `elpio status`. The
+state follows within 15 seconds. With Knative, each version is started once before the service is ready.
+
 ## Security
 
 A few install-time knobs harden a deployment:
@@ -275,7 +289,7 @@ pip install elpio                  # the elpio CLI
 elpio install                      # applies the CRDs + operator
 elpio deploy -f hello.yaml         # the ElpioService shown above
 elpio services                     # list ElpioServices
-elpio status hello                 # readiness, conditions, URL
+elpio status hello                 # readiness, its reason, URL
 elpio logs hello                   # logs of its running pods: none before it is
                                    # reconciled, or once scaled to zero
 elpio rollback hello               # back to the previous revision (Knative engine)

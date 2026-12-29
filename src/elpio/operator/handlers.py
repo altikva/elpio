@@ -54,6 +54,7 @@ from elpio.operator.common import (
     show_applied,
     show_not_applied,
 )
+from elpio.operator.pods import CANNOT_START, start_condition
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -169,15 +170,22 @@ def _domain_condition(
     )
 
 
-def _readiness_conditions(
-    status, ready: bool, engine_name: str, domain: Optional[Dict[str, Any]]
-) -> List[Dict[str, Any]]:
-    if ready:
-        update = condition("Ready", True, reason="Reconciled", message=f"served by the {engine_name} engine")
-    else:
-        update = condition(
-            "Ready", False, reason="Progressing", message=f"waiting for the {engine_name} child to become Ready"
+def _ready_state(
+    engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, shown: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """The ``Ready`` condition, from the child of the engine and, with KEDA, from the pods."""
+    api_version, kind = _primary_child_ref(engine, spec)
+    if not _serves(get_object(api_version, kind, name, namespace)):
+        return condition(
+            "Ready", False, reason="Progressing", message=f"waiting for the {engine.name} child to become Ready"
         )
+    if engine.name == "keda":
+        # Knative tries each version once before it says that it is ready.
+        return start_condition(name, namespace, shown, engine.name)
+    return condition("Ready", True, reason="Reconciled", message=f"served by the {engine.name} engine")
+
+
+def _merged(status, update: Dict[str, Any], domain: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     # A service that has no domain any more must not keep the old condition.
     existing = [c for c in status.get("conditions") or [] if domain or c.get("type") != "DomainReady"]
     return merge_conditions(existing, [update, domain] if domain else [update], now_rfc3339())
@@ -217,10 +225,10 @@ def _about_keda(exc: ApplyFailed, spec: ElpioServiceSpec, name: str, namespace: 
     return said
 
 
-def _shown_domain(status) -> Optional[Dict[str, Any]]:
-    """The ``DomainReady`` condition of a status, without its timestamp."""
+def _shown(status, kind: str) -> Optional[Dict[str, Any]]:
+    """The condition ``kind`` of a status, without its timestamp."""
     for cond in status.get("conditions") or []:
-        if cond.get("type") == "DomainReady":
+        if cond.get("type") == kind:
             return {key: value for key, value in cond.items() if key != "lastTransitionTime"}
     return None
 
@@ -255,16 +263,17 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
         remove_stale(engine.replaceable, objects, **mine)
 
-        api_version, kind = _primary_child_ref(engine, parsed)
-        child = get_object(api_version, kind, name, namespace)
-        ready = _serves(child)
+        # What was seen of the pods of another spec says nothing of this one.
+        same = status.get("observedGeneration") == meta.get("generation")
+        state = _ready_state(engine, parsed, name, namespace, _shown(status, "Ready") if same else None)
+        ready = state["status"] == "True"
         domain = _domain_condition(engine, parsed, namespace)
 
         patch.status["engine"] = engine.name
         patch.status["url"] = engine.url_for(name, namespace)
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
-        patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
+        patch.status["conditions"] = _merged(status, state, domain)
         show_applied(patch, status)
     except ApplyFailed as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
@@ -300,25 +309,27 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
         return
     parsed = ElpioServiceSpec.from_cr(dict(spec))
     engine = get_engine()
-    api_version, kind = _primary_child_ref(engine, parsed)
-    child = get_object(api_version, kind, name, namespace)
-    ready = _serves(child)
+    before = _shown(status, "Ready")
+    state = _ready_state(engine, parsed, name, namespace, before)
+    ready = state["status"] == "True"
 
     domain = _domain_condition(engine, parsed, namespace)
-    shown = _shown_domain(status)
+    shown = _shown(status, "DomainReady")
 
     turned = ready != status.get("ready")
-    if not turned and domain == shown:
+    started = engine.name == "keda" and state["reason"] != (before or {}).get("reason")
+    if not turned and not started and domain == shown:
         return
-    patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
+    patch.status["conditions"] = _merged(status, state, domain)
     if turned:
+        kind = _primary_child_ref(engine, parsed)[1]
         logger.info("ElpioService %s/%s child %s readiness -> %s", namespace, name, kind, ready)
         patch.status["ready"] = ready
         kopf.event(
             body,
             type="Normal" if ready else "Warning",
-            reason="Ready" if ready else "Progressing",
-            message=f"{kind} readiness -> {ready}",
+            reason="Ready" if ready else state["reason"],
+            message=state["message"] if state["reason"] == CANNOT_START else f"{kind} readiness -> {ready}",
         )
     if domain and (shown is None or domain["status"] != shown.get("status")):
         logger.info("ElpioService %s/%s domain ready -> %s", namespace, name, domain["status"])
