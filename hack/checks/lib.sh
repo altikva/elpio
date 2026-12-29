@@ -195,6 +195,23 @@ diagnose() {
   kubectl logs -n elpio-system deploy/elpio-operator --tail=300
   kubectl logs -n elpio-system deploy/elpio-webhook --tail=50
   echo "::endgroup::"
+  if kubectl get namespace knative-serving >/dev/null 2>&1; then
+    echo "::group::Knative and its gateway"
+    kubectl get pods -n knative-serving -o wide
+    kubectl get pods -n kourier-system -o wide
+    kubectl get sks,kpa,king,endpoints -n "$NS" -o wide
+    # The addresses the gateway really uses: they may differ from those of the cluster.
+    for pod in $(kubectl get pods -n kourier-system -l app=3scale-kourier-gateway -o jsonpath='{.items[*].status.podIP}'); do
+      ask -m 10 "http://$pod:9000/clusters" | grep "^$NS/" | grep -E "health_flags|cx_connect_fail|rq_error|rq_total"
+    done
+    for pod in activator autoscaler controller net-kourier-controller; do
+      echo "--- $pod"
+      kubectl logs -n knative-serving "deploy/$pod" --tail=200 | cut -c1-600
+    done
+    echo "--- gateway"
+    kubectl logs -n kourier-system deploy/3scale-kourier-gateway --tail=200 | cut -c1-600
+    echo "::endgroup::"
+  fi
   echo "::group::KEDA"
   kubectl get pods -n keda -o wide
   kubectl logs -n keda deploy/keda-operator --tail=80
@@ -209,6 +226,8 @@ diagnose() {
     kubectl logs -n "$NS" "$pod" --all-containers --tail=80
   done
   echo "::endgroup::"
+  # What a trial adds for itself.
+  if declare -F diagnose_more >/dev/null; then diagnose_more; fi
   return "$code"
 }
 trap diagnose EXIT
