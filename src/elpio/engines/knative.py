@@ -15,6 +15,7 @@ traffic splitting and request buffering during cold start out of the box.
 
 from __future__ import annotations
 
+import os
 from typing import Any, Dict, List, Optional, Tuple
 
 from elpio.engines.base import (
@@ -27,6 +28,14 @@ from elpio.engines.base import (
 from elpio.models.service import ElpioServiceSpec, TrafficTarget
 
 _LABEL_MANAGED = {"app.kubernetes.io/managed-by": "elpio"}
+
+# The cert-manager ClusterIssuer that signs the certificates of the custom domains.
+ISSUER_SETTING = "ELPIO_CLUSTER_ISSUER"
+_ISSUER = "letsencrypt"
+
+
+def cluster_issuer() -> str:
+    return os.getenv(ISSUER_SETTING, "").strip() or _ISSUER
 
 
 def _traffic_target(t: TrafficTarget) -> Dict[str, Any]:
@@ -142,8 +151,6 @@ class KnativeEngine(ServingEngine):
             }
             if spec.ingress.tls:
                 mapping["spec"]["tls"] = {"secretName": tls_secret}
-                # TODO: the issuer should be configurable (per-tenant/global
-                # default) rather than hard-coded to a cluster "letsencrypt".
                 certificate: Dict[str, Any] = {
                     "apiVersion": "cert-manager.io/v1",
                     "kind": "Certificate",
@@ -152,7 +159,7 @@ class KnativeEngine(ServingEngine):
                         "secretName": tls_secret,
                         "dnsNames": [host],
                         "issuerRef": {
-                            "name": "letsencrypt",
+                            "name": cluster_issuer(),
                             "kind": "ClusterIssuer",
                             "group": "cert-manager.io",
                         },

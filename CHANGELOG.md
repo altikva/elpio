@@ -5,6 +5,21 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-29
+
+### Upgrading from 0.3.3
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.4`, or `elpio install`
+from the 0.3.4 package. The CRDs do not change. The dispatchers of the tasks that name no image restart
+on 0.3.4.
+
+### Added
+- `certificates.clusterIssuer` in the Helm chart, or `ELPIO_CLUSTER_ISSUER` on the operator: the
+  cert-manager `ClusterIssuer` that signs the certificates of the custom domains. The default is still
+  `letsencrypt`: without this setting, nothing changes and no certificate is issued again.
+  - **A change of this setting issues the certificate of every domain again.**
+  - With an issuer that does not exist or is not ready, the domains keep their previous certificate and
+    fail when it expires. Check that `DomainReady` is `True` on each service after the change.
+
 ## [0.3.3] - 2026-12-29
 
 ### Before upgrading
@@ -425,7 +440,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/altikva/elpio/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/altikva/elpio/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/altikva/elpio/compare/v0.3.0...v0.3.1

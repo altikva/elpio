@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.3).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.4).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -73,7 +73,8 @@ Each `ElpioService` also supports:
   with: a changed secret is read by the next pod.
 - **Custom domains + automatic TLS** — set `ingress.host` (and `ingress.tls: true`) to get a
   Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
-  `ClusterIssuer` named `letsencrypt`, and Knative must be allowed to claim the domain: set
+  `ClusterIssuer` named `letsencrypt`, or [the one that you name](#choosing-the-certificate-issuer),
+  and Knative must be allowed to claim the domain: set
   `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
   `ClusterDomainClaim` for each host. The `DomainReady` condition of the service tells whether
   the domain is served and, when it is not, why; `Ready` is about the service itself.
@@ -89,6 +90,30 @@ spec:
   traffic:
     - { revisionName: api-00002, percent: 80 }
     - { latestRevision: true, percent: 20 }
+```
+
+### Choosing the certificate issuer
+
+The certificates of the custom domains are signed by the cert-manager `ClusterIssuer` named
+`letsencrypt`. To use another one, for all the services:
+
+```bash
+helm upgrade elpio deploy/helm/elpio -n elpio-system --reuse-values --set certificates.clusterIssuer=company-ca
+```
+
+Without Helm, set `ELPIO_CLUSTER_ISSUER` in the environment of the operator.
+
+Create the `ClusterIssuer` first, and check that it is `Ready`. **A change issues the certificate of
+every domain again.** Each domain answers with its previous certificate until the new one is there. A
+public authority limits how many certificates it issues: with many domains, read its limits first.
+
+**With an issuer that does not exist or is not ready, nothing breaks at once**: the domain keeps its
+previous certificate, and fails when that one expires. After a change, check that `DomainReady` is
+`True` on each service. When it is not, the cause is in the request of the certificate:
+
+```bash
+kubectl get certificates -A
+kubectl describe certificaterequests -n <namespace>
 ```
 
 ### Changing the domain of a service

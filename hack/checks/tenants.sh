@@ -5,36 +5,20 @@
 # __copyright__ = "Copyright 2026 ALTIKVA."
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# Description: Two isolated tenants on the published 0.3.2, and a service outside
+# Description: Two isolated tenants on the last published version, and a service outside
 #              of them, upgraded to the code under test: the services of a tenant
 #              answer through the gateway, its task reads its own queue, and the
-#              pods of the two tenants still cannot call each other. A third tenant
-#              has the name of a namespace of the platform: it stays, a new one is refused.
+#              pods of the two tenants still cannot call each other. The setting then
+#              names a third tenant: it stays, and a new one is refused.
 #
 #   PRODUCT_DIR=. ENGINE=knative hack/checks/tenants.sh
 #
 # Needs a kind whose network applies the network policies: the script checks it first.
 set -euo pipefail
 
-OLD=0.3.2
 ENGINE="${ENGINE:-knative}"
-
-# Between two releases the code still has the version of the last one, and the upgrade would
-# keep its image: try a copy of it with a version of its own.
-product=$(cd "${PRODUCT_DIR:?set PRODUCT_DIR to the checkout of the code under test}" && pwd)
-if grep -q "^version = \"$OLD\"" "$product/pyproject.toml"; then
-  copy=$(mktemp -d)
-  git -C "$product" archive HEAD | tar -x -C "$copy"
-  sed -i.bak "s/^version = \"$OLD\"/version = \"0.3.99\"/" "$copy/pyproject.toml"
-  sed -i.bak "s/\"$OLD\"/\"0.3.99\"/" "$copy/src/elpio/version.py"
-  # The build of the image compares the packages it holds with the lock, this one included.
-  sed -i.bak "/^name = \"elpio\"$/{n;s/\"$OLD\"/\"0.3.99\"/;}" "$copy/uv.lock"
-  sed -i.bak -E "s/^(version|appVersion): \"?$OLD\"?/\1: \"0.3.99\"/" "$copy/deploy/helm/elpio/Chart.yaml"
-  export PRODUCT_DIR="$copy"
-fi
-# shellcheck source=hack/checks/lib.sh
-. "$(dirname "$0")/lib.sh"
-[ "$VERSION" != "$OLD" ] || fail "the code under test still says $OLD"
+# shellcheck source=hack/checks/previous.sh
+. "$(dirname "$0")/previous.sh"
 export KNATIVE_VERSION="${KNATIVE_VERSION:-v1.24.0}" KEDA_VERSION="${KEDA_VERSION:-2.21.2}"
 KEDA_HTTP_VERSION="${KEDA_HTTP_VERSION:-0.16.0}"
 
@@ -152,10 +136,7 @@ if [ "$ENGINE" = keda ]; then
 fi
 install_cert_manager
 load_product_images
-mkdir "$WORK/old"
-git -C "$product" archive "v$OLD" deploy | tar -x -C "$WORK/old"
-helm install elpio "$WORK/old/deploy/helm/elpio" -n elpio-system --create-namespace \
-  --set "engine=$ENGINE" --set 'tenants.allowedNamespaces={green,later}' --wait --timeout 5m
+install_old --set "engine=$ENGINE"
 
 step "Two isolated tenants, and a service outside of them"
 kubectl apply -f - <<'EOF'
@@ -201,7 +182,8 @@ requests=$!
 before=$(kubectl get pods -n "$NS" -l "$LABEL=web" -o jsonpath='{.items[*].metadata.uid}')
 green=$(kubectl get ns green -o jsonpath='{.metadata.uid}')
 sleep 5
-helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values --wait --timeout 5m
+helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values \
+  --set 'tenants.allowedNamespaces={green,later}' --wait --timeout 5m
 for ns in red blue; do
   until_ok 120 "the policy of $ns lets the platform in" is_open "$ns"
 done
