@@ -32,7 +32,12 @@ export UV_TOOL_DIR="$WORK/tools" UV_TOOL_BIN_DIR="$WORK/bin"
 export PATH="$WORK/bin:$PATH"
 cp "$PRODUCT_DIR/README.md" "$WORK/README.md"
 cd "$WORK"
-uv tool install -q --no-cache --default-index https://pypi.org/simple "elpio==$VERSION"
+# Just after a release, the index does not show the new version everywhere yet.
+for try in $(seq 20); do
+  uv tool install -q --no-cache --default-index https://pypi.org/simple "elpio==$VERSION" && break
+  [ "$try" -lt 20 ] || fail "elpio $VERSION does not install from PyPI after $try tries"
+  sleep 15
+done
 home=$("$WORK/tools/elpio/bin/python" -c 'import elpio, os; print(os.path.dirname(elpio.__file__))')
 case "$home" in "$WORK/tools/"*) ;; *) fail "elpio runs from $home, not from the installed package" ;; esac
 [ "$(elpio version 2>/dev/null)" = "$VERSION" ] || fail "the installed package is not $VERSION"
