@@ -5,12 +5,22 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-29
+
+### Upgrading from 0.3.4
+The role of the operator gets the right to read a `ClusterIssuer` by its name. The chart and
+`elpio install` add it. With a role of your own, add `get` on `clusterissuers` of `cert-manager.io`:
+without it, the state of the domains stays as before.
+
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.5`, or `elpio install`
+from the 0.3.5 package. The CRDs do not change. The dispatchers of the tasks that name no image restart
+on 0.3.5.
+
 ### Changed
 - `ElpioService`: `DomainReady` names the `ClusterIssuer` that is missing (`IssuerNotFound`) or not ready
   (`IssuerNotReady`), and shows why a request of a certificate was refused. It used to say only that the
   certificate was being issued. The message of the `ClusterIssuer` itself is not copied, only its reason,
-  since it can name objects of the platform. The role of the operator gets the right to read the `ClusterIssuers`,
-  one by its name: with a role of your own, add it, or the state stays as before.
+  since it can name objects of the platform.
 
 ## [0.3.4] - 2026-12-29
 
@@ -447,7 +457,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/altikva/elpio/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/altikva/elpio/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/altikva/elpio/compare/v0.3.1...v0.3.2
