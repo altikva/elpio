@@ -97,8 +97,8 @@ the tool that installed them, after Elpio.
 
 ## What was tried
 
-On new kind clusters, with Elpio 0.3.5 and one or two services. Functions, tasks and tenants were not part of
-these trials.
+On new kind clusters, with **Elpio 0.3.5** and one or two services. The clone was at the tag `v0.3.5`: `v0.3.6` did
+not exist yet. Functions, tasks and tenants were not part of these trials.
 
 | | Knative | KEDA |
 |---|---|---|

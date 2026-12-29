@@ -6,9 +6,10 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Added
-- Three pages in `guides/`, whose commands were run on new clusters: from an empty cluster to the first answer,
-  in HTTP then in HTTPS; upgrading, going back and changing the engine; uninstalling. Uninstall in this order:
-  the services, the CRDs, the operator. In another one the deletion can wait for ever, and the page gives the way out.
+- Three pages in `guides/`, each with what was tried and with which version. The first goes from an empty
+  cluster to the first answer, in HTTP then in HTTPS. The second is about upgrading, going back and changing the
+  engine. The third is about uninstalling: the services first, then the CRDs, then the operator. In another order
+  the deletion can wait for ever, and the page gives the way out.
 
 ### Fixed
 - `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on

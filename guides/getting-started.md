@@ -1,8 +1,8 @@
 # From an empty cluster to the first answer
 
 This page goes from a cluster without anything to a service that answers, first in HTTP, then in HTTPS
-on a domain. Every command was run on a new cluster, with the versions that it names. The README has the
-[versions that are tested](../README.md#versions).
+on a domain. The README has the [versions that are tested](../README.md#versions), and the
+[end of this page](#what-was-tried) says what was run, and with which version.
 
 You need `kubectl`, pointed at a cluster where you are an administrator, and `helm`. To try on your
 machine:
@@ -261,3 +261,12 @@ real domain, point its DNS record to the external address of the Service `traefi
   `kubectl delete -f hello-ingress.yaml`, then `kubectl delete secret hello-example-test-tls -n keda`.
 - [Upgrade Elpio, and go back](upgrade.md).
 - [Uninstall Elpio](uninstall.md).
+
+## What was tried
+
+The steps of this page were run on new kind clusters before the release of 0.3.6, with **Elpio 0.3.5** and the
+versions that the page names for the rest. Two commands could not be run as they are written:
+
+- `git clone --branch v0.3.6`: the tag did not exist yet. It was run with `v0.3.5`.
+- `elpio install --engine keda`: the option is new in 0.3.6. On these clusters, the engine was set with
+  `kubectl set env`. The option itself was run from the code of 0.3.6, on an operator already in place.
