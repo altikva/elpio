@@ -209,7 +209,9 @@ until_https() {
 moves_to() { # <new host> <old host>
   local HOST=$1 start=$SECONDS
   kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"ingress\":{\"host\":\"$1\"}}}"
-  kubectl wait --for=create "domainmapping/$1" "certificate/$1" -n "$NS" --timeout=60s
+  # Not "kubectl wait --for=create": with two objects that are both missing, it fails at once.
+  until_ok 60 "the mapping of $1 is asked for" kubectl get "domainmapping/$1" -n "$NS"
+  until_ok 60 "the certificate of $1 is asked for" kubectl get "certificate/$1" -n "$NS"
   until_https "HTTPS answers at $1 with its own certificate"
   until_ok 60 "the mapping of $2 is removed" gone "domainmapping/$2"
   until_ok 60 "the certificate of $2 is removed" gone "certificate/$2"
