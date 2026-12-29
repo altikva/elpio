@@ -8,9 +8,9 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [0.3.2] - 2026-12-29
 
 ### Upgrading from 0.3.1
-Only the command line changes: upgrade the `elpio` package. The operator, the chart and the CRDs only
-take the new version. When you upgrade the operator too, the dispatchers of the tasks that name no image
-restart on 0.3.2.
+Only the command line changes: upgrade the `elpio` package. The operator and the chart only take the
+new version, and the CRDs do not change. When you upgrade the operator too, the dispatchers of the tasks
+that name no image restart on 0.3.2.
 
 ### Added
 - `elpio rollback <service>`: sends the traffic of a service back to its previous revision with the
