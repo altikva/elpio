@@ -481,13 +481,46 @@ def test_service_without_a_domain_object_has_no_domain_condition(
     monkeypatch, cluster, events, engine_name
 ):
     monkeypatch.setenv("ELPIO_ENGINE", engine_name)
-    spec = SERVICE_SPEC if engine_name == "knative" else DOMAIN_SPEC
+    spec = SERVICE_SPEC if engine_name == "knative" else {**SERVICE_SPEC, "ingress": {"host": HOST}}
     old = {"type": "DomainReady", "status": "True", "lastTransitionTime": EARLIER}
     patch = kopf.Patch()
 
     _reconcile_service(patch, status={"conditions": [old]}, spec=spec)
 
     assert set(_conditions(patch)) == {"Ready", "SpecApplied"}
+
+
+def test_keda_service_says_that_its_domain_is_not_in_https(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)["DomainReady"]
+    assert (shown["status"], shown["reason"]) == ("False", "TlsNotSupported")
+    assert HOST in shown["message"] and "keda" in shown["message"]
+
+
+def test_keda_service_settle_tells_once_that_the_domain_is_not_in_https(monkeypatch, cluster, events):
+    # A service of an earlier version has no condition: the timer adds it, without a change of the spec.
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    first = kopf.Patch()
+    _settle_service(first, {"ready": False}, spec=DOMAIN_SPEC)
+    assert _conditions(first)["DomainReady"]["reason"] == "TlsNotSupported"
+    assert _conditions(first)["Ready"]["reason"] == "Progressing"
+    assert "ready" not in first.status
+    assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
+
+    status = {"ready": False, "conditions": first.status["conditions"]}
+    second = kopf.Patch()
+    _settle_service(second, status, spec=DOMAIN_SPEC)
+    assert not second.status
+    assert len(events) == 1
+
+    third = kopf.Patch()
+    _settle_service(third, status, spec={**SERVICE_SPEC, "ingress": {"host": HOST}})
+    assert set(_conditions(third)) == {"Ready"}
+    assert len(events) == 1
 
 
 def _settled_domain(monkeypatch, cluster, status=None):

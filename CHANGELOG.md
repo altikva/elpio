@@ -11,6 +11,9 @@ All notable changes to Elpio are documented here. Format loosely follows
   that no longer has it. Each service made the operator read the list of the API again. With 100 services and
   a simulated API server, this took up to 12 times longer. A kind that is absent is now remembered for ten
   seconds: one that is installed is seen after that time.
+- With the KEDA engine, `ingress.tls: true` had no effect and nothing said so. The service now has a
+  `DomainReady` condition that is `False`, with the reason `TlsNotSupported`: this engine makes no
+  certificate. The service goes on in HTTP, and its `Ready` condition does not change.
 
 ## [0.3.5] - 2026-12-29
 

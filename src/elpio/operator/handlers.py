@@ -133,7 +133,10 @@ def _issuer_problem(certificate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _domain_condition(
     engine: ServingEngine, spec: ElpioServiceSpec, namespace: str
 ) -> Optional[Dict[str, Any]]:
-    """The ``DomainReady`` condition, or ``None`` for a service without a domain.
+    """The ``DomainReady`` condition, or ``None`` when there is nothing to say of a domain.
+
+    An engine that makes no object for the domain cannot serve it in HTTPS: asked to, it
+    says so here, and the service goes on in HTTP.
 
     It carries the reason and the words of Knative or cert-manager, or names the
     ``Certificate`` of someone else that takes the Secret of this one, or the issuer
@@ -143,7 +146,16 @@ def _domain_condition(
     """
     refs = engine.domain_refs(spec)
     if not refs:
-        return None
+        host = spec.ingress.host
+        if not (host and spec.ingress.tls):
+            return None
+        return condition(
+            "DomainReady",
+            False,
+            reason="TlsNotSupported",
+            message=f"{host} is not served in HTTPS: the {engine.name} engine makes no certificate. "
+            "Set ingress.tls to false, and put an ingress that has the certificate in front",
+        )
     waiting = []
     for api_version, kind, name in refs:
         ref = {"apiVersion": api_version, "kind": kind, "metadata": {"name": name, "namespace": namespace}}
