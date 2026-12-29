@@ -7,7 +7,8 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: A custom domain served over HTTPS with a real cert-manager, and a
 #              secret read from a real vault by External Secrets Operator. It starts from
-#              the last published version, then changes the issuer of the certificates.
+#              the last published version, then changes the issuer of the certificates,
+#              one that does not exist included.
 set -euo pipefail
 # shellcheck source=hack/checks/previous.sh
 . "$(dirname "$0")/previous.sh"
@@ -204,23 +205,55 @@ step "Another issuer, for the service that runs"
 # At each second: the previous certificate or the new one, never a failure.
 field secret/company-ca '{.data.tls\.crt}' cert-manager | base64 -d \
   | kubectl exec -i -n "$NS" client -- sh -c 'cat >/tmp/company.crt; cat /tmp/ca.crt /tmp/company.crt >/tmp/both.crt'
-# shellcheck disable=SC2016
-kubectl exec -n "$NS" client -- sh -c 'rm -f /tmp/stop; while [ ! -e /tmp/stop ]; do
-  curl -s -o /dev/null -m 10 -w "%{http_code}\n" --cacert /tmp/both.crt "$@" || true; sleep 0.5; done' loop \
-  --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.local:443" "https://$HOST/" >"$WORK/codes" &
+all_along() { # <file>
+  # shellcheck disable=SC2016
+  kubectl exec -n "$NS" client -- sh -c 'rm -f /tmp/stop; while [ ! -e /tmp/stop ]; do
+    curl -s -o /dev/null -m 10 -w "%{http_code}\n" --cacert /tmp/both.crt "$@" || true; sleep 0.5; done' loop \
+    --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.local:443" "https://$HOST/" >"$1"
+}
+none_failed() { # <file>: ends all_along, whose process is $requests
+  sleep 10
+  kubectl exec -n "$NS" client -- touch /tmp/stop
+  wait "$requests"
+  sort "$1" | uniq -c
+  [ "$(sort -u "$1")" = 200 ] || fail "requests failed during the change of issuer"
+}
+all_along "$WORK/codes" &
 requests=$!
 helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values \
   --set certificates.clusterIssuer=company-ca --wait --timeout 5m
 by_company() { https --cacert /tmp/company.crt | grep "Hello first!"; }
 until_ok 120 "HTTPS answers with a certificate of the other issuer" by_company
-sleep 10
-kubectl exec -n "$NS" client -- touch /tmp/stop
-wait "$requests"
-sort "$WORK/codes" | uniq -c
-[ "$(sort -u "$WORK/codes")" = 200 ] || fail "requests failed during the change of issuer"
+none_failed "$WORK/codes"
 if says first; then fail "the previous issuer still signs the certificate"; fi
 note "$(wc -l <"$WORK/codes") HTTPS requests during the change of issuer, none failed"
 kubectl exec -n "$NS" client -- cp /tmp/company.crt /tmp/ca.crt
+
+step "An issuer that does not exist, then one that is not ready, then a good one"
+to_issuer() { # <name>
+  helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values \
+    --set "certificates.clusterIssuer=$1" --wait --timeout 5m
+}
+domain_tells() { [[ "$(field esvc/hello "$domain.reason} $domain.message}")" == "$1 "*"$2"* ]]; }
+before=$(serial)
+all_along "$WORK/missing" &
+requests=$!
+to_issuer late-ca
+until_ok 120 "the state says that the issuer does not exist" \
+  domain_tells IssuerNotFound "the ClusterIssuer late-ca does not exist"
+is esvc/hello '{.status.ready}' true || fail "the issuer changes the readiness of the service"
+[ "$(serial)" = "$before" ] || fail "the certificate changed without an issuer"
+late_ca() { kubectl apply -f - <<<"{\"apiVersion\":\"cert-manager.io/v1\",\"kind\":\"ClusterIssuer\",\"metadata\":{\"name\":\"late-ca\"},\"spec\":{\"ca\":{\"secretName\":\"$1\"}}}"; }
+late_ca no-such-secret
+until_ok 120 "the state says that the issuer is not ready" \
+  domain_tells IssuerNotReady "the ClusterIssuer late-ca is not ready: "
+field esvc/hello "$domain.message}{\"\\n\"}"
+# Nothing is told to Elpio: the state comes back by itself.
+late_ca company-ca
+until_ok 180 "the state says that the domain is served" is esvc/hello "$domain.status}" True
+[ "$(serial)" != "$before" ] || fail "the certificate was not issued again"
+none_failed "$WORK/missing"
+note "$(wc -l <"$WORK/missing") HTTPS requests without an issuer, then with a new one, none failed"
 
 step "The value changes in the vault"
 vault kv put secret/hello word=second

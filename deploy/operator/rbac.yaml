@@ -55,6 +55,10 @@ rules:
   - apiGroups: ["cert-manager.io"]
     resources: ["certificates"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # To say in the state of a service that its issuer is missing or not ready.
+  - apiGroups: ["cert-manager.io"]
+    resources: ["clusterissuers"]
+    verbs: ["get"]
   # KEDA (alternative engine)
   - apiGroups: ["keda.sh"]
     resources: ["scaledobjects"]
