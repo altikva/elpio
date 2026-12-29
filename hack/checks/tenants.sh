@@ -5,17 +5,18 @@
 # __copyright__ = "Copyright 2026 ALTIKVA."
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
-# Description: Two isolated tenants on the published 0.3.1, and a service outside
+# Description: Two isolated tenants on the published 0.3.2, and a service outside
 #              of them, upgraded to the code under test: the services of a tenant
 #              answer through the gateway, its task reads its own queue, and the
-#              pods of the two tenants still cannot call each other.
+#              pods of the two tenants still cannot call each other. A third tenant
+#              has the name of a namespace of the platform: it stays, a new one is refused.
 #
 #   PRODUCT_DIR=. ENGINE=knative hack/checks/tenants.sh
 #
 # Needs a kind whose network applies the network policies: the script checks it first.
 set -euo pipefail
 
-OLD=0.3.1
+OLD=0.3.2
 ENGINE="${ENGINE:-knative}"
 
 # Between two releases the code still has the version of the last one, and the upgrade would
@@ -135,7 +136,7 @@ load_product_images
 mkdir "$WORK/old"
 git -C "$product" archive "v$OLD" deploy | tar -x -C "$WORK/old"
 helm install elpio "$WORK/old/deploy/helm/elpio" -n elpio-system --create-namespace \
-  --set "engine=$ENGINE" --wait --timeout 5m
+  --set "engine=$ENGINE" --set 'tenants.allowedNamespaces={green,later}' --wait --timeout 5m
 
 step "Two isolated tenants, and a service outside of them"
 kubectl apply -f - <<'EOF'
@@ -148,8 +149,13 @@ apiVersion: elpio.io/v1alpha1
 kind: ElpioTenant
 metadata: { name: blue }
 spec: {}
+---
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTenant
+metadata: { name: green }
+spec: {}
 EOF
-for ns in red blue; do
+for ns in red blue green; do
   until_ok 60 "$ns is isolated" kubectl get networkpolicy elpio-isolation -n "$ns"
 done
 for ns in "$NS" red blue; do client "$ns"; service "$ns" 1; done
@@ -174,6 +180,7 @@ fi
 kubectl exec -n "$NS" client -- sh -c "$loop" loop "${target[@]}" >"$WORK/codes" &
 requests=$!
 before=$(kubectl get pods -n "$NS" -l "$LABEL=web" -o jsonpath='{.items[*].metadata.uid}')
+green=$(kubectl get ns green -o jsonpath='{.metadata.uid}')
 sleep 5
 helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values --wait --timeout 5m
 for ns in red blue; do
@@ -196,6 +203,29 @@ for ns in red blue; do
 done
 two_walls "after the upgrade"
 note "$ENGINE: the services of two isolated tenants answer through the gateway, and their pods do not reach each other"
+
+step "A tenant that has the name of a namespace of the platform"
+tenant() { kubectl get elpiotenant "$1" -o jsonpath="$2"; }
+[ "$(kubectl get ns green -o jsonpath='{.metadata.uid}')" = "$green" ] || fail "the namespace of green was replaced"
+told() { [[ "$(tenant green '{.status.ready} {.status.conditions[?(@.type=="Ready")].message}')" == "true "*"move this tenant"* ]]; }
+until_ok 60 "green goes on, and its status asks to move it" told
+kubectl patch elpiotenant green --type merge -p '{"spec":{"labels":{"team":"green"}}}'
+changed() { [ "$(kubectl get ns green -o jsonpath='{.metadata.labels.team}')" = green ]; }
+until_ok 60 "a change of green is applied" changed
+new_tenant() { kubectl create "$@" -f - <<<'{"apiVersion":"elpio.io/v1alpha1","kind":"ElpioTenant","metadata":{"name":"later"},"spec":{}}'; }
+refused() { [[ "$(new_tenant --dry-run=server 2>&1 || true)" == *"has a part in the platform"* ]]; }
+until_ok 120 "the webhook refuses a new one" refused
+# Without the webhook, the operator refuses it.
+kubectl get mutatingwebhookconfiguration elpio-service-defaults -o yaml >"$WORK/webhook.yaml"
+kubectl delete mutatingwebhookconfiguration elpio-service-defaults
+new_tenant
+reserved() { [ "$(tenant later '{.status.conditions[?(@.type=="Ready")].reason}')" = NameReserved ]; }
+until_ok 60 "the operator refuses it too" reserved
+if kubectl get ns later >/dev/null 2>&1; then fail "the refused tenant has a namespace"; fi
+kubectl delete elpiotenant later --timeout=60s
+# Not as it was read: the API server refuses the version and the uid of what is gone.
+sed -E '/^  (resourceVersion|uid|creationTimestamp|generation):/d' "$WORK/webhook.yaml" | kubectl create -f -
+note "$ENGINE: a tenant with the name of a namespace of the platform goes on after the upgrade, and a new one is refused"
 
 step "A service of a tenant that sleeps wakes up"
 service blue 0

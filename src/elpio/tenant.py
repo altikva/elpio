@@ -34,6 +34,14 @@ _KEDA = "keda"
 _REFLECT_ANNOTATIONS = {"reflector.v1.k8s.emberstack.com/reflection-allowed": "true"}
 
 
+def reserved_message(namespace: str) -> str:
+    """Why a tenant cannot take one of ``platform_namespaces``."""
+    return (
+        f"the namespace {namespace} has a part in the platform, and every isolated tenant lets it "
+        "in: a tenant cannot take it. Use another name, or another spec.namespace"
+    )
+
+
 def _namespace(ns: str, labels: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "apiVersion": "v1",
