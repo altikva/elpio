@@ -358,6 +358,17 @@ EOF
   k3d image import dev.local/app:1 -c "$CLUSTER"
 }
 
+# Tells the nodes that hold the copies. Different nodes are a preference of Knative and of
+# Kubernetes, not a promise: this never fails the trial.
+where_copies_are() {
+  local name nodes label=serving.knative.dev/service
+  [ "$ENGINE" = knative ] || label=elpio.io/service
+  for name in api front; do
+    nodes=$(kubectl get pods -n "$NS" -l "$label=$name" \
+      -o jsonpath='{range .items[*]}{.spec.nodeName}{"\n"}{end}' | sort | uniq -c | awk '{printf "%s%s x%s", sep, $2, $1; sep=", "}') || true
+    note "$ENGINE, copies of $name by node: ${nodes:-not read}"
+  done
+}
 declare_application() { # <minScale>
   local inside="http://api.$NS.svc.cluster.local" inside_host="api.$NS.svc.cluster.local"
   if [ "$ENGINE" = keda ]; then
@@ -655,6 +666,7 @@ if [ "$NODES" = 1 ]; then
 else
   declare_application 2
   check_https
+  where_copies_are
   at_rest "all, application awake" 120
   rest_table
   by_component
