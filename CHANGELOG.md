@@ -5,6 +5,12 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Changed
+- A new `ElpioTenant` cannot take a namespace that every isolated tenant lets in: `keda`, those of the
+  engine, and those of `tenants.allowedNamespaces`. The admission webhook refuses it, and the operator
+  shows `NameReserved`. A tenant that already had one goes on as before, and its `Ready` condition asks
+  to move it.
+
 ## [0.3.2] - 2026-12-29
 
 ### Upgrading from 0.3.1

@@ -270,6 +270,11 @@ tenant do not give.
 kubectl label namespace <namespace> app.kubernetes.io/managed-by=elpio elpio.io/tenant=<tenant>
 ```
 
+A tenant cannot take a namespace that has a part in the platform: those that every isolated tenant lets
+in, listed below. The admission webhook refuses a new tenant of that name, or with it as
+`spec.namespace`; without the webhook the tenant shows `NameReserved`. A tenant that already had one
+goes on as before, and its `Ready` condition asks to move it.
+
 ## Isolation between tenants
 
 `networkIsolation`, on by default, closes the namespace of a tenant to the pods of the other

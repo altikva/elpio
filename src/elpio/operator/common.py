@@ -36,6 +36,7 @@ from elpio.k8s import (
 )
 from elpio.models.service import GROUP, VERSION
 from elpio.status import condition, merge_conditions, now_rfc3339
+from elpio.tenant import reserved_message
 
 # Reason of a resource whose objects cannot be made under their name.
 NAME_TAKEN = "NameTaken"
@@ -58,6 +59,8 @@ def owner_reference(kind: str, name: str, uid: str) -> Dict[str, Any]:
 class NameTaken(Exception):
     """An object to render exists already, and belongs to someone else."""
 
+    reason = NAME_TAKEN
+
     def __init__(self, obj: Dict[str, Any]) -> None:
         meta = obj["metadata"]
         where = f" in the namespace {meta['namespace']}" if meta.get("namespace") else ""
@@ -65,6 +68,15 @@ class NameTaken(Exception):
             f"{obj['kind']} {meta['name']} already exists{where} and was not made by this resource. "
             "It is left as it is: use another name, or remove it"
         )
+
+
+class NameReserved(NameTaken):
+    """The namespace of a tenant has a part in the platform."""
+
+    reason = "NameReserved"
+
+    def __init__(self, namespace: str) -> None:
+        Exception.__init__(self, reserved_message(namespace))
 
 
 def belongs(live: Dict[str, Any], obj: Dict[str, Any]) -> bool:
@@ -274,14 +286,14 @@ def remove_stale(
 
 def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:
     """Show the refusal on the resource, and give the error that tries again."""
-    if ready_reason(status) != NAME_TAKEN:
-        kopf.warn(body, reason=NAME_TAKEN, message=str(exc))
+    if ready_reason(status) != exc.reason:
+        kopf.warn(body, reason=exc.reason, message=str(exc))
     patch.status["ready"] = False
     patch.status["conditions"] = merge_conditions(
         status.get("conditions"),
         [
-            condition("Ready", False, reason=NAME_TAKEN, message=str(exc)),
-            condition(SPEC_APPLIED, False, reason=NAME_TAKEN, message=str(exc)),
+            condition("Ready", False, reason=exc.reason, message=str(exc)),
+            condition(SPEC_APPLIED, False, reason=exc.reason, message=str(exc)),
         ],
         now_rfc3339(),
     )

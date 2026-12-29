@@ -28,6 +28,9 @@ spec:
           env:
             - name: ELPIO_ALLOWED_REGISTRIES
               value: ""
+            # The same as those of the operator, ELPIO_TENANT_ALLOWED_NAMESPACES included.
+            - name: ELPIO_ENGINE
+              value: "knative"
           ports:
             - containerPort: 8443
           readinessProbe:
@@ -102,3 +105,20 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["elpioservices"]
         scope: Namespaced
+  # Only new tenants. The operator checks the name too, so a webhook that is down stops no one.
+  - name: tenants.elpio.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    clientConfig:
+      service:
+        name: elpio-webhook
+        namespace: elpio-system
+        path: /mutate
+        port: 443
+    rules:
+      - apiGroups: ["elpio.io"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE"]
+        resources: ["elpiotenants"]
+        scope: Cluster

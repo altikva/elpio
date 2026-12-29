@@ -16,6 +16,7 @@ Invariants enforced today:
   * ElpioService images must come from an allowed registry (when configured).
   * ElpioService defaults to scale-to-zero (``spec.scaling.minScale = 0``) when
     the author didn't set it.
+  * A new ElpioTenant does not take a namespace of the platform (``reserved``).
 
 Opt-in invariants (off by default, toggled by params threaded from the server):
   * ``ban_latest`` — reject a mutable ``:latest`` image tag (empty tag defaults
@@ -31,6 +32,7 @@ import json
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from elpio.models.service import ImageRef
+from elpio.tenant import reserved_message
 
 
 def _image_repository(image: Any) -> Optional[str]:
@@ -64,9 +66,15 @@ def _evaluate(
     allowed_registries: Optional[Sequence[str]],
     ban_latest: bool,
     require_requests: bool,
+    reserved: Sequence[str],
 ) -> Tuple[bool, str, List[Dict[str, Any]]]:
     spec = obj.get("spec") or {}
     patches: List[Dict[str, Any]] = []
+
+    if kind == "ElpioTenant":
+        namespace = spec.get("namespace") or (obj.get("metadata") or {}).get("name")
+        if namespace in reserved:
+            return False, reserved_message(namespace), []
 
     if kind == "ElpioService":
         image = spec.get("image")
@@ -113,6 +121,7 @@ def review(
     allowed_registries: Optional[Sequence[str]] = None,
     ban_latest: bool = False,
     require_requests: bool = False,
+    reserved: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Build the AdmissionReview response for an incoming AdmissionReview."""
     req = request.get("request") or {}
@@ -120,8 +129,11 @@ def review(
     obj = req.get("object") or {}
     kind = obj.get("kind") or (req.get("kind") or {}).get("kind", "")
 
+    # Only for a new object: a tenant that is there already can still change.
+    if req.get("operation") != "CREATE":
+        reserved = ()
     allowed, message, patches = _evaluate(
-        kind, obj, allowed_registries, ban_latest, require_requests
+        kind, obj, allowed_registries, ban_latest, require_requests, reserved
     )
 
     response: Dict[str, Any] = {"uid": uid, "allowed": allowed}
