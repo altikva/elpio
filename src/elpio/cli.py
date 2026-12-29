@@ -94,7 +94,15 @@ def _engine_in_place() -> str | None:
     )
     if not found.strip():
         return None
-    named = [e.get("value") for e in _operator_env(json.loads(found)) if e["name"] == _ENGINE]
+    entries = [e for e in _operator_env(json.loads(found)) if e["name"] == _ENGINE]
+    if any("valueFrom" in e for e in entries):
+        # An apply adds the plain value beside the reference, and the API refuses the two together.
+        raise click.ClickException(
+            f"{_ENGINE} of the operator comes from another object, which this command does not follow. Nothing "
+            "has changed. Write the engine that runs as a plain value, then run the command again: "
+            f"kubectl set env deployment/{_OPERATOR} -n elpio-system {_ENGINE}=<knative or keda>"
+        )
+    named = [e.get("value") for e in entries]
     # What the operator does without the variable.
     return (named and named[0] or "knative").lower()
 
@@ -197,6 +205,16 @@ def status(name: str, namespace: str) -> None:
         'REASON:.status.conditions[?(@.type=="Ready")].reason,'
         'MESSAGE:.status.conditions[?(@.type=="Ready")].message',
     )
+    where = ["get", "elpioservice.elpio.io", name, "-n", namespace, "-o"]
+    engine, _, url = _kubectl(*where, "jsonpath={.status.engine} {.status.url}", capture=True).partition(" ")
+    if ".svc.cluster.local" in url:
+        click.echo("elpio: this URL answers inside the cluster only", err=True)
+    elif engine == "keda" and not url:
+        click.echo(
+            "elpio: no URL alone reaches this service. Inside the cluster, ask the HTTP add-on: "
+            f'curl -H "Host: {name}.{namespace}" http://keda-add-ons-http-interceptor-proxy.keda:8080/',
+            err=True,
+        )
 
 
 @main.command()

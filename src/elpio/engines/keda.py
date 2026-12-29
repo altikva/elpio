@@ -220,5 +220,9 @@ class KedaEngine(ServingEngine):
         parts = http_scaler().rpartition(":")[0].split(".")
         return (parts[1],) if len(parts) > 1 and parts[1] else ()
 
-    def url_for(self, name: str, namespace: str) -> str:
-        return f"http://{name}.{namespace}.svc.cluster.local"
+    def url_for(self, name: str, namespace: str, spec: ElpioServiceSpec) -> Optional[str]:
+        if spec.scaling.metric in _HTTP_METRICS:
+            # Only the interceptor wakes the service up, and it finds it by the Host header. The
+            # Service behind it has no pod to answer while the service sleeps.
+            return f"http://{spec.ingress.host}" if spec.ingress.host else None
+        return f"http://{name}.{namespace}.svc.cluster.local:{spec.port}"

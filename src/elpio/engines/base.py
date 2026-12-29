@@ -43,8 +43,11 @@ class ServingEngine(ABC):
         """Return the list of Kubernetes objects to server-side apply."""
 
     @abstractmethod
-    def url_for(self, name: str, namespace: str) -> str:
-        """Best-effort in-cluster URL for the service (for ``.status.url``)."""
+    def url_for(self, name: str, namespace: str, spec: ElpioServiceSpec) -> Optional[str]:
+        """An address where the service answers without its custom domain (for ``.status.url``).
+
+        ``None`` when no URL is enough to reach it.
+        """
 
     def domain_refs(self, spec: ElpioServiceSpec) -> List[Tuple[str, str, str]]:
         """``(api_version, kind, name)`` of the objects that serve the custom domain.

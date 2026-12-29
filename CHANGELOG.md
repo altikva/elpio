@@ -11,6 +11,7 @@ All notable changes to Elpio are documented here. Format loosely follows
   leaves, and `--engine`, or `ELPIO_ENGINE` in its environment, changes it. After that, the services
   went on answering, but their changes were no longer applied, while they were still shown as ready. To get out
   of it: `elpio install --engine keda`. The changes that were waiting are then applied.
+  When `ELPIO_ENGINE` comes from a ConfigMap or a Secret, the command stops before any change and says what to do.
 - `helm rollback` with Helm 4 from 0.3.3, 0.3.4 or 0.3.5 to an earlier version was refused, with
   `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
   and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
@@ -22,6 +23,10 @@ All notable changes to Elpio are documented here. Format loosely follows
   that no longer has it. Each service made the operator read the list of the API again. With 100 services and
   a simulated API server, this took up to 12 times longer. A kind that is absent is now remembered for ten
   seconds: one that is installed is seen after that time.
+- The URL shown for a service is now one that answers. It is the custom domain once it is served, in `https`
+  only when its certificate is there. Without a domain, it is the address inside the cluster, and `elpio status`
+  says so. With the KEDA engine, a service that scales on its requests and has no domain shows no URL: the former
+  one timed out while the service slept. `elpio status` gives the request to make instead.
 - With the KEDA engine, `ingress.tls: true` had no effect and nothing said so. The service now has a
   `DomainReady` condition that is `False`, with the reason `TlsNotSupported`: this engine makes no
   certificate. The service goes on in HTTP, and its `Ready` condition does not change.
