@@ -40,12 +40,17 @@ helm rollback elpio <revision> -n elpio-system --wait
 
 **From 0.3.3, 0.3.4 or 0.3.5 to 0.3.2 or earlier, Helm 4 refuses the rollback**, with
 `webhooks[1].sideEffects: Required value`. Delete the configuration of the webhook first; the rollback makes
-it again. Between the two commands, services are accepted without the checks of the webhook:
+it again:
 
 ```bash
 kubectl delete mutatingwebhookconfiguration elpio-service-defaults
 helm rollback elpio <revision> -n elpio-system --wait
+kubectl get mutatingwebhookconfiguration elpio-service-defaults
 ```
+
+`elpio` is the name of the Helm release: put yours. **From the first command to the end of the rollback,
+services are accepted without the checks of the webhook**, the allowed registries included. So run the rollback
+at once, and check with the last command that the configuration is back.
 
 ## Changing the engine
 
