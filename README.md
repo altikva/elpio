@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.2).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.3).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -269,6 +269,11 @@ tenant do not give.
 ```bash
 kubectl label namespace <namespace> app.kubernetes.io/managed-by=elpio elpio.io/tenant=<tenant>
 ```
+
+A tenant cannot take a namespace that has a part in the platform: those that every isolated tenant lets
+in, listed below. The admission webhook refuses a new tenant of that name, or with it as
+`spec.namespace`; without the webhook the tenant shows `NameReserved`. A tenant that already had one
+goes on as before, and its `Ready` condition asks to move it.
 
 ## Isolation between tenants
 

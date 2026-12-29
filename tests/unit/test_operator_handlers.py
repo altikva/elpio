@@ -2392,6 +2392,49 @@ def test_an_isolated_tenant_lets_the_gateway_of_the_engine_in(cluster, monkeypat
     assert others["namespaceSelector"]["matchExpressions"][0]["values"] == ["http-add-on", "keda"]
 
 
+@pytest.mark.parametrize("live", [None, {"metadata": {"name": "team-a"}}])
+def test_a_tenant_cannot_take_a_namespace_of_the_platform(cluster, events, monkeypatch, live):
+    monkeypatch.setenv("ELPIO_TENANT_ALLOWED_NAMESPACES", "team-a")
+    if live:
+        cluster.seed("v1", "Namespace", "team-a", live)
+    patch = kopf.Patch()
+
+    with pytest.raises(kopf.TemporaryError, match="team-a has a part in the platform"):
+        _reconcile_tenant(patch, {"namespace": "team-a"})
+
+    assert cluster.applied == []
+    assert patch.status["ready"] is False
+    assert _ready_reason(patch) == "NameReserved"
+    assert [e["reason"] for e in events] == ["NameReserved"]
+    # Tried again, it is not told again.
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(kopf.Patch(), {"namespace": "team-a"}, status=dict(patch.status))
+    assert len(events) == 1
+
+
+@pytest.mark.parametrize(
+    "mark",
+    [
+        {"ownerReferences": [{"uid": "uid-1"}]},
+        {"labels": {"app.kubernetes.io/managed-by": "elpio", "elpio.io/tenant": "acme"}},
+    ],
+)
+def test_a_tenant_that_has_such_a_namespace_goes_on(cluster, events, monkeypatch, mark):
+    monkeypatch.setenv("ELPIO_TENANT_ALLOWED_NAMESPACES", "acme")
+    cluster.seed("v1", "Namespace", "acme", {"metadata": {"name": "acme", **mark}})
+    patch = kopf.Patch()
+
+    _reconcile_tenant(patch, {})
+
+    assert [o["kind"] for o in cluster.applied][0] == "Namespace"
+    assert patch.status["ready"] is True
+    assert patch.status["observedGeneration"] == 3
+    assert "move this tenant" in _conditions(patch)["Ready"]["message"]
+    assert [e["reason"] for e in events] == ["NameReserved"]
+    _reconcile_tenant(kopf.Patch(), {}, status=dict(patch.status))
+    assert len(events) == 1
+
+
 @pytest.mark.parametrize(
     "spec, error", [({"rbac": {"role": "root"}}, ValidationError), ({}, RuntimeError)]
 )

@@ -23,6 +23,7 @@ from typing import Any, Dict, List
 
 from fastapi import FastAPI, Request
 
+from elpio.tenant import platform_namespaces
 from elpio.webhook.policy import review
 
 app = FastAPI(title="elpio-admission")
@@ -50,6 +51,7 @@ async def mutate(request: Request) -> Dict[str, Any]:
         allowed_registries=_allowed_registries() or None,
         ban_latest=_env_flag("ELPIO_BAN_LATEST"),
         require_requests=_env_flag("ELPIO_REQUIRE_REQUESTS"),
+        reserved=platform_namespaces(),
     )
 
 

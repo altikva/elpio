@@ -23,8 +23,10 @@ import kopf
 from elpio.k8s import ApplyFailed, read_object
 from elpio.models.tenant import GROUP, PLURAL, VERSION, TenantSpec
 from elpio.operator.common import (
+    NameReserved,
     NameTaken,
     apply_all,
+    belongs,
     brief_errors,
     owner_reference,
     refuse,
@@ -62,9 +64,16 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
     parsed = TenantSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTenant", name, meta["uid"])
 
-    objects = render_tenant(name, parsed, owner=owner, allowed=platform_namespaces())
+    ns, allowed = parsed.namespace_for(name), platform_namespaces()
+    objects = render_tenant(name, parsed, owner=owner, allowed=allowed)
     namespace = next(obj for obj in objects if obj["kind"] == "Namespace")
-    kept = _was_there_before(read_object(namespace), meta.get("creationTimestamp"))
+    live = read_object(namespace)
+    reserved = ns in allowed
+    # A tenant that has such a namespace already goes on with it: only the status tells.
+    if reserved and not (live and belongs(live, namespace)):
+        exc = NameReserved(ns)
+        raise refuse(exc, status, patch, body) from exc
+    kept = _was_there_before(live, meta.get("creationTimestamp"))
     if kept:
         # Applied without its owner, it loses the one an earlier version gave it.
         namespace["metadata"].pop("ownerReferences", None)
@@ -75,10 +84,16 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
     except ApplyFailed as exc:
         raise show_not_applied(exc, status, patch, body) from exc
 
-    ns = parsed.namespace_for(name)
     message = f"namespace {ns} provisioned"
     if kept:
         message += "; it was there before the tenant, and stays when the tenant is deleted"
+    if reserved:
+        message += (
+            "; it has a part in the platform, and every isolated tenant lets it in: "
+            "move this tenant to another name"
+        )
+        if message not in [c.get("message") for c in status.get("conditions") or []]:
+            kopf.warn(body, reason=NameReserved.reason, message=message)
     patch.status["namespace"] = ns
     patch.status["observedGeneration"] = meta.get("generation")
     patch.status["ready"] = True

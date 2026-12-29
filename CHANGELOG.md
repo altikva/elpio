@@ -5,6 +5,33 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-29
+
+### Before upgrading
+**Files that create an `ElpioTenant` and also name it in `tenants.allowedNamespaces` are refused on a new
+cluster, so also when you rebuild one after a failure.** Where the tenant is already there, it goes on as
+before. To check, compare the namespaces of your tenants with the setting, then with `keda`,
+`knative-serving`, `kourier-system` and the namespace of the KEDA HTTP add-on:
+
+```bash
+kubectl get elpiotenants -o custom-columns=TENANT:.metadata.name,NAMESPACE:.status.namespace
+helm get values elpio -n elpio-system
+```
+
+For a name that is in both, give the tenant another one, or remove it from the setting if it does not have
+to reach the other tenants.
+
+### Upgrading from 0.3.2
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.3`, or `elpio install`
+from the 0.3.3 package. The CRDs do not change. The dispatchers of the tasks that name no image restart
+on 0.3.3.
+
+### Changed
+- A new `ElpioTenant` cannot take a namespace that every isolated tenant lets in: `keda`, those of the
+  engine, and those of `tenants.allowedNamespaces`. The admission webhook refuses it, and the operator
+  shows `NameReserved`. A tenant that already had one goes on as before, and its `Ready` condition asks
+  to move it.
+
 ## [0.3.2] - 2026-12-29
 
 ### Upgrading from 0.3.1
@@ -398,7 +425,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/altikva/elpio/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/altikva/elpio/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/altikva/elpio/compare/v0.2.0...v0.3.0
