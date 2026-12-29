@@ -26,6 +26,8 @@ if grep -q "^version = \"$OLD\"" "$product/pyproject.toml"; then
   git -C "$product" archive HEAD | tar -x -C "$copy"
   sed -i.bak "s/^version = \"$OLD\"/version = \"0.3.99\"/" "$copy/pyproject.toml"
   sed -i.bak "s/\"$OLD\"/\"0.3.99\"/" "$copy/src/elpio/version.py"
+  # The build of the image compares the packages it holds with the lock, this one included.
+  sed -i.bak "/^name = \"elpio\"$/{n;s/\"$OLD\"/\"0.3.99\"/;}" "$copy/uv.lock"
   sed -i.bak -E "s/^(version|appVersion): \"?$OLD\"?/\1: \"0.3.99\"/" "$copy/deploy/helm/elpio/Chart.yaml"
   export PRODUCT_DIR="$copy"
 fi
