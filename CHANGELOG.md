@@ -5,6 +5,11 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+### Added
+- `certificates.clusterIssuer` in the Helm chart, or `ELPIO_CLUSTER_ISSUER` on the operator: the
+  cert-manager `ClusterIssuer` that signs the certificates of the custom domains. The default is still
+  `letsencrypt`: without this setting, nothing changes and no certificate is issued again.
+
 ## [0.3.3] - 2026-12-29
 
 ### Before upgrading

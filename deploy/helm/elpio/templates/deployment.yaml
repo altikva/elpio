@@ -24,5 +24,9 @@ spec:
           args: ["operator"]
           env:
             {{- include "elpio.platformEnv" . | nindent 12 }}
+            {{- with (.Values.certificates).clusterIssuer }}
+            - name: ELPIO_CLUSTER_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
           resources:
             {{- toYaml .Values.operator.resources | nindent 12 }}

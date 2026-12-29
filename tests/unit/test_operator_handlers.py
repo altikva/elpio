@@ -2412,6 +2412,23 @@ def test_a_tenant_cannot_take_a_namespace_of_the_platform(cluster, events, monke
     assert len(events) == 1
 
 
+def test_a_tenant_cannot_move_to_a_namespace_of_the_platform(cluster, events, monkeypatch):
+    first = kopf.Patch()
+    _reconcile_tenant(first, {})
+    before = list(cluster.applied)
+    monkeypatch.setenv("ELPIO_TENANT_ALLOWED_NAMESPACES", "team-a")
+    patch = kopf.Patch()
+
+    with pytest.raises(kopf.TemporaryError, match="team-a has a part in the platform"):
+        _reconcile_tenant(patch, {"namespace": "team-a"}, status=dict(first.status))
+
+    # The namespace that it had stays as it was, and nothing goes to the other.
+    assert cluster.applied == before
+    assert _ready_reason(patch) == "NameReserved"
+    assert "namespace" not in patch.status
+    assert [e["reason"] for e in events] == ["NameReserved"]
+
+
 @pytest.mark.parametrize(
     "mark",
     [

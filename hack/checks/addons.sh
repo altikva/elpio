@@ -6,9 +6,11 @@
 # __licence__ = "Apache-2.0 (https://www.apache.org/licenses/LICENSE-2.0)"
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: A custom domain served over HTTPS with a real cert-manager, and a
-#              secret read from a real vault by External Secrets Operator.
+#              secret read from a real vault by External Secrets Operator. It starts from
+#              the last published version, then changes the issuer of the certificates.
 set -euo pipefail
-. "$(dirname "$0")/lib.sh"
+# shellcheck source=hack/checks/previous.sh
+. "$(dirname "$0")/previous.sh"
 
 ESO_VERSION="${ESO_VERSION:-2.14.0}"
 HOST=hello.example.test
@@ -29,9 +31,9 @@ helm upgrade --install external-secrets external-secrets --repo https://charts.e
 kubectl get crd externalsecrets.external-secrets.io \
   -o jsonpath='{range .spec.versions[*]}ExternalSecret {.name} served={.served}{"\n"}{end}'
 
-step "Elpio $VERSION with the defaults of its chart, admission webhook included"
+step "Elpio $OLD as published, with the defaults of its chart, admission webhook included"
 load_product_images
-helm install elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --create-namespace --wait --timeout 5m
+install_old
 start_client
 
 step "A local certificate authority, and a development vault"
@@ -56,6 +58,20 @@ kind: ClusterIssuer
 metadata: { name: letsencrypt }
 spec: { ca: { secretName: local-ca } }
 ---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: { name: company-ca, namespace: cert-manager }
+spec:
+  isCA: true
+  commonName: company-ca
+  secretName: company-ca
+  issuerRef: { name: bootstrap, kind: ClusterIssuer }
+---
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata: { name: company-ca }
+spec: { ca: { secretName: company-ca } }
+---
 apiVersion: v1
 kind: Namespace
 metadata: { name: vault }
@@ -79,7 +95,7 @@ kind: Service
 metadata: { name: vault, namespace: vault }
 spec: { selector: { app: vault }, ports: [{ port: 8200 }] }
 EOF
-kubectl wait clusterissuer/letsencrypt --for=condition=Ready --timeout=2m
+kubectl wait clusterissuer/letsencrypt clusterissuer/company-ca --for=condition=Ready --timeout=2m
 kubectl wait deploy/vault -n vault --for=condition=Available --timeout=3m
 vault kv put secret/hello word=first
 kubectl create secret generic vault-token -n "$NS" --from-literal=token=root
@@ -135,6 +151,41 @@ field secret/local-ca '{.data.tls\.crt}' cert-manager | base64 -d \
 until_ok 120 "HTTPS answers with the value of the vault" says first
 if https >/dev/null 2>&1; then fail "the certificate is accepted without the authority: the check proves nothing"; fi
 https --cacert /tmp/ca.crt -v 2>&1 | grep -iE "subject:|issuer:|SSL connection|Hello" || true
+
+step "The upgrade from $OLD keeps the certificate"
+# The serial changes when it is issued again.
+serial() { field secret/hello-tls '{.data.tls\.crt}' | base64 -d | openssl x509 -noout -serial; }
+issuer() { field "certificate/$HOST" '{.spec.issuerRef.name}'; }
+before=$(serial)
+[ -n "$before" ] || fail "no certificate to compare"
+helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values --wait --timeout 5m
+sleep 60
+[ "$(serial)" = "$before" ] || fail "the upgrade issued the certificate again"
+[ "$(issuer)" = letsencrypt ] || fail "the upgrade changed the issuer to $(issuer)"
+says first || fail "HTTPS does not answer after the upgrade"
+note "the upgrade from $OLD keeps the certificate and its issuer"
+
+step "Another issuer, for the service that runs"
+# At each second: the previous certificate or the new one, never a failure.
+field secret/company-ca '{.data.tls\.crt}' cert-manager | base64 -d \
+  | kubectl exec -i -n "$NS" client -- sh -c 'cat >/tmp/company.crt; cat /tmp/ca.crt /tmp/company.crt >/tmp/both.crt'
+# shellcheck disable=SC2016
+kubectl exec -n "$NS" client -- sh -c 'rm -f /tmp/stop; while [ ! -e /tmp/stop ]; do
+  curl -s -o /dev/null -m 10 -w "%{http_code}\n" --cacert /tmp/both.crt "$@" || true; sleep 0.5; done' loop \
+  --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.local:443" "https://$HOST/" >"$WORK/codes" &
+requests=$!
+helm upgrade elpio "$PRODUCT_DIR/deploy/helm/elpio" -n elpio-system --reuse-values \
+  --set certificates.clusterIssuer=company-ca --wait --timeout 5m
+by_company() { https --cacert /tmp/company.crt | grep "Hello first!"; }
+until_ok 120 "HTTPS answers with a certificate of the other issuer" by_company
+sleep 10
+kubectl exec -n "$NS" client -- touch /tmp/stop
+wait "$requests"
+sort "$WORK/codes" | uniq -c
+[ "$(sort -u "$WORK/codes")" = 200 ] || fail "requests failed during the change of issuer"
+if says first; then fail "the previous issuer still signs the certificate"; fi
+note "$(wc -l <"$WORK/codes") HTTPS requests during the change of issuer, none failed"
+kubectl exec -n "$NS" client -- cp /tmp/company.crt /tmp/ca.crt
 
 step "The value changes in the vault"
 vault kv put secret/hello word=second

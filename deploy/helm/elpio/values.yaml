@@ -15,6 +15,11 @@ tenants:
   # services itself, for example.
   allowedNamespaces: []
 
+certificates:
+  # The cert-manager ClusterIssuer that signs the certificates of the custom domains (Knative
+  # engine). Empty means "letsencrypt". A change issues every certificate again.
+  clusterIssuer: ""
+
 image:
   repository: ghcr.io/altikva/elpio
   tag: ""            # defaults to .Chart.AppVersion
