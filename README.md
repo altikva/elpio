@@ -248,6 +248,9 @@ The command sets `traffic` in the `ElpioService` and waits until the requests go
 built or started again but the pods of that revision. When the last change never became ready,
 Knative still serves the version before it: the command then keeps that one.
 
+- Run again, it goes one more version back.
+- It replaces a traffic split, and prints the command that puts it back. `--to-latest` sends everything
+  to the latest version: it does not bring the split back.
 - **After a rollback, a new version gets no traffic until `--to-latest`**, `elpio deploy` included.
 - A tool that applies your files again, such as Argo CD or Flux, can undo it when the files set
   `traffic`: change them too.

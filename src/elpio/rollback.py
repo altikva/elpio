@@ -75,9 +75,30 @@ def pin(traffic: Optional[List[Dict[str, Any]]], revision: Optional[str]) -> Any
     return [{"latestRevision": True, "percent": 100}, *tagged] if tagged else None
 
 
+def replaced(traffic: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    """The entries of ``spec.traffic`` when a rollback loses a split, or ``None``.
+
+    One entry with everything is not a split: this is what a rollback leaves.
+    """
+    return traffic if len([t for t in traffic or [] if t.get("percent")]) > 1 else None
+
+
 def moved(service: Dict[str, Any], revision: Optional[str]) -> bool:
-    """Whether Knative sends all the traffic to ``revision``, or to the latest for ``None``."""
+    """Whether Knative sends all the traffic to ``revision``, or to the latest for ``None``.
+
+    The revision to keep can serve already, so where the requests go does not tell alone:
+    Knative must have been given the new setting, and have read it.
+    """
+
+    def there(entries: List[Dict[str, Any]]) -> bool:
+        if revision:
+            return all(t.get("revisionName") == revision for t in entries)
+        return all(t.get("latestRevision") for t in entries)
+
+    status, spec = service.get("status") or {}, service.get("spec") or {}
+    if status.get("observedGeneration") != service["metadata"].get("generation"):
+        return False
+    # Without an entry, Knative follows the latest revision.
+    asked = [t for t in spec.get("traffic") or [] if t.get("percent")]
     now = serving(service)
-    if revision:
-        return bool(now) and all(t.get("revisionName") == revision for t in now)
-    return bool(now) and all(t.get("latestRevision") for t in now)
+    return there(asked) and there(now) and bool(now) and (bool(asked) or not revision)
