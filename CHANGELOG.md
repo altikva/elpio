@@ -6,6 +6,12 @@ All notable changes to Elpio are documented here. Format loosely follows
 ## [Unreleased]
 
 ### Fixed
+- `helm rollback` with Helm 4 from 0.3.3, 0.3.4 or 0.3.5 to an earlier version was refused, with
+  `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
+  and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
+  a service can be refused for a moment: try again. In a trial, one request out of 334 was, and none went in
+  without the checks. To go back from one of these three versions without
+  upgrading, first run `kubectl delete mutatingwebhookconfiguration elpio-service-defaults`.
 - A restart of the operator with many services no longer slows down when the cluster lacks a kind that the
   operator looks for: a `Certificate` without cert-manager, or an `HTTPScaledObject` with a KEDA HTTP add-on
   that no longer has it. Each service made the operator read the list of the API again. With 100 services and
