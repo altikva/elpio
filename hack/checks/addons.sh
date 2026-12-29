@@ -20,6 +20,8 @@ https() { ask "$@" --connect-to "$HOST:443:kourier.kourier-system.svc.cluster.lo
 says() { https --cacert /tmp/ca.crt | grep -q "Hello $1!"; }
 secret_is() { [ "$(field secret/greeting '{.data.word}' | base64 -d)" = "$1" ]; }
 no_pod() { [ -z "$(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name)" ]; }
+copies() { kubectl get deploy -n "$NS" -l serving.knative.dev/service=hello -o jsonpath='{.items[*].spec.replicas}'; }
+asleep() { [ "$(copies)" = 0 ]; }
 gone() { [ -z "$(kubectl get "$1" -n "$NS" --ignore-not-found -o name)" ]; }
 
 # until_https <what> <value> [curl options]: wait for the value behind the certificate of
@@ -167,6 +169,9 @@ note "domain claim before any setting: $(field "domainmapping/$HOST" "$claimed.s
 domain='{.status.conditions[?(@.type=="DomainReady")]'
 until_ok 60 "the service is Ready and says why its domain is not" is esvc/hello "$domain.reason}" DomainAlreadyClaimed
 is esvc/hello '{.status.ready}' true || fail "the domain changes the readiness of the service"
+# The hardest case for a new domain: its route is made just after the service went to zero,
+# and the first request has to wake it.
+until_ok 240 "the service sleeps before its domain is allowed" asleep
 kubectl patch configmap/config-network -n knative-serving --type merge \
   -p '{"data":{"autocreate-cluster-domain-claims":"true"}}'
 kubectl wait "domainmapping/$HOST" -n "$NS" --for=condition=Ready --timeout=5m
@@ -175,6 +180,8 @@ until_ok 60 "the service says that its domain is served" is esvc/hello "$domain.
 step "HTTPS, checked against the authority"
 field secret/local-ca '{.data.tls\.crt}' cert-manager | base64 -d \
   | kubectl exec -i -n "$NS" client -- sh -c 'cat >/tmp/ca.crt'
+asleep || fail "the service does not sleep before the first request: $(copies) copies asked for"
+note "before the first request: $(copies) copies asked for, $(kubectl get pods -n "$NS" -l serving.knative.dev/service=hello -o name | wc -l | tr -d ' ') pods, those that stop included"
 start=$SECONDS
 until_https "HTTPS answers with the value of the vault" first
 if https >/dev/null 2>&1; then fail "the certificate is accepted without the authority: the check proves nothing"; fi
