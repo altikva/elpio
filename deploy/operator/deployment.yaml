@@ -34,6 +34,9 @@ spec:
             # Other namespaces that isolated tenants let in, separated by commas:
             # - name: ELPIO_TENANT_ALLOWED_NAMESPACES
             #   value: "ingress-nginx"
+            # The ClusterIssuer of the custom domains, when it is not "letsencrypt":
+            # - name: ELPIO_CLUSTER_ISSUER
+            #   value: "company-ca"
           resources:
             requests:
               cpu: "50m"

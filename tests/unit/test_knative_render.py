@@ -94,6 +94,19 @@ def test_knative_host_with_tls_adds_tls_and_certificate():
     assert cert["spec"]["issuerRef"]["kind"] == "ClusterIssuer"
 
 
+@pytest.mark.parametrize(
+    "setting, issuer", [("company-ca", "company-ca"), (" company-ca ", "company-ca"), ("", "letsencrypt")]
+)
+def test_the_issuer_of_the_certificates_is_a_setting(monkeypatch, setting, issuer):
+    monkeypatch.setenv("ELPIO_CLUSTER_ISSUER", setting)
+    cert = KnativeEngine().render("api", "demo", _host_spec(tls=True))[2]
+    assert cert["spec"]["issuerRef"] == {
+        "name": issuer,
+        "kind": "ClusterIssuer",
+        "group": "cert-manager.io",
+    }
+
+
 def test_knative_host_owner_reference_propagates_to_all_objects():
     owner = {"apiVersion": "elpio.io/v1alpha1", "kind": "ElpioService", "name": "api", "uid": "abc"}
     objs = KnativeEngine().render("api", "demo", _host_spec(tls=True), owner=owner)
