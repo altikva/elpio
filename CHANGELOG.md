@@ -5,6 +5,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-29
+
 ### Before upgrading
 **Files that create an `ElpioTenant` and also name it in `tenants.allowedNamespaces` are refused on a new
 cluster, so also when you rebuild one after a failure.** Where the tenant is already there, it goes on as
@@ -18,6 +20,11 @@ helm get values elpio -n elpio-system
 
 For a name that is in both, give the tenant another one, or remove it from the setting if it does not have
 to reach the other tenants.
+
+### Upgrading from 0.3.2
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.3`, or `elpio install`
+from the 0.3.3 package. The CRDs do not change. The dispatchers of the tasks that name no image restart
+on 0.3.3.
 
 ### Changed
 - A new `ElpioTenant` cannot take a namespace that every isolated tenant lets in: `keda`, those of the
@@ -418,7 +425,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.3...HEAD
+[0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/altikva/elpio/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/altikva/elpio/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/altikva/elpio/compare/v0.2.0...v0.3.0
