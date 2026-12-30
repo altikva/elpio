@@ -5,6 +5,22 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.6] - 2027-01-05
+
+### Upgrading from 0.3.5
+- The role of the operator gets the right to list the pods. The chart and `elpio install` add it. With a role
+  of your own, add `list` on `pods`: without it, with the KEDA engine, the state of a service does not say that
+  its pod cannot start.
+- In the chart, `<release>-services` and `<release>-tenants` replace the webhook configuration
+  `<release>-service-defaults`. Change its name in the scripts and the rules of yours that use it. During the
+  upgrade, the change of a service can be refused for a moment: try again.
+- If you apply `deploy/webhook/webhook.yaml`, write your list of allowed registries in the new file first:
+  applied over the one of 0.3.5, it removes the list, and every image is let in.
+
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.6`, or `elpio install`
+from the 0.3.6 package. The CRDs do not change. The dispatchers of the tasks that name no image restart
+on 0.3.6. [Upgrade Elpio, and go back](guides/upgrade.md) has the commands.
+
 ### Added
 - Three pages in `guides/`, each with what was tried and with which version. The first goes from an empty
   cluster to the first answer, in HTTP then in HTTPS. The second is about upgrading, going back and changing the
