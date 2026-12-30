@@ -16,6 +16,7 @@ its pods do not start, until one does or until the spec changes.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
 from elpio.k8s import get_object, list_objects
@@ -27,6 +28,10 @@ CANNOT_START = "PodCannotStart"
 
 # A container waits for these in a normal start.
 _USUAL = ("", "ContainerCreating", "PodInitializing")
+
+# How long a pod can wait for a node, or run without being ready, before the state says so. The
+# autoscaler takes the pod away five minutes after the last request: a longer wait would never end.
+PATIENCE = timedelta(minutes=3)
 
 
 def _why_stuck(deployment: Dict[str, Any], name: str, namespace: str) -> Optional[str]:
@@ -43,11 +48,32 @@ def _why_stuck(deployment: Dict[str, Any], name: str, namespace: str) -> Optiona
         # During an update, the pods of the version before are there too.
         if pod["spec"]["containers"][0].get("image") != image:
             continue
-        for container in (pod.get("status") or {}).get("containerStatuses") or []:
-            waiting = (container.get("state") or {}).get("waiting") or {}
+        status = pod.get("status") or {}
+        since = {c["type"]: c.get("lastTransitionTime") for c in status.get("conditions") or [] if c["status"] == "False"}
+        if _too_long(since.get("PodScheduled")):
+            # The message of the scheduler describes the nodes, which a tenant has no right to read.
+            return f"no node has taken it for {_minutes()}, image {image}"
+        for container in status.get("containerStatuses") or []:
+            state = container.get("state") or {}
+            waiting = state.get("waiting") or {}
             if waiting.get("reason", "") not in _USUAL:
                 return f"{waiting['reason']}, image {image}"
+            # "Ready" is false from the creation of the pod, so the pull of the image counts in it.
+            # The container can also have run well for days before its probe fails.
+            started = (state.get("running") or {}).get("startedAt")
+            if _too_long(started) and _too_long(since.get("Ready")):
+                return f"it runs, and has not been ready for {_minutes()}, image {image}"
     return None
+
+
+def _minutes() -> str:
+    return f"{int(PATIENCE.total_seconds() // 60)} minutes"
+
+
+def _too_long(since: Optional[str]) -> bool:
+    if not since:
+        return False
+    return datetime.now(timezone.utc) - datetime.fromisoformat(str(since).replace("Z", "+00:00")) >= PATIENCE
 
 
 def start_condition(
