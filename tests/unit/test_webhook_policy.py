@@ -8,8 +8,10 @@
 
 import base64
 import json
+from pathlib import Path
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from elpio.webhook.policy import review
@@ -188,3 +190,21 @@ def test_the_server_reserves_the_namespaces_that_the_tenants_let_in(monkeypatch)
     for name in ("keda", "knative-serving", "kourier-system", "ingress", "acme"):
         response = client.post("/mutate", json=_tenant(name=name)).json()["response"]
         assert response["allowed"] is (name == "acme"), name
+
+
+@pytest.mark.parametrize("registries, said", [("", True), (" , ", True), ("ghcr.io/altikva", False)])
+def test_the_server_says_when_it_starts_that_every_registry_is_accepted(
+    monkeypatch, caplog, registries, said
+):
+    monkeypatch.setenv("ELPIO_ALLOWED_REGISTRIES", registries)
+    with TestClient(app):
+        pass
+    assert ("images from every registry are accepted" in caplog.text) is said
+
+
+def test_the_webhook_file_leaves_the_list_of_registries_to_the_cluster():
+    """A value here would replace the list set on the cluster each time the file is applied."""
+    file = Path(__file__).parents[2] / "deploy" / "webhook" / "webhook.yaml"
+    deployment = next(d for d in yaml.safe_load_all(file.read_text()) if d["kind"] == "Deployment")
+    env = deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert [e["name"] for e in env] == ["ELPIO_ENGINE"]

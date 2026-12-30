@@ -18,20 +18,33 @@ with: ``uvicorn elpio.webhook.server:app``.
 
 from __future__ import annotations
 
+import logging
 import os
-from typing import Any, Dict, List
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Dict, List
 
 from fastapi import FastAPI, Request
 
 from elpio.tenant import platform_namespaces
 from elpio.webhook.policy import review
 
-app = FastAPI(title="elpio-admission")
+logger = logging.getLogger(__name__)
 
 
 def _allowed_registries() -> List[str]:
     raw = os.getenv("ELPIO_ALLOWED_REGISTRIES", "").strip()
     return [r.strip() for r in raw.split(",") if r.strip()]
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
+    # A list that was lost lets every image in without any other sign.
+    if not _allowed_registries():
+        logger.warning("ELPIO_ALLOWED_REGISTRIES is empty: images from every registry are accepted")
+    yield
+
+
+app = FastAPI(title="elpio-admission", lifespan=_lifespan)
 
 
 def _env_flag(name: str) -> bool:

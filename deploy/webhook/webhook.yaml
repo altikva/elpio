@@ -26,8 +26,11 @@ spec:
           command: ["uvicorn", "elpio.webhook.server:app", "--host", "0.0.0.0", "--port", "8443",
                     "--ssl-keyfile", "/tls/tls.key", "--ssl-certfile", "/tls/tls.crt"]
           env:
-            - name: ELPIO_ALLOWED_REGISTRIES
-              value: ""
+            # The only registries that images may come from, separated by commas. Without it, every
+            # image is accepted. It stays in a comment here so that applying this file again keeps a
+            # list set with "kubectl set env".
+            # - name: ELPIO_ALLOWED_REGISTRIES
+            #   value: "ghcr.io/altikva,registry.mycorp.io"
             # The same as those of the operator, ELPIO_TENANT_ALLOWED_NAMESPACES included.
             - name: ELPIO_ENGINE
               value: "knative"
