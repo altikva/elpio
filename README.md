@@ -400,9 +400,10 @@ address is not accepted: use a host name. **NATS** needs the HTTP monitoring end
 too, since KEDA reads the stream there: port 8222 of the same host, unless `broker.monitoringAddress`
 says otherwise. Set `broker.stream` when the stream is not named like the queue, and `broker.account`
 when the server configures accounts. KEDA reads a consumer named `<queue>-workers`, which the dispatcher
-creates: a task at zero starts one dispatcher for that, then goes back to zero. If you delete the consumer
-while a dispatcher runs, that dispatcher receives nothing more: `kubectl rollout restart deployment/<task>`
-creates it again, and the messages that the stream still holds are delivered again.
+creates: a task at zero starts one dispatcher for that, then goes back to zero. If the consumer is deleted, a
+task at rest creates it again by itself. A dispatcher that runs receives nothing more, until
+`kubectl rollout restart deployment/<task>`. In both cases the new consumer receives all that the stream still
+holds, messages already handled included: the service that handles them must accept one twice.
 
 **Credentials and TLS** come from Secrets of the task's namespace
 ([example](https://github.com/altikva/elpio/blob/main/examples/task-secure-broker.yaml)):

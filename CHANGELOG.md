@@ -45,8 +45,10 @@ All notable changes to Elpio are documented here. Format loosely follows
   KEDA reads a consumer that only a dispatcher creates. The operator now starts one dispatcher for it, then KEDA
   stops it. **The tasks that waited start after the upgrade, and handle the messages that their stream still
   holds.** The same goes when the NATS server comes after the task, or when the consumer of a task at rest was
-  deleted. While the server does not answer, each NATS task at zero keeps one pod that tries again. With an
-  earlier version, set `minReplicas` to 1, wait for the task to be ready, then set it back to 0.
+  deleted: a new consumer then receives all that the stream still holds, **messages already handled included**,
+  so the service that handles them must accept one twice. While the server does not answer, or refuses the
+  password, each NATS task at zero keeps one pod that tries again. With an earlier version, set `minReplicas`
+  to 1, wait for the task to be ready, then set it back to 0.
 - Applying `deploy/webhook/webhook.yaml` again emptied the list of allowed registries, which let every image in.
   The file now leaves `ELPIO_ALLOWED_REGISTRIES` out, so a list set with `kubectl set env` after this file stays.
   **Over a file of 0.3.6 or earlier, the first change of file still removes the list**: write yours in the new
