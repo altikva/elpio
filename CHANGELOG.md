@@ -41,6 +41,11 @@ All notable changes to Elpio are documented here. Format loosely follows
   Kubernetes and the image. A service of which no pod has started since its last change stays ready, with the
   reason `NotStarted`. `elpio status` shows the reason and the message. The role of the operator gets the right
   to list the pods: with a role of your own, add `list` on `pods`, or the state stays `NotStarted`.
+- Applying `deploy/webhook/webhook.yaml` again emptied the list of allowed registries, which let every image in.
+  The file now leaves `ELPIO_ALLOWED_REGISTRIES` out, so a list set with `kubectl set env` after this file stays.
+  **Over a file of 0.3.5 or earlier, the first change of file still removes the list**: write yours in the new
+  file before you apply it. When it starts without a list, the webhook says so in its log. The Helm chart keeps
+  its own setting, `webhook.allowedRegistries`.
 
 ## [0.3.6] - 2027-01-01
 
