@@ -46,6 +46,9 @@ All notable changes to Elpio are documented here. Format loosely follows
   **Over a file of 0.3.5 or earlier, the first change of file still removes the list**: write yours in the new
   file before you apply it. When it starts without a list, the webhook says so in its log. The Helm chart keeps
   its own setting, `webhook.allowedRegistries`.
+- With the KEDA engine, a service stayed ready when no node took its pod, or when its pod ran and its readiness
+  probe never passed. After three minutes, `Ready` is now `False`, with the reason `PodCannotStart` and which of
+  the two it is. A service that needs longer to start has it in the meantime, and it ends when the pod is ready.
 
 ## [0.3.5] - 2026-12-29
 

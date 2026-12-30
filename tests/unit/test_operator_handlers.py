@@ -19,7 +19,7 @@ import copy
 import itertools
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import kopf
 import pytest
@@ -597,6 +597,61 @@ def test_keda_service_is_not_blamed_for_the_pods_of_the_version_before(on_keda, 
 def test_keda_service_with_a_pod_that_runs_is_ready_whatever_another_does(on_keda, cluster):
     _pods(cluster, (IMAGE, ""), (IMAGE, "CrashLoopBackOff"), available=1)
     assert on_keda(_reconcile_service)[:2] == ("True", "Reconciled")
+
+
+def _slow_pod(cluster, *, started=None, scheduled=True, not_ready=0.0):
+    """One pod that is not ready. The times are in minutes before now."""
+
+    def ago(minutes):
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    _pods(cluster, (IMAGE, ""))
+    status = {"conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": ago(not_ready)}]}
+    if scheduled is not True:
+        unscheduled = {"type": "PodScheduled", "status": "False", "lastTransitionTime": ago(scheduled)}
+        status["conditions"].append({**unscheduled, "message": "0/3 nodes are available: node-a is full"})
+    if started is not None:
+        status["containerStatuses"] = [{"state": {"running": {"startedAt": ago(started)}}}]
+    pod = {
+        "metadata": {"labels": {"elpio.io/service": "hello"}},
+        "spec": {"containers": [{"image": IMAGE}]},
+        "status": status,
+    }
+    cluster.seed("v1", "Pod", "hello-0", pod)
+
+
+@pytest.mark.parametrize(
+    "pod, why",
+    [
+        ({"scheduled": 4, "not_ready": 4}, "no node has taken it for 3 minutes"),
+        ({"started": 4, "not_ready": 5}, "it runs, and has not been ready for 3 minutes"),
+    ],
+)
+def test_keda_service_whose_pod_waits_too_long_is_not_ready(on_keda, cluster, pod, why):
+    _slow_pod(cluster, **pod)
+    message = f"its pod does not start: {why}, image {IMAGE}"
+    assert on_keda() == ("False", "PodCannotStart", message)
+
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+
+@pytest.mark.parametrize(
+    "pod",
+    [
+        {"scheduled": 2, "not_ready": 2},
+        {"started": 2, "not_ready": 2},
+        # The pull of the image took ten minutes, and the container has just started.
+        {"started": 1, "not_ready": 11},
+        # It ran for an hour, and its probe has just failed.
+        {"started": 60, "not_ready": 1},
+        # The image is still being pulled.
+        {"not_ready": 11},
+    ],
+)
+def test_keda_service_gives_its_pod_the_time_to_start(on_keda, cluster, pod):
+    _slow_pod(cluster, **pod)
+    assert on_keda()[:2] == ("True", "NotStarted")
 
 
 def test_keda_service_without_the_right_to_read_pods_is_as_before(on_keda, cluster):

@@ -261,9 +261,10 @@ The `REASON` that `elpio status` shows, from the `Ready` condition, tells what i
 before the first request. To prove a new version, send it a request, then look at `elpio status`. The
 state follows within 15 seconds. With Knative, each version is started once before the service is ready.
 
-Only a container that Kubernetes reports as waiting on an error gives `PodCannotStart`. A pod that runs and
-never becomes ready, or that no node has room for, stays `NotStarted` with `READY` at `true`:
-`kubectl get pods -l elpio.io/service=<name>` shows it.
+`PodCannotStart` shows at once when Kubernetes reports an error of the container, such as an image that does not
+exist. It takes three minutes when no node takes the pod, or when the pod runs and its readiness probe does not
+pass. A service that needs longer to start has it in the meantime, and it ends when the pod is ready.
+`kubectl describe pods -l elpio.io/service=<name>` tells more.
 
 ## Security
 
