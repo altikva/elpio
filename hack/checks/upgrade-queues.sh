@@ -35,10 +35,16 @@ expect() {
     echo "ok: $2: $kind: distinct and total deliveries: $(received "$kind-")"
   done
 }
-# Whether KEDA starts a dispatcher that rests at zero, told and not judged.
+# Whether a dispatcher that rests at zero starts: told for the published version, judged for this one.
 from_zero() {
   local kind told=""
-  sleep 60
+  if [ "$1" = "$OLD" ]; then
+    sleep 60
+  else
+    for kind in rabbit nats; do
+      until_ok 240 "$1: the $kind task that rests at zero handles its message" got "zero-$kind" 1
+    done
+  fi
   for kind in rabbit nats; do
     told="$told; $kind delivered $(received "zero-$kind" | cut -d' ' -f1) of 1, ScaledObject ready: $(field "scaledobject/zero-$kind" '{.status.conditions[?(@.type=="Ready")].status} {.status.conditions[?(@.type=="Ready")].message}')"
   done

@@ -57,6 +57,12 @@ on 0.3.6. [Upgrade Elpio, and go back](guides/upgrade.md) has the commands.
   Kubernetes and the image. A service of which no pod has started since its last change stays ready, with the
   reason `NotStarted`. `elpio status` shows the reason and the message. The role of the operator gets the right
   to list the pods: with a role of your own, add `list` on `pods`, or the state stays `NotStarted`.
+- A NATS task that rests at zero, the default, never started with KEDA 2.20 or 2.21, and its messages waited:
+  KEDA reads a consumer that only a dispatcher creates. The operator now starts one dispatcher for it, then KEDA
+  stops it. **The tasks that waited start after the upgrade, and handle the messages that their stream still
+  holds.** The same goes when the NATS server comes after the task, or when the consumer of a task at rest was
+  deleted. While the server does not answer, each NATS task at zero keeps one pod that tries again. With an
+  earlier version, set `minReplicas` to 1, wait for the task to be ready, then set it back to 0.
 - Applying `deploy/webhook/webhook.yaml` again emptied the list of allowed registries, which let every image in.
   The file now leaves `ELPIO_ALLOWED_REGISTRIES` out, so a list set with `kubectl set env` after this file stays.
   **Over a file of 0.3.5 or earlier, the first change of file still removes the list**: write yours in the new
