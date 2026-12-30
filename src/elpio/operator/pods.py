@@ -52,17 +52,20 @@ def _why_stuck(deployment: Dict[str, Any], name: str, namespace: str) -> Optiona
         since = {c["type"]: c.get("lastTransitionTime") for c in status.get("conditions") or [] if c["status"] == "False"}
         if _too_long(since.get("PodScheduled")):
             # The message of the scheduler describes the nodes, which a tenant has no right to read.
-            return f"no node has taken it for {_minutes()}, image {image}"
+            return f"its pod does not start: no node has taken it for more than {_minutes()}, image {image}"
         for container in status.get("containerStatuses") or []:
             state = container.get("state") or {}
             waiting = state.get("waiting") or {}
             if waiting.get("reason", "") not in _USUAL:
-                return f"{waiting['reason']}, image {image}"
+                return f"its pod does not start: {waiting['reason']}, image {image}"
             # "Ready" is false from the creation of the pod, so the pull of the image counts in it.
             # The container can also have run well for days before its probe fails.
             started = (state.get("running") or {}).get("startedAt")
             if _too_long(started) and _too_long(since.get("Ready")):
-                return f"it runs, and has not been ready for {_minutes()}, image {image}"
+                return (
+                    f"its pod is not ready: it has been running for more than {_minutes()}, "
+                    f"and its readiness probe does not pass, image {image}"
+                )
     return None
 
 
@@ -95,7 +98,7 @@ def start_condition(
         why = _why_stuck(deployment, name, namespace)
         if why:
             before = ". The version before still answers" if available else ""
-            return condition("Ready", False, reason=CANNOT_START, message=f"its pod does not start: {why}{before}")
+            return condition("Ready", False, reason=CANNOT_START, message=f"{why}{before}")
     if shown.get("reason") in (STARTED, CANNOT_START):
         # Asleep, on its way, or between two attempts of Kubernetes: nothing new.
         return {key: value for key, value in shown.items() if key != "lastTransitionTime"}

@@ -139,4 +139,4 @@ def never_ready():
 def test_the_state_says_that_a_pod_waits_too_long(never_ready):
     # Three minutes, then a turn of the timer, and the time to start the pods.
     _until((False, "PodCannotStart"), 300, "no node has taken it", name="no-node")
-    _until((False, "PodCannotStart"), 60, "has not been ready", name="never-ready")
+    _until((False, "PodCannotStart"), 60, "its readiness probe does not pass", name="never-ready")
