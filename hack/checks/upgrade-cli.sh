@@ -135,3 +135,38 @@ kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"env\":[{\"name\"
 until_ok 180 "a change to the service goes through" answers hello / "Hello $VERSION"
 elpio status hello -n "$NS"
 note "elpio install: $OLD to $VERSION, service kept"
+
+step "The CRDs go before the service, with the operator in place"
+crds_gone() {
+  local names
+  names=$(kubectl get crd -o name) && ! grep -q 'elpio\.io' <<<"$names"
+}
+service_gone() {
+  local names
+  names=$(kubectl get ksvc -n "$NS" -o name) && [ -z "$names" ]
+}
+kubectl delete -f "$PRODUCT_DIR/deploy/crds" --wait=false
+until_ok 120 "the CRDs are gone" crds_gone
+until_ok 120 "what the service made is gone" service_gone
+note "the deletion of the CRDs ends with the operator in place"
+
+step "The operator goes first, and comes back"
+elpio install
+operator_runs "$VERSION"
+kubectl apply -n "$NS" -f - <<EOF
+apiVersion: elpio.io/v1alpha1
+kind: ElpioService
+metadata: { name: hello }
+spec:
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
+EOF
+until_ok 300 "the service is Ready" is esvc/hello '{.status.ready}' true
+kubectl delete deploy/elpio-operator -n elpio-system --cascade=foreground
+kubectl delete -f "$PRODUCT_DIR/deploy/crds" --wait=false
+sleep 15
+# Without this, the end of the step would prove nothing.
+if crds_gone; then fail "the CRDs went without the operator: this check is out of date"; fi
+kubectl apply -f "$PRODUCT_DIR/deploy/operator"
+until_ok 180 "the CRDs are gone" crds_gone
+until_ok 120 "what the service made is gone" service_gone
+note "an operator that is put back ends the deletion of the CRDs"
