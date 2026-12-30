@@ -376,6 +376,7 @@ def on_delete(name, namespace, logger, **_):
 # Importing these modules registers their kopf handlers when the operator loads
 # this entrypoint (`kopf run -m elpio.operator.handlers`).
 from elpio.operator import (  # noqa: E402,F401
+    crds,
     function_handlers,
     task_handlers,
     tenant_handlers,

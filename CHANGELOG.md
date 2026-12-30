@@ -49,6 +49,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 - With the KEDA engine, a service stayed ready when no node took its pod, or when its pod ran and its readiness
   probe never passed. After three minutes, `Ready` is now `False`, with the reason `PodCannotStart` and which of
   the two it is. A service that needs longer to start has it in the meantime, and it ends when the pod is ready.
+- Deleting the CRDs waited for ever when the operator, or the CRDs, went before the services. The operator now ends
+  this deletion, also when it is put back afterwards.
 
 ## [0.3.5] - 2026-12-29
 

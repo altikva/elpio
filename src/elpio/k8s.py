@@ -233,11 +233,11 @@ def read_object(obj: Dict[str, Any], dyn: Optional["dynamic.DynamicClient"] = No
 def list_objects(
     api_version: str,
     kind: str,
-    namespace: str,
+    namespace: Optional[str],
     label_selector: str,
     dyn: Optional["dynamic.DynamicClient"] = None,
 ) -> List[Dict[str, Any]]:
-    """List the objects of a namespace that match a label selector."""
+    """List the objects that match a label selector, in a namespace or, with ``None``, in all."""
     dyn = dyn or client()
     api = dyn.resources.get(api_version=api_version, kind=kind)
     return api.get(namespace=namespace, label_selector=label_selector).to_dict().get("items") or []

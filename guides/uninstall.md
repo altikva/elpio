@@ -9,8 +9,8 @@ kubectl get elpioservices,elpiofunctions,elpiotasks,elpiotenants -A
 ```
 
 **Keep the order: the services, then the CRDs, then the operator.** If the CRDs or the operator go before the
-services, the deletion waits for ever: only the operator ends the deletion of a service, and it no longer can
-once the CRDs are being deleted.
+services, the deletion can wait for ever: only the operator ends the deletion of a service. Up to 0.3.6, it no
+longer can once the CRDs are being deleted.
 
 ## 1. The services, with what they made
 
@@ -60,8 +60,9 @@ kubectl delete secret hello-tls -n default
 
 ## The deletion of the CRDs does not end
 
-The CRDs or the operator went before the services. Putting the operator back does not help. In another
-terminal, list the services that wait:
+The CRDs or the operator went before the services. After 0.3.6, the operator ends this deletion by itself, in less
+than a minute: if it is gone, put it back. Up to 0.3.6, putting it back does not help. In another terminal, list
+the services that wait:
 
 ```bash
 kubectl get elpioservices -A
