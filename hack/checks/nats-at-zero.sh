@@ -142,6 +142,12 @@ until_ok 120 "and the task is ready" says absent Reconciled
 step "A consumer deleted while the task rests"
 until_ok 180 "a task without a message is ready" says quiet Reconciled
 until_ok 420 "and goes back to zero" replicas quiet 0
+# Any change of size changes the generation. Longer than several looks of KEDA and of the operator.
+rested=$(field deploy/quiet '{.metadata.generation}')
+sleep 120
+is deploy/quiet '{.metadata.generation} {.spec.replicas}' "$rested 0" || fail "a task without a message does not stay at zero"
+says quiet Reconciled || fail "a task that rests is no longer ready"
+echo "ok: a task without a message stays at zero"
 queues forget nats-server quiet
 queues publish nats-server quiet
 until_ok 240 "the task creates its consumer again and handles the message" delivered quiet
