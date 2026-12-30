@@ -92,6 +92,8 @@ kubectl wait --for=condition=Ready elpioservice/hello -n default --timeout=240s
 elpio status hello
 ```
 
+To deploy a new version, change the file and run `elpio deploy -f hello.yaml` again.
+
 ## 4. Send the first request
 
 The requests go to the entrance of the engine, which finds the service by the `Host` header. On a cluster
@@ -125,8 +127,10 @@ kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout
 ```
 
 It needs a `ClusterIssuer`, the authority that signs. For a public domain, use one that visitors already
-trust, such as [Let's Encrypt](https://cert-manager.io/docs/configuration/acme/). To try, make an authority
-of your own, which only your `curl` will know:
+trust, such as [Let's Encrypt](https://cert-manager.io/docs/configuration/acme/). With Knative and Kourier,
+give the issuer a [DNS-01](https://cert-manager.io/docs/configuration/acme/dns01/) solver: Elpio makes the
+`Certificate` itself, and Knative only routes the HTTP-01 challenges of its own certificates. To try, make an
+authority of your own, which only your `curl` will know:
 
 ```bash
 cat > company-ca.yaml <<'EOF'
