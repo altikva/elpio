@@ -32,7 +32,7 @@ from typing import Any, Dict, Optional, Tuple
 
 import kopf
 
-from elpio.k8s import ApplyFailed, get_object
+from elpio.k8s import ApplyFailed, get_object, merge_object
 from elpio.models.task import GROUP, PLURAL, VERSION, TaskSpec
 from elpio.operator.common import (
     NAME_TAKEN,
@@ -41,6 +41,7 @@ from elpio.operator.common import (
     brief_errors,
     child_ready,
     owner_reference,
+    ready_condition,
     ready_reason,
     refuse,
     show_applied,
@@ -56,6 +57,7 @@ _START_SECONDS = 90
 _URL_SAFE = re.compile(rb"[A-Za-z0-9._~!*+,;=-]*")
 
 _ROLLOUT = "DispatcherUpdated"
+_NOT_WATCHED = "QueueNotWatched"
 
 State = Tuple[bool, str, str]
 
@@ -209,7 +211,14 @@ def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> S
     if spec.minReplicas == 0 and not child_ready(
         get_object("keda.sh/v1alpha1", "ScaledObject", name, namespace)
     ):
-        return False, "QueueNotWatched", (
+        # The state stays the same while that dispatcher runs: the timer starts it once.
+        if spec.broker.type == "nats":
+            return False, _NOT_WATCHED, (
+                f"KEDA cannot watch the queue {spec.queue} yet. It reads a consumer that the dispatcher creates "
+                f"in NATS, so one dispatcher is started for that. If this lasts, kubectl logs deployment/{name} "
+                f"and kubectl describe scaledobject {name} say why; minReplicas set to 1 or more does without KEDA"
+            )
+        return False, _NOT_WATCHED, (
             f"KEDA cannot watch the queue {spec.queue} yet, so no dispatcher starts. If this lasts, "
             f"kubectl describe scaledobject {name} says why; minReplicas set to 1 or more does without KEDA"
         )
@@ -222,6 +231,33 @@ def _task_state(name: str, namespace: str, spec: TaskSpec, was_ready: bool) -> S
     if spec.broker.type == "rabbitmq" and not (auth.username or env_names(spec)):
         message += "; broker.auth is not set, so RabbitMQ gets its default account, guest"
     return True, "Reconciled", message
+
+
+def _start_for_nats(name: str, namespace: str, logger) -> None:
+    """Start one dispatcher for a NATS task that rests at zero and that KEDA cannot read.
+
+    KEDA reads the consumer of the queue, which only a dispatcher creates. Without it,
+    a recent KEDA reports an error and never starts the first one: the messages would wait
+    for ever. While the error lasts KEDA leaves the size alone, so this dispatcher
+    stays until the consumer is there, also when NATS comes later; then KEDA stops it.
+    """
+    scaled = get_object("keda.sh/v1alpha1", "ScaledObject", name, namespace)
+    # Neither "Unknown" nor no answer yet: KEDA has looked, and failed.
+    if ready_condition(scaled).get("status") != "False":
+        return
+    deployment = _own_dispatcher(name, namespace)
+    if not deployment or deployment["spec"].get("replicas"):
+        return
+    # With its version: KEDA may have started some since it was read.
+    version = deployment["metadata"].get("resourceVersion")
+    body = {"metadata": {"resourceVersion": version}, "spec": {"replicas": 1}}
+    try:
+        merge_object("apps/v1", "Deployment", name, namespace, body)
+    except Exception as exc:
+        if getattr(exc, "status", None) != 409:
+            raise
+        return
+    logger.info("ElpioTask %s/%s: one dispatcher started to create its consumer in NATS", namespace, name)
 
 
 def _tell_unverified(patch, status, spec: TaskSpec, body) -> None:
@@ -312,10 +348,14 @@ def settle_task(spec, status, name, namespace, patch, logger, body, **_):
         elif rollout["reason"].endswith("Stuck"):
             kopf.warn(body, reason=rollout["reason"], message=rollout["message"])
 
-    state = _task_state(name, namespace, TaskSpec.from_cr(dict(spec)), bool(status.get("ready")))
+    parsed = TaskSpec.from_cr(dict(spec))
+    state = _task_state(name, namespace, parsed, bool(status.get("ready")))
     ready, reason, message = state
     known = _shown(status, "Ready")
     if (ready, reason, message) == (status.get("ready"), known.get("reason"), known.get("message")):
+        # Seen twice in a row: not an error of a moment.
+        if reason == _NOT_WATCHED and parsed.broker.type == "nats":
+            _start_for_nats(name, namespace, logger)
         return
     logger.info("ElpioTask %s/%s: %s", namespace, name, reason)
     _write_state(patch, status, state)

@@ -2097,6 +2097,72 @@ def test_task_that_keda_cannot_watch_says_what_to_change(cluster, events):
     assert events[0]["reason"] == "QueueNotWatched"
 
 
+NATS_SPEC = {**TASK_SPEC, "broker": {"type": "nats", "address": "nats:4222"}}
+
+
+def _settle_twice(spec=NATS_SPEC):
+    """Two passes of the timer: the second one finds the state that the first one wrote."""
+    patch = kopf.Patch()
+    _settle_task(patch, spec=spec)
+    _settle_task(kopf.Patch(), spec=spec, status=dict(patch.status))
+    return patch
+
+
+def test_a_nats_task_that_keda_cannot_watch_gets_one_dispatcher(cluster, events):
+    _seed_task(cluster, watched="False")
+    cluster.objects[("apps/v1", "Deployment", "hello")]["metadata"]["resourceVersion"] = "7"
+    patch = kopf.Patch()
+    _settle_task(patch, spec=NATS_SPEC)
+    assert _ready_reason(patch) == "QueueNotWatched"
+    assert "one dispatcher is started" in _conditions(patch)["Ready"]["message"]
+    assert not cluster.merged
+    _settle_task(kopf.Patch(), spec=NATS_SPEC, status=dict(patch.status))
+    assert cluster.merged == [("hello", {"metadata": {"resourceVersion": "7"}, "spec": {"replicas": 1}})]
+
+
+@pytest.mark.parametrize("watched", ["True", "Unknown"])
+def test_a_nats_task_waits_for_the_answer_of_keda(cluster, events, watched):
+    _seed_task(cluster, watched=watched)
+    _settle_twice()
+    assert not cluster.merged
+
+
+def test_a_nats_task_whose_dispatcher_runs_keeps_its_size(cluster, events):
+    _seed_task(cluster, watched="False", replicas=1)
+    _settle_twice()
+    assert not cluster.merged
+
+
+def test_a_nats_task_leaves_alone_the_deployment_of_someone_else(cluster, events):
+    _seed_task(cluster, watched="False")
+    cluster.objects[("apps/v1", "Deployment", "hello")]["metadata"]["labels"] = {}
+    _settle_twice()
+    assert not cluster.merged
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        TASK_SPEC,
+        {**NATS_SPEC, "minReplicas": 1},
+        {**NATS_SPEC, "broker": {**NATS_SPEC["broker"], "auth": {"secretName": "gone", "passwordEnv": "P"}}},
+    ],
+)
+def test_no_dispatcher_is_started_when_it_would_not_help(cluster, events, spec):
+    _seed_task(cluster, watched="False")
+    _settle_twice(spec)
+    assert not cluster.merged
+
+
+def test_a_size_that_keda_changed_meanwhile_is_kept(cluster, events):
+    _seed_task(cluster, watched="False")
+    cluster.errors["merge"] = ApiException(status=409)
+    _settle_twice()
+    cluster.errors["merge"] = ApiException(status=403)
+    with pytest.raises(kopf.TemporaryError):
+        _settle_twice()
+
+
 def _roll(cluster, image="dispatcher:2", old=1, new=1, available=1, stuck=False, seen=True):
     """The Deployment of the task while Kubernetes replaces its pods."""
     progress = {"type": "Progressing", "status": "False" if stuck else "True"}
