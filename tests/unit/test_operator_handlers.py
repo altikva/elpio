@@ -623,14 +623,20 @@ def _slow_pod(cluster, *, started=None, scheduled=True, not_ready=0.0):
 @pytest.mark.parametrize(
     "pod, why",
     [
-        ({"scheduled": 4, "not_ready": 4}, "no node has taken it for 3 minutes"),
-        ({"started": 4, "not_ready": 5}, "it runs, and has not been ready for 3 minutes"),
+        (
+            {"scheduled": 4, "not_ready": 4},
+            "its pod does not start: no node has taken it for more than 3 minutes",
+        ),
+        (
+            {"started": 4, "not_ready": 5},
+            "its pod is not ready: it has been running for more than 3 minutes, "
+            "and its readiness probe does not pass",
+        ),
     ],
 )
 def test_keda_service_whose_pod_waits_too_long_is_not_ready(on_keda, cluster, pod, why):
     _slow_pod(cluster, **pod)
-    message = f"its pod does not start: {why}, image {IMAGE}"
-    assert on_keda() == ("False", "PodCannotStart", message)
+    assert on_keda() == ("False", "PodCannotStart", f"{why}, image {IMAGE}")
 
     _pods(cluster, (IMAGE, ""), available=1)
     assert on_keda()[:2] == ("True", "Reconciled")
