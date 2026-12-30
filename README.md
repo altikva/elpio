@@ -263,7 +263,8 @@ state follows within 15 seconds. With Knative, each version is started once befo
 
 `PodCannotStart` shows at once when Kubernetes reports an error of the container, such as an image that does not
 exist. It takes three minutes when no node takes the pod, or when the pod runs and its readiness probe does not
-pass. A service that needs longer to start has it in the meantime, and it ends when the pod is ready.
+pass. A service that needs longer to start has it in the meantime, and it ends when the pod is ready. It is the
+same on a cluster that adds nodes on demand, when the new node takes more than three minutes to arrive.
 `kubectl describe pods -l elpio.io/service=<name>` tells more.
 
 ## Security
