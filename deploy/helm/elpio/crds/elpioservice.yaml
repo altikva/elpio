@@ -152,6 +152,13 @@ spec:
                       type: string
                       enum: [concurrency, rps, cpu]
                       default: concurrency
+                    startOnDeploy:
+                      type: boolean
+                      default: false
+                      description: >-
+                        KEDA engine: start one pod for each new version, before any
+                        request, to know whether it starts. Ready is False until
+                        then. Knative does it in any case.
                 ingress:
                   type: object
                   properties:
@@ -196,6 +203,8 @@ spec:
                 engine: { type: string }
                 url: { type: string }
                 observedGeneration: { type: integer }
+                triedPodSpec: { type: string }
+                startingSince: { type: string }
                 conditions:
                   type: array
                   items:

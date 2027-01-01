@@ -163,6 +163,8 @@ class Scaling(BaseModel):
     maxScale: int = 0
     target: int = 100
     metric: Literal["concurrency", "rps", "cpu"] = "concurrency"
+    # With the KEDA engine; Knative does it in any case.
+    startOnDeploy: bool = False
 
 
 class Ingress(BaseModel):

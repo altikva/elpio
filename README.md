@@ -255,6 +255,7 @@ The `REASON` that `elpio status` shows, from the `Ready` condition, tells what i
 |--------|---------|---------|
 | `NotStarted` | `true` | KEDA engine only: a request can wake the service, but no pod has started since the last change of the spec |
 | `Reconciled` | `true` | a pod of this version has started; the service can be asleep since |
+| `Starting` | `false` | KEDA engine with `startOnDeploy` only: this version is being started for the first time |
 | `PodCannotStart` | `false` | its pod does not start: the message has the reason of Kubernetes and the image. It ends by itself when a pod starts, or when the spec changes |
 
 **`kubectl wait --for=condition=Ready` does not prove the image with the KEDA engine**: nothing starts a pod
@@ -267,6 +268,22 @@ of the image, the state says `Progressing` while it starts, then `Reconciled` or
 exist. It takes three minutes when no node takes the pod, or when the pod runs and its readiness probe does not
 pass. A service that needs longer to start has it in the meantime, and it ends when the pod is ready. It is the
 same on a cluster that adds nodes on demand, when the new node takes more than three minutes to arrive.
+**To know it before the first request, with the KEDA engine**, set `scaling.startOnDeploy: true` on the service.
+Each new version is then started once: `Ready` is `False` with the reason `Starting`, until a pod is ready or cannot
+start, and `kubectl wait --for=condition=Ready` proves the image. The service then goes to sleep as usual.
+
+- Each new version really starts, before any request: what it does when it starts, such as a migration or a job,
+  runs at each deployment.
+- The setting warns, it does not protect. The version before goes on answering while it is awake. Once the service
+  is asleep, the next request wakes the new version, even one that fails.
+- A new version is a change of `image`, `port`, `env`, `envFrom`, `resources`, `readinessProbe`, `serviceAccount` or
+  `unprivileged`. The content of a `Secret` and an image pushed again under the same tag are not seen.
+- A start has ten minutes. After three, a pod that is not ready shows `PodCannotStart`, and it can still succeed.
+  After ten, the service goes to sleep and keeps that state until a request wakes it or a new version comes.
+
+It is off by default. It has no effect with Knative, which does it in any case, nor on a service that is never at
+zero: `minScale` of 1 or more, or the `cpu` metric.
+
 To know more, describe the pods: `kubectl describe pods -l elpio.io/service=<name>` with the KEDA engine,
 `kubectl describe pods -l serving.knative.dev/service=<name>` with Knative.
 

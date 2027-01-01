@@ -11,7 +11,8 @@
 The autoscaler is ready whatever the image is worth, and a service at zero has no pod to look
 at. So the ``Ready`` condition keeps what was last seen: ``NotStarted`` until a pod of the
 current version runs, ``Reconciled`` after that, asleep or not, and ``PodCannotStart`` when
-its pods do not start, until one does or until the spec changes.
+its pods do not start, until one does or until the spec changes. With ``scaling.startOnDeploy``,
+``Starting`` takes the place of ``NotStarted``.
 
 Knative starts each version once before it says that it is ready, so there the pods are only read
 to say why a version does not start.
@@ -27,6 +28,7 @@ from elpio.status import condition
 
 STARTED = "Reconciled"
 NOT_STARTED = "NotStarted"
+STARTING = "Starting"
 CANNOT_START = "PodCannotStart"
 
 # A container waits for these in a normal start.
@@ -113,11 +115,12 @@ def revision_condition(
 
 
 def start_condition(
-    name: str, namespace: str, shown: Optional[Dict[str, Any]], engine_name: str
+    name: str, namespace: str, shown: Optional[Dict[str, Any]], engine_name: str, starting: bool = False
 ) -> Dict[str, Any]:
     """The ``Ready`` condition of a service whose autoscaler is ready.
 
-    ``shown`` is the condition that the service has for the same spec, if any.
+    ``shown`` is the condition that the service has for the same spec, if any. ``starting`` is
+    for a version that is being started without waiting for a request.
     """
     shown = shown or {}
     served = f"served by the {engine_name} engine"
@@ -142,6 +145,9 @@ def start_condition(
     if shown.get("reason") in (STARTED, CANNOT_START):
         # Asleep, on its way, or between two attempts of Kubernetes: nothing new.
         return {key: value for key, value in shown.items() if key != "lastTransitionTime"}
+    if starting:
+        before = ". The version before still answers" if available else ""
+        return condition("Ready", False, reason=STARTING, message=f"this version is starting{before}")
     return condition(
         "Ready",
         True,

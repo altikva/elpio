@@ -13,6 +13,9 @@ All notable changes to Elpio are documented here. Format loosely follows
 - `ElpioService`: `unprivileged: true` runs the container as a user other than root, without Linux capabilities,
   without a way to gain privileges, and with the default seccomp profile of the runtime. It is off by default, and
   works with both engines. It needs the new CRD: `helm upgrade` does not change the CRDs, apply them first.
+- `ElpioService`: `scaling.startOnDeploy: true` starts each new version once with the KEDA engine, before any
+  request, and `Ready` says whether it starts. It is off by default. Each new version then really runs at each
+  deployment, with what it does when it starts. It needs the new CRD too.
 
 ### Fixed
 - `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on

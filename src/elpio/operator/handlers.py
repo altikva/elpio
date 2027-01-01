@@ -54,7 +54,16 @@ from elpio.operator.common import (
     show_applied,
     show_not_applied,
 )
-from elpio.operator.pods import CANNOT_START, revision_condition, start_condition
+from elpio.operator.first_start import (
+    LONGEST,
+    keep_one_pod,
+    let_sleep,
+    pod_hash,
+    starting_since,
+    too_long,
+    wanted,
+)
+from elpio.operator.pods import CANNOT_START, STARTED, STARTING, revision_condition, start_condition
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -192,7 +201,12 @@ def _url(
 
 
 def _ready_state(
-    engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, shown: Optional[Dict[str, Any]]
+    engine: ServingEngine,
+    spec: ElpioServiceSpec,
+    name: str,
+    namespace: str,
+    shown: Optional[Dict[str, Any]],
+    starting: bool = False,
 ) -> Dict[str, Any]:
     """The ``Ready`` condition, from the child of the engine and from the pods."""
     api_version, kind = _primary_child_ref(engine, spec)
@@ -204,7 +218,7 @@ def _ready_state(
         )
     if engine.name == "keda":
         # Knative tries each version once before it says that it is ready.
-        return start_condition(name, namespace, shown, engine.name)
+        return start_condition(name, namespace, shown, engine.name, starting)
     return condition("Ready", True, reason="Reconciled", message=f"served by the {engine.name} engine")
 
 
@@ -281,14 +295,23 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
             "uid": meta["uid"],
             "logger": logger,
         }
+        # What was seen of the pods of another spec says nothing of this one.
+        shown, same = _shown(status, "Ready"), status.get("observedGeneration") == meta.get("generation")
+        since = starting_since(parsed, engine.name, status, (shown or {}).get("reason"), same)
+        if since or status.get("startingSince"):
+            # Before the apply: one that fails half way must not keep a pod for ever.
+            patch.status["startingSince"] = since
+        if since:
+            keep_one_pod(objects)
         if engine.name == "keda":
             take_over_autoscaler(objects, logger)
         apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
         remove_stale(engine.replaceable, objects, **mine)
 
-        # What was seen of the pods of another spec says nothing of this one.
-        same = status.get("observedGeneration") == meta.get("generation")
-        state = _ready_state(engine, parsed, name, namespace, _shown(status, "Ready") if same else None)
+        if wanted(parsed, engine.name) and status.get("triedPodSpec") == pod_hash(parsed):
+            # Another spec, and the same pod: it is not started again, so what was seen of it stays.
+            same = True
+        state = _ready_state(engine, parsed, name, namespace, shown if same else None, bool(since))
         ready = state["status"] == "True"
         domain = _domain_condition(engine, parsed, namespace)
 
@@ -297,6 +320,8 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
         patch.status["conditions"] = _merged(status, state, domain)
+        if since or (engine.name == "keda" and state["reason"] == STARTED):
+            patch.status["triedPodSpec"] = pod_hash(parsed)
         show_applied(patch, status)
     except ApplyFailed as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
@@ -333,7 +358,22 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
     parsed = ElpioServiceSpec.from_cr(dict(spec))
     engine = get_engine()
     before = _shown(status, "Ready")
-    state = _ready_state(engine, parsed, name, namespace, before)
+    since = status.get("startingSince")
+    state = _ready_state(engine, parsed, name, namespace, before, bool(since))
+    # Until reconcile has seen the last spec, the pods are those of the one before.
+    current = status.get("observedGeneration") == (body.get("metadata") or {}).get("generation")
+    if since and ((current and state["reason"] == STARTED) or too_long(since)):
+        let_sleep(name, namespace)
+        patch.status["startingSince"] = None
+        logger.info("ElpioService %s/%s first start is over: %s", namespace, name, state["reason"])
+        if state["reason"] == STARTING:
+            minutes = int(LONGEST.total_seconds() // 60)
+            state = condition(
+                "Ready", False, reason=CANNOT_START, message=f"no pod of this version was ready within {minutes} minutes"
+            )
+    tried = pod_hash(parsed)
+    if engine.name == "keda" and current and state["reason"] == STARTED and status.get("triedPodSpec") != tried:
+        patch.status["triedPodSpec"] = tried
     ready = state["status"] == "True"
 
     domain = _domain_condition(engine, parsed, namespace)

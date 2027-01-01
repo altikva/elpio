@@ -37,7 +37,7 @@ FULL_SERVICE = {
     ],
     "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "1Gi"}},
     "readinessProbe": {"path": "/healthz", "initialDelaySeconds": 1},
-    "scaling": {"minScale": 1, "maxScale": 5, "target": 50, "metric": "rps"},
+    "scaling": {"minScale": 1, "maxScale": 5, "target": 50, "metric": "rps", "startOnDeploy": True},
     "ingress": {"host": "api.example.com", "tls": True},
     "serviceAccount": "api",
     "unprivileged": True,

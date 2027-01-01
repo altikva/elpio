@@ -179,3 +179,10 @@ def test_only_the_build_pods_get_a_volume_group():
         "podTemplate": {"securityContext": {"fsGroup": 65532}}
     }
     assert "securityContext" not in str(by["ElpioService"])
+
+
+def test_the_service_of_a_function_only_has_the_scaling_fields_of_a_function():
+    """A CRD of the service that is older than the operator refuses a field that it does not know."""
+    spec = FunctionSpec.from_cr({"source": {"git": {"url": "u"}}, "runtime": "python", "image": "a:1"})
+    scaling = render_service("fn", "demo", spec)["spec"]["scaling"]
+    assert set(scaling) == {"minScale", "maxScale", "target", "metric"}

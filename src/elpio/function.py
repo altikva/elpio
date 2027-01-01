@@ -115,7 +115,8 @@ def _elpio_service(
     svc_spec: Dict[str, Any] = {
         "image": ImageRef.coerce(_pinned_image(spec.image, digest)).model_dump(exclude_none=True),
         "port": spec.port,
-        "scaling": spec.scaling.model_dump(),
+        # The CRD of a function does not have this field, and the one of a service can be older.
+        "scaling": spec.scaling.model_dump(exclude={"startOnDeploy"}),
     }
     if spec.env:
         svc_spec["env"] = [{"name": e.name, "value": e.value} for e in spec.env]

@@ -2972,3 +2972,214 @@ def test_keda_service_repeats_why_kubernetes_refuses_its_container(on_keda, clus
         "its pod does not start: CreateContainerConfigError "
         f"(container has runAsNonRoot and image will run as root), image {IMAGE}"
     )
+
+
+ON_DEPLOY = {**SERVICE_SPEC, "scaling": {"startOnDeploy": True}}
+SCALED = ("keda.sh/v1alpha1", "ScaledObject", "hello")
+
+
+@pytest.fixture
+def deploys(monkeypatch, cluster, events):
+    """Run the handlers on a KEDA service, and keep its status and its minimum as the cluster would."""
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    cluster.seed(*SCALED, _ready_child())
+    cluster.minimum = None
+
+    class Service:
+        status, generation, spec = {}, 1, ON_DEPLOY
+
+        def _run(self, handler, **kwargs):
+            patch = kopf.Patch()
+            common = {"name": "hello", "namespace": "demo", "patch": patch, "logger": LOG}
+            body = {"metadata": {"name": "hello", "generation": self.generation}}
+            cluster.applied.clear()
+            cluster.merged.clear()
+            try:
+                handler(spec=self.spec, status=dict(self.status), body=body, **common, **kwargs)
+            finally:
+                self.status = {k: v for k, v in {**self.status, **patch.status}.items() if v is not None}
+                for obj in cluster.applied:
+                    if obj["kind"] == "ScaledObject":
+                        cluster.minimum = obj["spec"]["minReplicaCount"]
+                for _name, body in cluster.merged:
+                    cluster.minimum = body["spec"]["minReplicaCount"]
+            return self.shown()
+
+        def shown(self):
+            ready = next(c for c in self.status["conditions"] if c["type"] == "Ready")
+            return ready["status"], ready["reason"], cluster.minimum
+
+        def message(self):
+            return next(c for c in self.status["conditions"] if c["type"] == "Ready")["message"]
+
+        def turn(self):
+            return self._run(handlers.settle_service)
+
+        def restart(self):
+            return self._run(handlers.reconcile, meta={**META, "generation": self.generation})
+
+        def change(self, **spec):
+            self.spec, self.generation = {**self.spec, **spec}, self.generation + 1
+            return self.restart()
+
+        def began(self, minutes):
+            ago = datetime.now(timezone.utc) - timedelta(minutes=minutes)
+            self.status["startingSince"] = ago.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    return Service()
+
+
+def _proved(deploys, cluster):
+    """A service whose version was started, then went to sleep."""
+    _pods(cluster)
+    assert deploys.restart() == ("False", "Starting", 1)
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert deploys.turn() == ("True", "Reconciled", 0)
+    _pods(cluster)
+    assert deploys.turn() == ("True", "Reconciled", 0)
+
+
+def test_start_on_deploy_starts_a_version_once(deploys, cluster):
+    _proved(deploys, cluster)
+    assert "startingSince" not in deploys.status
+    # The operator starts again: no second start.
+    assert deploys.restart() == ("True", "Reconciled", 0)
+    # A new version has its own.
+    assert deploys.change(image="ghcr.io/acme/hello:2") == ("False", "Starting", 1)
+
+
+def test_start_on_deploy_goes_on_when_the_operator_starts_again(deploys, cluster):
+    _pods(cluster)
+    deploys.restart()
+    deploys.began(4)
+    since = deploys.status["startingSince"]
+    assert deploys.restart() == ("False", "Starting", 1)
+    assert deploys.status["startingSince"] == since
+
+
+def test_start_on_deploy_does_not_cut_a_slow_start(deploys, cluster, events):
+    _pods(cluster)
+    deploys.restart()
+    _slow_pod(cluster, started=4, not_ready=4)
+    deploys.began(4)
+    events.clear()
+    assert deploys.turn() == ("False", "PodCannotStart", 1)
+    assert [e["reason"] for e in events] == ["PodCannotStart"]
+    assert deploys.restart() == ("False", "PodCannotStart", 1)
+
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert deploys.turn() == ("True", "Reconciled", 0)
+
+
+def test_start_on_deploy_gives_up_after_ten_minutes(deploys, cluster):
+    _pods(cluster)
+    deploys.restart()
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    deploys.began(9)
+    assert deploys.turn() == ("False", "PodCannotStart", 1)
+    deploys.began(10)
+    assert deploys.turn() == ("False", "PodCannotStart", 0)
+    _pods(cluster)
+    assert deploys.turn() == ("False", "PodCannotStart", 0)
+    assert deploys.restart() == ("False", "PodCannotStart", 0)
+
+
+def test_start_on_deploy_says_when_no_pod_was_seen_in_ten_minutes(deploys, cluster):
+    _pods(cluster)
+    deploys.restart()
+    deploys.began(10)
+    assert deploys.turn() == ("False", "PodCannotStart", 0)
+    assert deploys.message() == "no pod of this version was ready within 10 minutes"
+    assert deploys.restart() == ("False", "PodCannotStart", 0)
+
+
+def test_start_on_deploy_says_that_the_version_before_answers(deploys, cluster):
+    _pods(cluster, ("ghcr.io/acme/hello:0", ""), (IMAGE, "ContainerCreating"), updated=1, available=1)
+    assert deploys.restart() == ("False", "Starting", 1)
+    assert deploys.message() == "this version is starting. The version before still answers"
+
+
+@pytest.mark.parametrize(
+    "change", [{"ingress": {"host": "a.example.com"}}, {"scaling": {"startOnDeploy": True, "maxScale": 3}}]
+)
+def test_start_on_deploy_only_looks_at_what_makes_the_pod(deploys, cluster, change):
+    _pods(cluster)
+    deploys.restart()
+    since = deploys.status["startingSince"] = "2999-01-01T00:00:00Z"
+    assert deploys.change(**change) == ("False", "Starting", 1)
+    assert deploys.status["startingSince"] == since
+
+    _pods(cluster, (IMAGE, ""), available=1)
+    deploys.turn()
+    _pods(cluster)
+    assert deploys.change(**change, port=8080) == ("True", "Reconciled", 0)
+
+
+def test_start_on_deploy_turned_off_in_the_middle(deploys, cluster):
+    _pods(cluster)
+    deploys.restart()
+    assert deploys.change(scaling={}) == ("True", "NotStarted", 0)
+    assert "startingSince" not in deploys.status
+
+
+def test_start_on_deploy_turned_on_for_a_service_that_never_started(deploys, cluster):
+    deploys.spec = SERVICE_SPEC
+    _pods(cluster)
+    assert deploys.restart() == ("True", "NotStarted", 0)
+    assert deploys.change(scaling={"startOnDeploy": True}) == ("False", "Starting", 1)
+
+
+def test_start_on_deploy_turned_on_for_a_service_already_proved(deploys, cluster):
+    deploys.spec = SERVICE_SPEC
+    _pods(cluster)
+    deploys.restart()
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert deploys.turn() == ("True", "Reconciled", 0)
+    _pods(cluster)
+    assert deploys.change(scaling={"startOnDeploy": True}) == ("True", "Reconciled", 0)
+
+
+def test_start_on_deploy_of_a_change_that_is_refused_keeps_no_pod(deploys, cluster):
+    _proved(deploys, cluster)
+    cluster.apply_error = ApiException(status=500)
+    with pytest.raises(Exception):
+        deploys.change(image="ghcr.io/acme/hello:2")
+    cluster.apply_error = None
+    assert deploys.status["startingSince"]
+    # The pod that answers is the one of the version before.
+    _pods(cluster, (IMAGE, ""), available=1)
+    deploys.turn()
+    assert deploys.status["startingSince"]
+    deploys.began(10)
+    assert deploys.turn()[2] == 0
+    assert "startingSince" not in deploys.status
+    # Accepted at last, it has its start.
+    _pods(cluster)
+    assert deploys.restart() == ("False", "Starting", 1)
+
+
+def test_start_on_deploy_survives_an_autoscaler_deleted_by_hand(deploys, cluster):
+    _pods(cluster)
+    deploys.restart()
+    deploys.began(10)
+    cluster.errors["merge"] = ApiException(status=404)
+    deploys.turn()
+    assert "startingSince" not in deploys.status
+
+
+@pytest.mark.parametrize(
+    "scaling, minimum",
+    [({"minScale": 1}, 1), ({"metric": "cpu"}, 1), ({"startOnDeploy": False}, 0)],
+)
+def test_start_on_deploy_has_no_effect_on_a_service_that_is_never_at_zero(deploys, cluster, scaling, minimum):
+    deploys.spec = {**SERVICE_SPEC, "scaling": {"startOnDeploy": True, **scaling}}
+    _pods(cluster)
+    assert deploys.restart() == ("True", "NotStarted", minimum)
+    assert "startingSince" not in deploys.status
+
+
+def test_start_on_deploy_has_no_effect_with_knative(deploys, cluster, monkeypatch):
+    monkeypatch.setenv("ELPIO_ENGINE", "knative")
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", _ready_child())
+    assert deploys.restart()[:2] == ("True", "Reconciled")
+    assert not {"startingSince", "triedPodSpec"} & set(deploys.status)
