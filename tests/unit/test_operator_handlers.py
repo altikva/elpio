@@ -3269,6 +3269,8 @@ def test_a_tenant_says_that_its_namespace_before_is_still_there(cluster, deleted
     third = kopf.Patch()
     _reconcile_tenant(third, {}, status=dict(second.status))
     assert _message(third) == "namespace acme provisioned"
+
+
 ROOT = 'container has runAsNonRoot and image will run as root (pod: "hello-1_demo(5f0c)", container: hello)'
 
 
@@ -3358,6 +3360,10 @@ def test_knative_service_forgets_a_failure_when_its_spec_changes(on_knative, clu
     on_knative.status["observedGeneration"] = META["generation"] - 1
     _revision(cluster, last="hello-00003")
     assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+    assert on_knative()[:2] == ("False", "Progressing")
+
+    _revision(cluster, last="hello-00003", serving="hello-00003", ready="True")
+    assert on_knative()[:2] == ("True", "Reconciled")
 
 
 def test_keda_service_repeats_why_kubernetes_refuses_its_container(on_keda, cluster):
