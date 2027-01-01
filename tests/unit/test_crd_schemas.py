@@ -40,6 +40,7 @@ FULL_SERVICE = {
     "scaling": {"minScale": 1, "maxScale": 5, "target": 50, "metric": "rps"},
     "ingress": {"host": "api.example.com", "tls": True},
     "serviceAccount": "api",
+    "unprivileged": True,
     "traffic": [{"revisionName": "api-1", "percent": 80}, {"latestRevision": True, "percent": 20}],
 }
 

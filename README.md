@@ -259,7 +259,8 @@ The `REASON` that `elpio status` shows, from the `Ready` condition, tells what i
 
 **`kubectl wait --for=condition=Ready` does not prove the image with this engine**: nothing starts a pod
 before the first request. To prove a new version, send it a request, then look at `elpio status`. The
-state follows within 15 seconds. With Knative, each version is started once before the service is ready.
+state follows within 15 seconds. With Knative, each version is started once before the service is ready,
+and only `Reconciled` and `PodCannotStart` are shown, or `Progressing` while it starts.
 
 `PodCannotStart` shows at once when Kubernetes reports an error of the container, such as an image that does not
 exist. It takes three minutes when no node takes the pod, or when the pod runs and its readiness probe does not
@@ -275,6 +276,11 @@ A few install-time knobs harden a deployment:
   example, `ghcr.io/altikva,registry.mycorp.io`) so the admission webhook only admits images
   from registries you trust. Leaving it empty accepts images from any registry, which is the
   default for the base install.
+- **Run a service without privileges.** With `unprivileged: true` in its spec, the container runs as a
+  user other than root, has no Linux capability, cannot gain privileges, and uses the default seccomp
+  profile of the runtime. It is off by default, since an image that runs as root does not start this
+  way: the service then shows `PodCannotStart` with the reason of Kubernetes. The image has to name its
+  user by a number, such as `USER 65532`: Kubernetes refuses a name, which it cannot check.
 - **Tighten admission further.** Opt in to `ELPIO_BAN_LATEST=1` to reject mutable `:latest` image
   tags, and `ELPIO_REQUIRE_REQUESTS=1` to require CPU/memory requests on every service.
 - **Admission webhook needs cert-manager.** The webhook serves over TLS, so the cluster must

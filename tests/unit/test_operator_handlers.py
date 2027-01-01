@@ -3269,3 +3269,103 @@ def test_a_tenant_says_that_its_namespace_before_is_still_there(cluster, deleted
     third = kopf.Patch()
     _reconcile_tenant(third, {}, status=dict(second.status))
     assert _message(third) == "namespace acme provisioned"
+ROOT = 'container has runAsNonRoot and image will run as root (pod: "hello-1_demo(5f0c)", container: hello)'
+
+
+def _revision(cluster, *states, last="hello-00002", serving="hello-00001", seen=1, ready="False"):
+    """A Knative service, and the pod of its last revision as ``(container, state)``."""
+    for key in [key for key in cluster.objects if key[1] == "Pod"]:
+        del cluster.objects[key]
+    child = {
+        "metadata": {"generation": 1, "ownerReferences": [{"uid": META["uid"]}]},
+        "status": {
+            "observedGeneration": seen,
+            "latestCreatedRevisionName": last,
+            "latestReadyRevisionName": serving,
+            "conditions": [{"type": "Ready", "status": ready}],
+        },
+    }
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", child)
+    if states:
+        pod = {
+            "metadata": {"labels": {"serving.knative.dev/revision": last}},
+            # Knative writes the digest of the image in the pod.
+            "spec": {"containers": [{"image": "ghcr.io/acme/hello@sha256:" + "a" * 64}]},
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "False", "lastTransitionTime": "2026-12-01T10:00:00Z"}
+                ],
+                "containerStatuses": [{"name": name, "state": state} for name, state in states],
+            },
+        }
+        cluster.seed("v1", "Pod", "hello-1", pod)
+
+
+PROXY = ("queue-proxy", {"running": {"startedAt": "2026-12-01T10:00:00Z"}})
+REFUSED = ("user-container", {"waiting": {"reason": "CreateContainerConfigError", "message": ROOT}})
+
+
+@pytest.fixture
+def on_knative(on_keda, monkeypatch):
+    monkeypatch.setenv("ELPIO_ENGINE", "knative")
+    return on_keda
+
+
+@pytest.mark.parametrize("serving, more", [(None, ""), ("hello-00001", ". The version before still answers")])
+def test_knative_service_says_why_its_last_revision_does_not_start(on_knative, cluster, events, serving, more):
+    _revision(cluster, serving=serving)
+    assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+    events.clear()
+
+    _revision(cluster, PROXY, REFUSED, serving=serving)
+    shown = on_knative()
+    assert shown == (
+        "False",
+        "PodCannotStart",
+        "its pod does not start: CreateContainerConfigError "
+        f"(container has runAsNonRoot and image will run as root), image {IMAGE}{more}",
+    )
+    assert [(e["type"], e["reason"], e["message"]) for e in events] == [("Warning", "PodCannotStart", shown[2])]
+
+    # Knative gives up, and takes the pod away.
+    _revision(cluster, serving=serving)
+    assert on_knative() == shown
+    assert len(events) == 1
+
+    _revision(cluster, serving="hello-00002", ready="True")
+    assert on_knative()[:2] == ("True", "Reconciled")
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        # Knative has not seen the change yet: its last revision is the one of before.
+        {"seen": 0},
+        # The revision works: something else is late, such as the route.
+        {"serving": "hello-00002"},
+        {"last": None},
+    ],
+)
+def test_knative_service_does_not_blame_a_pod_for_something_else(on_knative, cluster, child):
+    _revision(cluster, PROXY, REFUSED, **child)
+    assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+
+
+def test_knative_service_forgets_a_failure_when_its_spec_changes(on_knative, cluster):
+    _revision(cluster, PROXY, REFUSED)
+    assert on_knative(_reconcile_service)[1] == "PodCannotStart"
+
+    on_knative.status["observedGeneration"] = META["generation"] - 1
+    _revision(cluster, last="hello-00003")
+    assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+
+
+def test_keda_service_repeats_why_kubernetes_refuses_its_container(on_keda, cluster):
+    _pods(cluster, (IMAGE, "CreateContainerConfigError"))
+    pod = cluster.objects[("v1", "Pod", "hello-0")]
+    pod["status"]["containerStatuses"][0]["state"]["waiting"]["message"] = ROOT
+    message = on_keda(_reconcile_service)[2]
+    assert message == (
+        "its pod does not start: CreateContainerConfigError "
+        f"(container has runAsNonRoot and image will run as root), image {IMAGE}"
+    )

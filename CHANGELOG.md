@@ -10,6 +10,9 @@ All notable changes to Elpio are documented here. Format loosely follows
   cluster to the first answer, in HTTP then in HTTPS. The second is about upgrading, going back and changing the
   engine. The third is about uninstalling: the services first, then the CRDs, then the operator. In another order
   the deletion can wait for ever, and the page gives the way out.
+- `ElpioService`: `unprivileged: true` runs the container as a user other than root, without Linux capabilities,
+  without a way to gain privileges, and with the default seccomp profile of the runtime. It is off by default, and
+  works with both engines. It needs the new CRD: `helm upgrade` does not change the CRDs, apply them first.
 
 ### Fixed
 - `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on
@@ -59,6 +62,10 @@ All notable changes to Elpio are documented here. Format loosely follows
   the two it is. A service that needs longer to start has it in the meantime, and it ends when the pod is ready.
 - Deleting the CRDs waited for ever when the operator, or the CRDs, went before the services. The operator now ends
   this deletion, also when it is put back afterwards.
+- With Knative, a service whose last version does not start only said that it was waiting for Knative. Its `Ready`
+  condition now has the reason `PodCannotStart`, as with the KEDA engine, and the message has the reason of
+  Kubernetes. With both engines, the message also says why Kubernetes refuses to create a container: a `Secret`
+  that is missing, or an image that runs as root.
 
 ## [0.3.6] - 2027-01-01
 

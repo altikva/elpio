@@ -54,7 +54,7 @@ from elpio.operator.common import (
     show_applied,
     show_not_applied,
 )
-from elpio.operator.pods import CANNOT_START, start_condition
+from elpio.operator.pods import CANNOT_START, revision_condition, start_condition
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -194,10 +194,12 @@ def _url(
 def _ready_state(
     engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, shown: Optional[Dict[str, Any]]
 ) -> Dict[str, Any]:
-    """The ``Ready`` condition, from the child of the engine and, with KEDA, from the pods."""
+    """The ``Ready`` condition, from the child of the engine and from the pods."""
     api_version, kind = _primary_child_ref(engine, spec)
-    if not _serves(get_object(api_version, kind, name, namespace)):
-        return condition(
+    child = get_object(api_version, kind, name, namespace)
+    if not _serves(child):
+        stuck = revision_condition(child, namespace, str(spec.image), shown) if engine.name == "knative" else None
+        return stuck or condition(
             "Ready", False, reason="Progressing", message=f"waiting for the {engine.name} child to become Ready"
         )
     if engine.name == "keda":
@@ -342,11 +344,12 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
         patch.status["url"] = url
 
     turned = ready != status.get("ready")
-    started = engine.name == "keda" and state["reason"] != (before or {}).get("reason")
+    stuck = state["reason"] == CANNOT_START
+    started = (engine.name == "keda" or stuck) and state["reason"] != (before or {}).get("reason")
     if not turned and not started and domain == shown:
         return
     patch.status["conditions"] = _merged(status, state, domain)
-    if turned:
+    if turned or (started and stuck):
         kind = _primary_child_ref(engine, parsed)[1]
         logger.info("ElpioService %s/%s child %s readiness -> %s", namespace, name, kind, ready)
         patch.status["ready"] = ready
@@ -354,7 +357,7 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
             body,
             type="Normal" if ready else "Warning",
             reason="Ready" if ready else state["reason"],
-            message=state["message"] if state["reason"] == CANNOT_START else f"{kind} readiness -> {ready}",
+            message=state["message"] if stuck else f"{kind} readiness -> {ready}",
         )
     if domain and (shown is None or domain["status"] != shown.get("status")):
         logger.info("ElpioService %s/%s domain ready -> %s", namespace, name, domain["status"])

@@ -366,3 +366,34 @@ def test_keda_renders_secret_env_and_external_secret():
     assert container["env"][0]["valueFrom"]["secretKeyRef"] == {"name": "db", "key": "p"}
     assert container["envFrom"][0] == {"secretRef": {"name": "app"}}
     assert any(o["kind"] == "ExternalSecret" for o in objs)
+
+
+def _container(engine, spec):
+    """The container of the service, and the pod spec that it is in."""
+    for obj in engine.render("api", "demo", spec):
+        if obj["kind"] in ("Service", "Deployment") and "template" in obj["spec"]:
+            pod = obj["spec"]["template"]["spec"]
+            return pod["containers"][0], pod
+    raise AssertionError("no pod template")
+
+
+@pytest.mark.parametrize("engine", [KnativeEngine(), KedaEngine()])
+def test_an_unprivileged_service_has_no_privilege_to_gain(engine):
+    spec = ElpioServiceSpec.from_cr({"image": "a:1", "unprivileged": True})
+    container, pod = _container(engine, spec)
+    # What the "restricted" level of the Pod Security Standards asks of a container.
+    assert container["securityContext"] == {
+        "runAsNonRoot": True,
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+        "seccompProfile": {"type": "RuntimeDefault"},
+    }
+    assert "securityContext" not in pod
+
+
+@pytest.mark.parametrize("engine", [KnativeEngine(), KedaEngine()])
+@pytest.mark.parametrize("more", [{}, {"unprivileged": False}])
+def test_a_service_runs_as_its_image_says_by_default(engine, more):
+    container, pod = _container(engine, ElpioServiceSpec.from_cr({"image": "a:1", **more}))
+    assert "securityContext" not in container
+    assert "securityContext" not in pod
