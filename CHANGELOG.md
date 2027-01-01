@@ -57,7 +57,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 - With Knative, a service whose last version does not start only said that it was waiting for Knative. Its `Ready`
   condition now has the reason `PodCannotStart`, as with the KEDA engine, and the message has the reason of
   Kubernetes. With both engines, the message also says why Kubernetes refuses to create a container: a `Secret`
-  that is missing, or an image that runs as root.
+  that is missing, or an image that runs as root. A version that takes more than three minutes to be ready shows
+  `PodCannotStart` in the meantime, now with Knative too, then the service is ready again.
 
 ## [0.3.5] - 2026-12-29
 
