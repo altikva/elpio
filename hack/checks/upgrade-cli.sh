@@ -80,6 +80,17 @@ kubectl set env deploy/elpio-operator -n elpio-system ELPIO_CLUSTER_ISSUER=compa
 installs "engine keda, unchanged" keda
 kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env}' | grep -q company-ca ||
   fail "elpio install removes a setting of the operator"
+# One that a copy of the manifests has goes with the next file that lacks it, as upgrade.md says.
+cp -R "$PRODUCT_DIR/deploy" own
+sed -i.bak 's/^          env:$/&\n            - { name: ELPIO_TENANT_ALLOWED_NAMESPACES, value: of-the-copy }/' own/operator/deployment.yaml
+rm own/operator/deployment.yaml.bak
+settings() { kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env}'; }
+elpio install --manifests own
+[[ "$(settings)" == *of-the-copy* ]] || fail "elpio install --manifests does not take a setting of the copy"
+elpio install
+[[ "$(settings)" != *of-the-copy* ]] || fail "a setting of a copy stays: guides/upgrade.md is wrong"
+[[ "$(settings)" == *company-ca* ]] || fail "a setting made by hand is gone"
+note "a setting of a copy of the manifests goes with the next elpio install, one made by kubectl set env stays"
 operator_runs "$VERSION"
 note "elpio install keeps the engine and the settings of the operator"
 kind delete cluster --name "$CLUSTER"
