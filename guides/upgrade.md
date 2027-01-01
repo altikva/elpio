@@ -9,7 +9,11 @@ something says so under "Upgrading from".
 - A `Secret` taken off `secrets` is deleted, and a pod that still uses it can no longer start. First change what uses it.
 
 The upgrade itself deletes none of them. What an earlier spec left is named in the state of the tenant, and an
-administrator deletes what should not be there: `kubectl get elpiotenants -o yaml`.
+administrator deletes what should not be there. To read that state, without the values of the secrets in the spec:
+
+```bash
+kubectl get elpiotenants -o custom-columns='TENANT:.metadata.name,STATE:.status.conditions[?(@.type=="Ready")].message'
+```
 
 ## With `elpio install`
 

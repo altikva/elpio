@@ -200,7 +200,7 @@ sheet=$(kubectl get elpiotenant reduced mover -o jsonpath='{.items[*].metadata.g
 # A tenant whose spec asks for less on $OLD, one that will after the upgrade, and a Secret of someone else.
 guarded() { # <tenant> <more or less>
   local more=''
-  [ "$2" = less ] || more='resourceQuota: { pods: 20 }, limits: {}, secrets: [{ name: registry, data: { a: "1" } }],'
+  [ "$2" = less ] || more='resourceQuota: { pods: 20 }, limits: {}, secrets: [{ name: registry, data: { a: not-to-show } }],'
   kubectl apply -f - <<EOF
 apiVersion: elpio.io/v1alpha1
 kind: ElpioTenant
@@ -297,6 +297,10 @@ step "A tenant loses what a change of its spec takes off, and the upgrade takes 
 names_rest() { [[ "$(tenant shrunk '{.status.ready} {.status.conditions[?(@.type=="Ready")].message}')" == "true "*"still there and in force: LimitRange elpio-limits, NetworkPolicy elpio-isolation, ResourceQuota elpio-quota, Secret registry"* ]]; }
 until_ok 120 "the state of shrunk names what $OLD left" names_rest
 has_guards shrunk 4 || fail "the upgrade deleted objects of shrunk"
+# The command of guides/upgrade.md, which must not show the secrets of a spec.
+states=$(kubectl get elpiotenants -o custom-columns='TENANT:.metadata.name,STATE:.status.conditions[?(@.type=="Ready")].message')
+[[ "$states" == *"shrunk "*"Secret registry"* ]] || fail "the command of the guide does not show the state of shrunk"
+if [[ "$states" == *not-to-show* ]]; then fail "the command of the guide shows a secret"; fi
 kubectl create secret generic by-hand -n shrinks --from-literal=a=1
 kubectl label secret by-hand -n shrinks app.kubernetes.io/managed-by=elpio elpio.io/tenant=shrinks
 # The change comes while the operator is down, and a finalizer holds the Secret at first.
