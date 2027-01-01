@@ -22,6 +22,10 @@ kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=keda
 
 From 0.3.7 the command keeps the engine that is in place, and says which one it is.
 
+The settings that you added to the operator with `kubectl set env` stay. Those that you wrote in your own copy of
+`deploy/operator/deployment.yaml` do not, when the new file lacks them: copy them to the new one, and install
+from it with `elpio install --manifests deploy`.
+
 `elpio install` does not touch the admission webhook. If you installed it from `deploy/webhook/webhook.yaml`,
 that file has an empty list of allowed registries, which lets every image in: write your own list in the new
 file **before** you apply it.
