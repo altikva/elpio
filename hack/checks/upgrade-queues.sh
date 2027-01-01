@@ -344,4 +344,13 @@ sleep 30
 stop_probe "rollback"
 kept "rollback"
 [ -z "${broken:-}" ] || fail "requests without a 200:$broken"
+# The command above also takes away the check of the services: see that it is back, and that it answers.
+webhook_back() {
+  [ "$(kubectl get mutatingwebhookconfiguration elpio-service-defaults -o jsonpath='{.webhooks[*].name}')" = services.elpio.io ] &&
+    [ -n "$(kubectl get mutatingwebhookconfiguration elpio-service-defaults -o jsonpath='{.webhooks[0].clientConfig.caBundle}')" ]
+}
+until_ok 60 "back on $OLD: elpio-service-defaults is there again, with its authority" webhook_back
+printf '{"apiVersion":"elpio.io/v1alpha1","kind":"ElpioService","metadata":{"name":"after-rollback"},"spec":{"image":{"repository":"ghcr.io/knative/helloworld-go","tag":"latest"}}}' |
+  kubectl create -n "$NS" -f -
+kubectl delete elpioservice after-rollback -n "$NS" --timeout=60s
 note "KEDA engine, RabbitMQ and NATS: $OLD to $VERSION and back, no message lost, objects of $OLD recognised, a Deployment of someone else left alone, a namespace older than its tenant kept"

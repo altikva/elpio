@@ -294,6 +294,16 @@ expect_received 9 "back on $OLD"
 kubectl patch esvc hello -n "$NS" --type merge -p '{"spec":{"env":[{"name":"TARGET","value":"back"}]}}'
 until_ok 180 "a change to the service goes through on $OLD" answers hello / "Hello back"
 answers fn /actuator/health '"status":"UP"' || fail "the function built by $VERSION no longer answers"
+# The command above also takes away the check of the services: see that it is back, and that it answers.
+webhook_back() {
+  [ "$(kubectl get mutatingwebhookconfiguration elpio-service-defaults -o jsonpath='{.webhooks[*].name}')" = services.elpio.io ] &&
+    [ -n "$(kubectl get mutatingwebhookconfiguration elpio-service-defaults -o jsonpath='{.webhooks[0].clientConfig.caBundle}')" ]
+}
+until_ok 60 "back on $OLD: elpio-service-defaults is there again, with its authority" webhook_back
+printf '{"apiVersion":"elpio.io/v1alpha1","kind":"ElpioService","metadata":{"name":"after-rollback"},"spec":{"image":{"repository":"ghcr.io/knative/helloworld-go","tag":"latest"}}}' |
+  kubectl create -n "$NS" -f -
+until_ok 180 "back on $OLD: a new service is accepted and ready" is elpioservice/after-rollback '{.status.ready}' true
+kubectl delete elpioservice after-rollback -n "$NS" --timeout=60s
 note "after the rollback the function still answers; its phase is $(field efn/fn '{.status.phase}')"
 echo "Upgrade and rollback went as expected."
 
