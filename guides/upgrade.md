@@ -3,6 +3,14 @@
 Read the [CHANGELOG](../CHANGELOG.md) of each version between yours and the new one: a version that asks for
 something says so under "Upgrading from".
 
+**From 0.3.6 or earlier, if you have an `ElpioTenant`:** from 0.3.7, a change of its spec deletes what it takes off.
+
+- `networkIsolation: false` now really opens the namespace: its `NetworkPolicy` goes. Before, it stayed.
+- A `Secret` taken off `secrets` is deleted, and a pod that still uses it can no longer start. First change what uses it.
+
+The upgrade itself deletes none of them. What an earlier spec left is named in the state of the tenant, and an
+administrator deletes what should not be there: `kubectl get elpiotenants -o yaml`.
+
 ## With `elpio install`
 
 Install the new version of the command line, then:
