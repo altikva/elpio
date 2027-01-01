@@ -12,8 +12,8 @@ set -euo pipefail
 # shellcheck source=hack/checks/previous.sh
 . "$(dirname "$0")/previous.sh"
 
-BEFORE=0.3.2 # one webhook; 0.3.3 to 0.3.5 have two in one object
-TWO=0.3.5
+BEFORE=0.3.2 # one webhook; 0.3.3 to 0.3.6 have two in one object
+TWO=0.3.6
 HELM3=v3.19.0
 hooks() { kubectl get mutatingwebhookconfigurations -o jsonpath='{range .items[*]}{.metadata.name}{":"}{range .webhooks[*]}{" "}{.name}{end}{"\n"}{end}' | grep elpio; }
 service() { printf '{"apiVersion":"elpio.io/v1alpha1","kind":"ElpioService","metadata":{"name":"%s"},"spec":{"image":{"repository":"%s"}}}' "$1" "$2"; }

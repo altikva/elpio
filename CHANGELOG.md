@@ -12,11 +12,11 @@ All notable changes to Elpio are documented here. Format loosely follows
   went on answering, but their changes were no longer applied, while they were still shown as ready. To get out
   of it: `elpio install --engine keda`. The changes that were waiting are then applied.
   When `ELPIO_ENGINE` comes from a ConfigMap or a Secret, the command stops before any change and says what to do.
-- `helm rollback` with Helm 4 from 0.3.3, 0.3.4 or 0.3.5 to an earlier version was refused, with
+- `helm rollback` with Helm 4 from any version between 0.3.3 and 0.3.6 to an earlier one was refused, with
   `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
   and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
   a service can be refused for a moment: try again. In a trial, one request out of 334 was, and none went in
-  without the checks. To go back from one of these three versions without
+  without the checks. To go back from one of these versions without
   upgrading, first run `kubectl delete mutatingwebhookconfiguration elpio-service-defaults`.
 - A restart of the operator with many services no longer slows down when the cluster lacks a kind that the
   operator looks for: a `Certificate` without cert-manager, or an `HTTPScaledObject` with a KEDA HTTP add-on
@@ -548,7 +548,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/altikva/elpio/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/altikva/elpio/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/altikva/elpio/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3
