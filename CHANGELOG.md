@@ -5,6 +5,50 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [0.3.6] - 2027-01-01
+
+**This is a security fix. Every version from 0.1.0 to 0.3.5 is affected.** Upgrade if you ever changed
+`rbac.role` or `spec.namespace` of an `ElpioTenant`.
+
+### Security
+- `ElpioTenant`: when `rbac.role` changed, the `RoleBinding` of the role before stayed next to the new one, and the
+  tenant was shown as ready. A tenant that went from `admin` or `edit` to `view` kept its rights, and so did a
+  member taken off the list in the same change. When `spec.namespace` changed, the binding stayed in the
+  namespace before. These bindings are now deleted.
+
+### Upgrading from 0.3.5
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.6`, or `elpio install`
+from the 0.3.6 package. The CRDs and the rights of the operator do not change. The dispatchers of the tasks that
+name no image restart on 0.3.6.
+
+**The upgrade deletes by itself the bindings that an earlier change left**, when the operator starts. Nothing to
+change in the tenants. Only the bindings that the tenant made go. One that has the name of an earlier role and
+another owner stays, and the state of the tenant names it. If a binding cannot be deleted, the tenant is not ready,
+with the reason `EarlierRoleBinding`, and the operator tries again.
+
+With a role of your own for the operator, check that it has `list` and `delete` on `rolebindings`, and `list` on
+`namespaces`, in the whole cluster.
+
+**If you do not upgrade now**, list these bindings:
+
+```bash
+kubectl get elpiotenants -o custom-columns=TENANT:.metadata.name,ROLE:.spec.rbac.role,NAMESPACE:.status.namespace
+kubectl get rolebindings -A | grep elpio-tenant-
+```
+
+A tenant without a role has `edit`. Each tenant has one binding, `elpio-tenant-<role>`, in its namespace. Delete the
+others: `kubectl delete rolebinding elpio-tenant-<earlier role> -n <namespace>`.
+
+**What the upgrade does not do:**
+- A member who had the `admin` role could give rights to others, with bindings of their own. They are not from Elpio
+  and stay. After a role goes down from `admin`, read all of them: `kubectl get rolebindings -n <namespace> -o wide`.
+- It cannot tell what was done with the rights that stayed.
+- A `Secret` taken off `secrets`, and a quota, limits or a network policy that the spec no longer asks for, still stay.
+
+### Changed
+- `ElpioTenant`: after a change of `spec.namespace`, the state names the namespace before as long as it is there.
+  Elpio does not delete it, since it holds data. It also says when deleting the tenant would delete it.
+
 ## [0.3.5] - 2026-12-29
 
 ### Upgrading from 0.3.4
