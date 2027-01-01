@@ -268,14 +268,35 @@ def merge_object(
 def delete_object(
     api_version: str,
     kind: str,
-    name: str,
-    namespace: str,
+    live: Dict[str, Any],
     dyn: Optional["dynamic.DynamicClient"] = None,
-) -> Any:
-    """Delete an object; what it owns is removed by the cluster's garbage collector."""
+) -> None:
+    """Delete an object as it was read; what it owns is removed by the cluster's garbage collector.
+
+    The uid goes with the request: another object that took its name since then stays, and
+    the one that was read counts as gone.
+    """
     dyn = dyn or client()
     api = dyn.resources.get(api_version=api_version, kind=kind)
-    return api.delete(name=name, namespace=namespace, propagation_policy="Background")
+    meta = live["metadata"]
+    name, namespace, uid = meta["name"], meta["namespace"], meta["uid"]
+    options = {
+        "apiVersion": "v1",
+        "kind": "DeleteOptions",
+        "propagationPolicy": "Background",
+        "preconditions": {"uid": uid},
+    }
+    try:
+        api.delete(name=name, namespace=namespace, body=options)
+    except ApiException as exc:
+        if exc.status == 404:
+            return
+        if exc.status != 409:
+            raise
+        # A conflict can have another cause than the uid: look.
+        now = read_object({"apiVersion": api_version, "kind": kind, "metadata": meta}, dyn)
+        if now and now["metadata"]["uid"] == uid:
+            raise
 
 
 class ApplyFailed(Exception):
