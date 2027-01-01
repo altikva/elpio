@@ -17,7 +17,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 ### Changed
 - `ElpioTenant`: a change of the spec now deletes what it takes off: a `Secret` of `secrets`, `resourceQuota`,
   `limits`, or the `NetworkPolicy` of `networkIsolation`. **With `networkIsolation: false`, the other namespaces reach
-  the pods of the tenant from then on**; up to 0.3.6 the rule stayed. What an earlier version left is not deleted by
+  the pods of the tenant from then on**; up to 0.3.6 the rule stayed. **A pod that still uses a deleted `Secret` can no
+  longer start**: first change what uses it, then take it off `secrets`. What an earlier version left is not deleted by
   the upgrade: the state of the tenant names it, and an administrator deletes what should not be there. An earlier
   `serviceAccount` stays too, without the role of the tenant.
 
