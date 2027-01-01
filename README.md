@@ -247,26 +247,28 @@ cluster refused, while `Ready` still tells whether what runs does. Because every
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
-## Is my image good? (KEDA engine)
+## Is my image good?
 
 The `REASON` that `elpio status` shows, from the `Ready` condition, tells what is known of the image:
 
 | Reason | `READY` | Meaning |
 |--------|---------|---------|
-| `NotStarted` | `true` | a request can wake the service, but no pod has started since the last change of the spec |
+| `NotStarted` | `true` | KEDA engine only: a request can wake the service, but no pod has started since the last change of the spec |
 | `Reconciled` | `true` | a pod of this version has started; the service can be asleep since |
 | `PodCannotStart` | `false` | its pod does not start: the message has the reason of Kubernetes and the image. It ends by itself when a pod starts, or when the spec changes |
 
-**`kubectl wait --for=condition=Ready` does not prove the image with this engine**: nothing starts a pod
+**`kubectl wait --for=condition=Ready` does not prove the image with the KEDA engine**: nothing starts a pod
 before the first request. To prove a new version, send it a request, then look at `elpio status`. The
-state follows within 15 seconds. With Knative, each version is started once before the service is ready,
-and only `Reconciled` and `PodCannotStart` are shown, or `Progressing` while it starts.
+state follows within 15 seconds. With Knative, each version is started once before the service is ready:
+of the image, the state says `Progressing` while it starts, then `Reconciled` or `PodCannotStart`, and never
+`NotStarted`.
 
 `PodCannotStart` shows at once when Kubernetes reports an error of the container, such as an image that does not
 exist. It takes three minutes when no node takes the pod, or when the pod runs and its readiness probe does not
 pass. A service that needs longer to start has it in the meantime, and it ends when the pod is ready. It is the
 same on a cluster that adds nodes on demand, when the new node takes more than three minutes to arrive.
-`kubectl describe pods -l elpio.io/service=<name>` tells more.
+To know more, describe the pods: `kubectl describe pods -l elpio.io/service=<name>` with the KEDA engine,
+`kubectl describe pods -l serving.knative.dev/service=<name>` with Knative.
 
 ## Security
 
