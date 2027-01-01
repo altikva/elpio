@@ -110,9 +110,10 @@ def _tidy_builds(name: str, namespace: str, uid: str, current: str, generation, 
             logger.info("cancelled superseded build %s/%s", namespace, run_name)
         except Exception as exc:
             logger.warning("could not cancel build %s/%s: %s", namespace, run_name, describe(exc))
-    for run_name in delete:
+    for run in delete:
+        run_name = run["metadata"]["name"]
         try:
-            delete_object("tekton.dev/v1", "PipelineRun", run_name, namespace)
+            delete_object("tekton.dev/v1", "PipelineRun", run)
             logger.info("deleted old build %s/%s", namespace, run_name)
         except Exception as exc:
             logger.warning("could not delete build %s/%s: %s", namespace, run_name, describe(exc))

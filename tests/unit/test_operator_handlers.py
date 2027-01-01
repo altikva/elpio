@@ -79,6 +79,8 @@ class FakeCluster:
         self.deleted = []
         # The same, as ``namespace/name``.
         self.places = []
+        # What someone else does between the read and the deletion.
+        self.before_delete = lambda: None
         # The names whose deletion alone is refused, with the error.
         self.refused = {}
         self.errors = {}
@@ -91,6 +93,11 @@ class FakeCluster:
         """An object made by the resource under test, unless it says otherwise."""
         own = {"metadata": {"ownerReferences": [{"uid": META["uid"]}]}}
         self.objects[(api_version, kind, name)] = {**own, **obj}
+
+    def replace(self, api_version, kind, name):
+        """Someone deletes the object and makes another one of that name."""
+        live = self.objects[(api_version, kind, name)]
+        self.objects[(api_version, kind, name)] = {**live, "metadata": {**live["metadata"], "uid": "uid-of-another"}}
 
 
 class _FakeResource:
@@ -119,19 +126,30 @@ class _FakeResource:
             and name in ("", obj.get("metadata", {}).get("name"))
             and namespace in (None, obj.get("metadata", {}).get("namespace") or namespace)
         ]
+        for (_, _, known), obj in self.cluster.objects.items():
+            if obj in items:
+                meta = obj.setdefault("metadata", {})
+                for key, value in (("uid", "uid-of-it"), ("name", known), ("namespace", namespace)):
+                    meta.setdefault(key, value)
         return _Found({"items": items})
 
     def _raise(self, verb):
         if verb in self.cluster.errors:
             raise self.cluster.errors[verb]
 
-    def delete(self, name, namespace, **kwargs):
+    def delete(self, name, namespace, body):
         self._raise("delete")
+        self.cluster.before_delete()
         if name in self.cluster.refused:
             raise self.cluster.refused[name]
         key = (*self.key, f"{namespace}/{name}")
         key = key if key in self.cluster.objects else (*self.key, name)
+        if key not in self.cluster.objects:
+            raise ApiException(status=404)
         meta = self.cluster.objects[key].get("metadata", {})
+        assert body["propagationPolicy"] == "Background"
+        if body["preconditions"]["uid"] != meta["uid"]:
+            raise ApiException(status=409)
         self.cluster.deleted.append(name)
         self.cluster.places.append(f"{namespace}/{name}")
         if meta.get("finalizers"):
@@ -1371,8 +1389,8 @@ def _steps(monkeypatch, fail_on=None):
 
     def spy(verb, call):
         def run(self, *args, **kwargs):
-            body = kwargs.get("body")
-            step = (verb, self.key[1], body["metadata"]["name"] if body else kwargs["name"])
+            name = kwargs["body"]["metadata"]["name"] if verb == "apply" else kwargs["name"]
+            step = (verb, self.key[1], name)
             steps.append(step)
             if step == fail_on and not refused:
                 refused.append(step)
@@ -1978,6 +1996,16 @@ def test_function_resume_tidies_without_building_again(cluster, events):
     assert result is None
     assert not cluster.applied
     assert cluster.deleted == ["hello-build"]
+
+
+def test_function_leaves_a_run_that_took_the_name_of_an_old_one(cluster, events):
+    _seed_run(cluster, "hello-build")
+    _seed_run(cluster, "hello-build-1")
+    _seed_run(cluster, "hello-build-2")
+    cluster.before_delete = lambda: cluster.replace("tekton.dev/v1", "PipelineRun", "hello-build")
+    _reconcile_function(kopf.Patch())
+    assert cluster.deleted == []
+    assert ("tekton.dev/v1", "PipelineRun", "hello-build") in cluster.objects
 
 
 @pytest.mark.parametrize("verb", ["list", "merge", "delete"])
@@ -3212,6 +3240,18 @@ def test_every_earlier_binding_that_resists_is_named(cluster, events):
     with pytest.raises(kopf.TemporaryError):
         _reconcile_tenant(patch, VIEW)
     assert "acme/elpio-tenant-admin, acme/elpio-tenant-edit" in _message(patch)
+
+
+def test_a_binding_that_took_the_name_of_an_earlier_one_stays(cluster, events):
+    _bound(cluster, "admin")
+    cluster.before_delete = lambda: cluster.replace(*BINDING, "elpio-tenant-admin")
+    patch = kopf.Patch()
+    # It still has the owner of the one before: read again, it is not gone.
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, VIEW)
+    assert cluster.deleted == []
+    assert cluster.objects[(*BINDING, "elpio-tenant-admin")]["metadata"]["uid"] == "uid-of-another"
+    assert patch.status["ready"] is False
 
 
 def test_an_earlier_binding_that_went_in_the_meantime_is_gone(cluster, monkeypatch):

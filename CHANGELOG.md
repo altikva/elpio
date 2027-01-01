@@ -15,6 +15,8 @@ All notable changes to Elpio are documented here. Format loosely follows
   works with both engines. It needs the new CRD: `helm upgrade` does not change the CRDs, apply them first.
 
 ### Fixed
+- An object that took the name of one that the operator was about to delete is no longer deleted in its place. This
+  could happen to a build, or to an object that the spec no longer asks for, when someone replaced it at that moment.
 - `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on
   an operator set to `keda`: an upgrade with this command changed the engine. It now says which engine it
   leaves, and `--engine`, or `ELPIO_ENGINE` in its environment, changes it. After that, the services

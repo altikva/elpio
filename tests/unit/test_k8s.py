@@ -270,6 +270,54 @@ def test_read_object_of_an_unknown_kind_is_nothing():
     assert k8s.read_object(obj, dyn=dyn) is None
 
 
+LIVE = {"metadata": {"name": "web", "namespace": "team-a", "uid": "uid-read"}}
+
+
+def _delete(refusal=None, now=None):
+    """Delete ``LIVE``: what the API was asked, when it answers ``refusal`` and then has ``now``."""
+    api = mock.Mock()
+    api.delete.side_effect = refusal
+    api.get.side_effect = now if isinstance(now, Exception) else None
+    api.get.return_value.to_dict.return_value = now
+    k8s.delete_object("v1", "ConfigMap", LIVE, dyn=_dyn_with(api))
+    return api.delete.call_args.kwargs
+
+
+def test_delete_object_sends_the_uid_that_was_read():
+    assert _delete() == {
+        "name": "web",
+        "namespace": "team-a",
+        "body": {
+            "apiVersion": "v1",
+            "kind": "DeleteOptions",
+            "propagationPolicy": "Background",
+            "preconditions": {"uid": "uid-read"},
+        },
+    }
+
+
+def test_delete_object_counts_what_is_gone_or_replaced_as_deleted():
+    _delete(ApiException(status=404))
+    _delete(ApiException(status=409), now={"metadata": {"uid": "uid-of-another"}})
+    _delete(ApiException(status=409), now=ApiException(status=404))
+
+
+@pytest.mark.parametrize(
+    "refusal, now, told",
+    [
+        (403, None, 403),
+        # Another conflict: the object that was read is still there.
+        (409, LIVE, 409),
+        # Nobody can tell whether it is gone.
+        (409, ApiException(status=500), 500),
+    ],
+)
+def test_delete_object_raises_when_the_object_may_still_be_there(refusal, now, told):
+    with pytest.raises(ApiException) as failed:
+        _delete(ApiException(status=refusal), now)
+    assert failed.value.status == told
+
+
 def test_get_object_defaults_to_the_default_client(monkeypatch):
     api = mock.Mock()
     api.get.return_value.to_dict.return_value = {}

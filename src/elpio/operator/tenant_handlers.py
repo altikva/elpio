@@ -16,7 +16,7 @@ that is older than the Tenant is not owned: it stays when the Tenant is deleted.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 import kopf
 
@@ -56,8 +56,8 @@ def _wrote(binding: Dict[str, Any]) -> bool:
     return not meta.get("ownerReferences") and "elpio" in writers
 
 
-def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[List[Place], List[Place]]:
-    """The bindings of the earlier specs of a tenant: those that it made, and those that it may not have.
+def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[Dict[Place, Dict], List[Place]]:
+    """The bindings of the earlier specs of a tenant: those that it made, as read, and those that it may not have.
 
     One that is being deleted is still there: it gives its role as long as a finalizer holds it.
 
@@ -66,7 +66,7 @@ def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[
     ``spec.labels`` can replace them, and the name alone is not one either. One without an owner only
     counts in a namespace that is the tenant's (``mine``): elsewhere, another tenant may have left it.
     """
-    made, unknown = [], []
+    made, unknown = {}, []
     for other in ROLES:
         for live in _list(_RBAC, "RoleBinding", name=binding_name(other)):
             place = live["metadata"]["namespace"], live["metadata"]["name"]
@@ -74,17 +74,17 @@ def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[
                 continue
             here = mine and place[0] == namespace
             if uid in owner_uids(live) or (here and _wrote(live)):
-                made.append(place)
+                made[place] = live
             elif here:
                 unknown.append(place)
     return made, unknown
 
 
-def _names(places: List[Place]) -> str:
+def _names(places: Iterable[Place]) -> str:
     return ", ".join("/".join(place) for place in places)
 
 
-def _still_there(left: Optional[List[Place]]) -> str:
+def _still_there(left: Optional[Iterable[Place]]) -> str:
     if left is None:
         return "Elpio cannot tell whether a RoleBinding of an earlier spec is still there"
     return f"RoleBindings of an earlier spec are still there, and give their role: {_names(left)}"
@@ -98,7 +98,7 @@ class EarlierRightsLeft(ApplyFailed):
         Exception.__init__(self, f"{_still_there(left)}{why}. One that is being deleted waits for its finalizers")
 
 
-def _show_rights_left(patch: Any, status: Any, left: Optional[List[Place]], refused: Optional[NameTaken]) -> None:
+def _show_rights_left(patch: Any, status: Any, left: Optional[Iterable[Place]], refused: Optional[NameTaken]) -> None:
     """Not ready as long as a binding of an earlier spec still gives its role."""
     reason, message = "EarlierRoleBinding", _still_there(left)
     if refused:
@@ -165,26 +165,26 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
         # Applied without its owner, it loses the one an earlier version gave it.
         namespace["metadata"].pop("ownerReferences", None)
     # None: not known yet.
-    left: Optional[List[Place]] = None
+    left: Optional[Dict[Place, Dict]] = None
     unknown: List[Place] = []
 
     def drop_earlier_bindings(everywhere: bool) -> None:
         nonlocal left, unknown
 
-        def to_drop(found: List[Place]) -> List[Place]:
+        def to_drop(found: Iterable[Place]) -> List[Place]:
             return [place for place in found if everywhere or place[0] == ns]
 
         left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role, mine)
-        found, refusals = to_drop(left), {}
+        made, found, refusals = left, to_drop(left), {}
         if not found:
             return
         # Each one is tried: one that resists does not keep the others.
-        for home, binding in found:
+        for place in found:
             try:
-                delete_stale(_RBAC, "RoleBinding", binding, home, logger)
+                delete_stale(_RBAC, "RoleBinding", made[place], logger)
             except ApplyFailed as exc:
-                logger.warning("RoleBinding %s/%s is not deleted: %s", home, binding, exc)
-                refusals[home, binding] = exc
+                logger.warning("RoleBinding %s/%s is not deleted: %s", *place, exc)
+                refusals[place] = exc
         # The answer to a deletion does not tell: a finalizer can hold what was accepted.
         left = None
         left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role, mine)
