@@ -140,6 +140,10 @@ def _network_policy(
     }
 
 
+def binding_name(role: str) -> str:
+    return f"elpio-tenant-{role}"
+
+
 def _role_binding(
     spec: TenantSpec, sa: str, ns: str, labels: Dict[str, Any]
 ) -> Dict[str, Any]:
@@ -153,7 +157,7 @@ def _role_binding(
         "apiVersion": "rbac.authorization.k8s.io/v1",
         "kind": "RoleBinding",
         "metadata": {
-            "name": f"elpio-tenant-{spec.rbac.role}",
+            "name": binding_name(spec.rbac.role),
             "namespace": ns,
             "labels": labels,
         },
