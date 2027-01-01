@@ -36,7 +36,7 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # To say in the state of a service why its pod does not start (KEDA engine).
+  # To say in the state of a service why its pod does not start.
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["list"]

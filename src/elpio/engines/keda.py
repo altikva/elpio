@@ -31,6 +31,7 @@ from elpio.engines.base import (
     container_env,
     container_env_from,
     container_resources,
+    container_security,
     external_secret,
 )
 from elpio.models.service import ElpioServiceSpec
@@ -117,6 +118,7 @@ class KedaEngine(ServingEngine):
         if spec.envFrom:
             container["envFrom"] = [container_env_from(f) for f in spec.envFrom]
         container.update(container_resources(spec))
+        container.update(container_security(spec))
         if spec.readinessProbe:
             container["readinessProbe"] = {
                 "httpGet": {"path": spec.readinessProbe.path, "port": spec.port}
