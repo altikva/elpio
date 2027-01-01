@@ -7,8 +7,8 @@ All notable changes to Elpio are documented here. Format loosely follows
 
 ## [0.3.6] - 2027-01-01
 
-**This is a security fix. Every version from 0.1.0 to 0.3.5 is affected.** Upgrade if you ever changed
-`rbac.role` or `spec.namespace` of an `ElpioTenant`.
+**This is a security fix. Every version from 0.1.0 to 0.3.5 is affected.** Everyone should upgrade, and
+without waiting if you ever changed `rbac.role` or `spec.namespace` of an `ElpioTenant`.
 
 ### Security
 - `ElpioTenant`: when `rbac.role` changed, the `RoleBinding` of the role before stayed next to the new one, and the
@@ -19,12 +19,28 @@ All notable changes to Elpio are documented here. Format loosely follows
 ### Upgrading from 0.3.5
 Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.6`, or `elpio install`
 from the 0.3.6 package. The CRDs and the rights of the operator do not change. The dispatchers of the tasks that
-name no image restart on 0.3.6.
+name no image restart on 0.3.6. From a version before 0.3.5, read the notes of the versions in between too.
+
+With KEDA, do not run `elpio install` as it is. In this version it has no option for the engine, and it sets the
+operator back to `knative`: the changes of the services are then no longer applied. From 0.3.5, change the image only:
+
+```bash
+kubectl set image -n elpio-system deployment/elpio-operator operator=ghcr.io/altikva/elpio:0.3.6
+```
+
+From an earlier version, set `ELPIO_ENGINE` to `keda` in `deploy/operator/deployment.yaml` of a clone at the tag
+`v0.3.6`, then run `elpio install --manifests deploy` in it. If the engine was already set back:
+`kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=keda`.
 
 **The upgrade deletes by itself the bindings that an earlier change left**, when the operator starts. Nothing to
 change in the tenants. Only the bindings that the tenant made go. One that has the name of an earlier role and
 another owner stays, and the state of the tenant names it. If a binding cannot be deleted, the tenant is not ready,
-with the reason `EarlierRoleBinding`, and the operator tries again.
+with the reason `EarlierRoleBinding`, and the operator tries again. This is also so for a binding that a finalizer
+holds: Kubernetes gives its rights as long as it is there. Elpio does not remove the finalizer: look at who put it
+there, then remove it yourself.
+
+The service account of the tenant loses its rights as well in a namespace that the tenant left. A pod that stayed
+there and calls the Kubernetes API is refused from then on.
 
 With a role of your own for the operator, check that it has `list` and `delete` on `rolebindings`, and `list` on
 `namespaces`, in the whole cluster.
