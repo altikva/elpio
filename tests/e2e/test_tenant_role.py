@@ -29,9 +29,9 @@ def _kubectl(*args, check=True, feed=None):
     return done.stdout.strip()
 
 
-def _tenant(role, *users, **spec):
+def _tenant(role, *users, name=TENANT, **spec):
     spec = {"rbac": {"role": role, "users": users}, **spec}
-    tenant = {"apiVersion": "elpio.io/v1alpha1", "kind": "ElpioTenant", "metadata": {"name": TENANT}, "spec": spec}
+    tenant = {"apiVersion": "elpio.io/v1alpha1", "kind": "ElpioTenant", "metadata": {"name": name}, "spec": spec}
     _kubectl("apply", "-f", "-", feed=json.dumps(tenant))
 
 
@@ -44,14 +44,24 @@ def _bindings(namespace):
 def _can(user, verb, namespace=TENANT):
     """What the API server answers, and not what the objects let one think."""
     asked = ["auth", "can-i", verb, "deployments", "-n", namespace, f"--as={user}"]
-    return _kubectl(*asked, check=False) == "yes"
+    answer = _kubectl(*asked, check=False).partition(" ")[0]
+    # A kubectl that fails says neither: it must not pass for a right that is gone.
+    assert answer in ("yes", "no"), f"no answer for {user}, {verb} in {namespace}"
+    return answer == "yes"
 
 
-def _until(what, predicate, timeout=60):
+def _until(what, predicate, timeout=60, namespace=TENANT):
     end = time.time() + timeout
     while not predicate():
-        assert time.time() < end, f"{what}: not within {timeout}s, bindings: {_bindings(TENANT)}"
+        assert time.time() < end, f"{what}: not within {timeout}s, bindings: {_bindings(namespace)}"
         time.sleep(1)
+
+
+def _ready(name):
+    """The state that the tenant shows, its reason and its message."""
+    ready = '.status.conditions[?(@.type=="Ready")]'
+    shown = f"{{.status.ready}} {{{ready}.reason}} {{{ready}.message}}"
+    return _kubectl("get", "elpiotenant", name, "-o", f"jsonpath={shown}")
 
 
 @pytest.fixture
@@ -80,10 +90,37 @@ def test_a_tenant_only_has_the_binding_of_its_spec(tenant):
     _until("the second namespace", lambda: _can("stays", "list", after))
     _until("the first namespace", lambda: _bindings(TENANT) == {"by-hand"})
     assert not _can("stays", "list")
-    message = '{.status.conditions[?(@.type=="Ready")].message}'
-    _until(
-        "the state",
-        lambda: f"the namespace {TENANT} of an earlier spec"
-        in _kubectl("get", "elpiotenant", TENANT, "-o", f"jsonpath={message}"),
-    )
+    _until("the state", lambda: f"the namespace {TENANT} of an earlier spec" in _ready(TENANT))
     assert _kubectl("get", "namespace", TENANT, "-o", "jsonpath={.status.phase}") == "Active"
+
+
+def _hold(name, finalizers):
+    """What a member with the role ``admin`` can do to keep a binding."""
+    patch = json.dumps({"metadata": {"finalizers": finalizers}})
+    _kubectl("patch", "rolebinding", "elpio-tenant-edit", "-n", name, "--type=merge", "-p", patch, check=False)
+
+
+def test_a_tenant_is_not_ready_while_a_finalizer_holds_its_earlier_role():
+    name = "role-that-is-held"
+    _tenant("edit", "stays", name=name)
+    try:
+        _until("the first role", lambda: _can("stays", "create", name), namespace=name)
+        _hold(name, ["example.com/hold"])
+        _tenant("view", "stays", name=name)
+        _until("the state", lambda: _ready(name).startswith("false EarlierRoleBinding"), namespace=name)
+        assert f"{name}/elpio-tenant-edit" in _ready(name)
+        assert _bindings(name) == {"elpio-tenant-edit", "elpio-tenant-view"}
+        # The API server still gives the role, although the binding is being deleted.
+        going = "jsonpath={.metadata.deletionTimestamp}"
+        assert _kubectl("get", "rolebinding", "elpio-tenant-edit", "-n", name, "-o", going)
+        assert _can("stays", "create", name)
+
+        _hold(name, [])
+        _until("the right that goes", lambda: not _can("stays", "create", name), namespace=name)
+        # The operator looks again every minute.
+        _until("the state after", lambda: _ready(name).startswith("true "), timeout=150, namespace=name)
+        assert _bindings(name) == {"elpio-tenant-view"}
+        assert _can("stays", "list", name)
+    finally:
+        _hold(name, [])
+        _kubectl("delete", "elpiotenant", name, "--ignore-not-found", check=False)

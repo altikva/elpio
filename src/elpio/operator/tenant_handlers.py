@@ -56,23 +56,26 @@ def _wrote(binding: Dict[str, Any]) -> bool:
     return not meta.get("ownerReferences") and "elpio" in writers
 
 
-def _earlier_bindings(uid: str, namespace: str, role: str) -> Tuple[List[Place], List[Place]]:
+def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[List[Place], List[Place]]:
     """The bindings of the earlier specs of a tenant: those that it made, and those that it may not have.
+
+    One that is being deleted is still there: it gives its role as long as a finalizer holds it.
 
     There is one for each role, and the spec can have named another namespace before. They are
     looked for by their names, and the owner is the proof: the labels are not one, since
-    ``spec.labels`` can replace them, and the name alone is not one either.
+    ``spec.labels`` can replace them, and the name alone is not one either. One without an owner only
+    counts in a namespace that is the tenant's (``mine``): elsewhere, another tenant may have left it.
     """
     made, unknown = [], []
     for other in ROLES:
         for live in _list(_RBAC, "RoleBinding", name=binding_name(other)):
-            meta = live["metadata"]
-            place = meta["namespace"], meta["name"]
-            if place == (namespace, binding_name(role)) or meta.get("deletionTimestamp"):
+            place = live["metadata"]["namespace"], live["metadata"]["name"]
+            if place == (namespace, binding_name(role)):
                 continue
-            if uid in owner_uids(live) or (place[0] == namespace and _wrote(live)):
+            here = mine and place[0] == namespace
+            if uid in owner_uids(live) or (here and _wrote(live)):
                 made.append(place)
-            elif place[0] == namespace:
+            elif here:
                 unknown.append(place)
     return made, unknown
 
@@ -81,14 +84,29 @@ def _names(places: List[Place]) -> str:
     return ", ".join("/".join(place) for place in places)
 
 
-def _show_rights_left(patch: Any, status: Any, left: Optional[List[Place]]) -> None:
-    """Not ready as long as a binding of an earlier spec still gives its role."""
-    message = f"RoleBindings of an earlier spec are still there, and give its role: {_names(left or [])}"
+def _still_there(left: Optional[List[Place]]) -> str:
     if left is None:
-        message = "Elpio cannot tell whether a RoleBinding of an earlier spec is still there"
-    shown = condition("Ready", False, reason="EarlierRoleBinding", message=message)
+        return "Elpio cannot tell whether a RoleBinding of an earlier spec is still there"
+    return f"RoleBindings of an earlier spec are still there, and give their role: {_names(left)}"
+
+
+class EarlierRightsLeft(ApplyFailed):
+    """Bindings of an earlier spec that do not go: the cluster refuses, or a finalizer holds them."""
+
+    def __init__(self, left: List[Place], refusals: List[ApplyFailed]) -> None:
+        why = f" ({', '.join(map(str, refusals))})" if refusals else ""
+        Exception.__init__(self, f"{_still_there(left)}{why}. One that is being deleted waits for its finalizers")
+
+
+def _show_rights_left(patch: Any, status: Any, left: Optional[List[Place]], refused: Optional[NameTaken]) -> None:
+    """Not ready as long as a binding of an earlier spec still gives its role."""
+    reason, message = "EarlierRoleBinding", _still_there(left)
+    if refused:
+        reason, message = refused.reason, f"{refused}. {message}"
+    shown = condition("Ready", False, reason=reason, message=message)
+    known = patch.status["conditions"] if "conditions" in patch.status else status.get("conditions")
     patch.status["ready"] = False
-    patch.status["conditions"] = merge_conditions(status.get("conditions"), [shown], now_rfc3339())
+    patch.status["conditions"] = merge_conditions(known, [shown], now_rfc3339())
 
 
 def _earlier_namespaces(tenant: str, uid: str, namespace: str) -> str:
@@ -141,10 +159,7 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
     namespace = next(obj for obj in objects if obj["kind"] == "Namespace")
     live = read_object(namespace)
     reserved = ns in allowed
-    # A tenant that has such a namespace already goes on with it: only the status tells.
-    if reserved and not (live and belongs(live, namespace)):
-        exc = NameReserved(ns)
-        raise refuse(exc, status, patch, body) from exc
+    mine = bool(live) and belongs(live, namespace)
     kept = _was_there_before(live, meta.get("creationTimestamp"))
     if kept:
         # Applied without its owner, it loses the one an earlier version gave it.
@@ -155,11 +170,27 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
 
     def drop_earlier_bindings(everywhere: bool) -> None:
         nonlocal left, unknown
-        left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role)
-        for place in list(left):
-            if everywhere or place[0] == ns:
-                delete_stale(_RBAC, "RoleBinding", place[1], place[0], logger)
-                left.remove(place)
+
+        def to_drop(found: List[Place]) -> List[Place]:
+            return [place for place in found if everywhere or place[0] == ns]
+
+        left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role, mine)
+        found, refusals = to_drop(left), {}
+        if not found:
+            return
+        # Each one is tried: one that resists does not keep the others.
+        for home, binding in found:
+            try:
+                delete_stale(_RBAC, "RoleBinding", binding, home, logger)
+            except ApplyFailed as exc:
+                logger.warning("RoleBinding %s/%s is not deleted: %s", home, binding, exc)
+                refusals[home, binding] = exc
+        # The answer to a deletion does not tell: a finalizer can hold what was accepted.
+        left = None
+        left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role, mine)
+        if to_drop(left):
+            held = to_drop(left)
+            raise EarlierRightsLeft(held, [refusals[place] for place in held if place in refusals])
 
     def before(obj: Dict[str, Any]) -> None:
         # The new binding is there by now, and the cluster can refuse a Secret.
@@ -168,21 +199,31 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
 
     try:
         try:
+            # A tenant that has such a namespace already goes on with it: only the status tells.
+            if reserved and not mine:
+                raise NameReserved(ns)
             apply_all(objects, logger, "tenant child", before=before)
         except (ApplyFailed, NameTaken):
             # A role that was taken away goes all the same. Not in the namespace before: the
             # tenant may still be there, when it is its move that was refused.
             if left is None:
-                drop_earlier_bindings(everywhere=False)
+                try:
+                    drop_earlier_bindings(everywhere=False)
+                except ApplyFailed as exc:
+                    # The first refusal is the one to tell. What is left is told next to it.
+                    logger.warning("the bindings of an earlier spec: %s", exc)
             raise
         if left is None:
             drop_earlier_bindings(everywhere=True)
         said = _earlier_namespaces(name, meta["uid"], ns)
     except NameTaken as exc:
-        raise refuse(exc, status, patch, body) from exc
+        again = refuse(exc, status, patch, body)
+        if left is None or left:
+            _show_rights_left(patch, status, left, exc)
+        raise again from exc
     except ApplyFailed as exc:
         if left is None or left:
-            _show_rights_left(patch, status, left)
+            _show_rights_left(patch, status, left, None)
         raise show_not_applied(exc, status, patch, body) from exc
 
     message = f"namespace {ns} provisioned"

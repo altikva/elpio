@@ -310,6 +310,9 @@ namespace before, which stays with all it holds: the state of the tenant names i
 cluster deletes it once its data is moved. **Deleting the tenant deletes it too**, unless it was there before the
 tenant.
 
+As long as one of these bindings is there, even held by a finalizer, it gives its role: the tenant is not ready,
+with the reason `EarlierRoleBinding`, and its state names it. Elpio tries again, and leaves the finalizer alone.
+
 A member with the `admin` role can give rights to others. Those `RoleBindings` are not from Elpio, and stay when
 the role of the tenant goes down. Read all of them after such a change:
 `kubectl get rolebindings -n <namespace> -o wide`.
