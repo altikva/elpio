@@ -424,7 +424,8 @@ and start them again. Leave the new CRDs in place.
   "Tenants and existing namespaces" in the README.
 - A tenant of 0.1.0 that took over an existing namespace keeps working. 0.2.0 no longer
   deletes that namespace with the tenant, and the state of the tenant says so. Check it
-  before you delete such a tenant: `kubectl get elpiotenant <tenant> -o yaml`. After a
+  before you delete such a tenant:
+  `kubectl get elpiotenant <tenant> -o jsonpath='{.status.conditions[*].message}'`. After a
   return to 0.1.0, deleting the tenant deletes the namespace again: save it first.
 - Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
   made: it is deleted with its resource. Save what you need before you delete it.
