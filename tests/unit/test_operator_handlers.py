@@ -30,6 +30,7 @@ from pydantic import ValidationError
 
 from elpio import k8s
 from elpio.k8s import ApplyFailed
+from elpio.models.tenant import TenantSpec
 from elpio.operator import (
     autoscalers,
     common,
@@ -38,6 +39,7 @@ from elpio.operator import (
     task_handlers,
     tenant_handlers,
 )
+from elpio.tenant import render_tenant
 
 LOG = logging.getLogger("test")
 NOW = "2026-01-02T03:04:05Z"
@@ -2791,9 +2793,11 @@ def test_a_task_with_a_wrong_address_is_not_applied(cluster, events):
 # -- ElpioTenant --------------------------------------------------------------
 
 
-def _reconcile_tenant(patch, spec, status=None, meta=META):
+def _reconcile_tenant(patch, spec, status=None, meta=META, old=None):
+    """``old``: the last spec that was applied, as kopf keeps it on the resource."""
     return tenant_handlers.reconcile_tenant(
-        spec=spec, meta=meta, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY
+        spec=spec, meta=meta, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY,
+        old=None if old is None else {"spec": old},
     )
 
 
@@ -2981,6 +2985,130 @@ def test_an_error_on_a_tenant_never_quotes_the_spec_or_the_answer(
         assert " in refuse_the_secret\n" in caplog.text
     for shown in (str(failed.value), caplog.text, json.dumps([dict(patch), events])):
         assert CANARY not in shown
+
+
+FULL = {
+    "resourceQuota": {"pods": 5},
+    "limits": {},
+    "networkIsolation": True,
+    "secrets": [{"name": "registry", "data": {"a": "1"}}, {"name": "kept", "data": {}}],
+}
+BARE = {"networkIsolation": False, "secrets": [{"name": "kept", "data": {}}]}
+TAKEN_OFF = ["LimitRange elpio-limits", "NetworkPolicy elpio-isolation", "ResourceQuota elpio-quota", "Secret registry"]
+
+
+def _made(cluster, spec=FULL, uid=META["uid"]):
+    """The objects that a tenant of this spec has in the cluster."""
+    owner = {"kind": "ElpioTenant", "name": "acme", "uid": uid}
+    for obj in render_tenant("acme", TenantSpec.from_cr(spec), owner=owner):
+        cluster.objects[(obj["apiVersion"], obj["kind"], obj["metadata"]["name"])] = obj
+
+
+def _there(cluster):
+    """What ``FULL`` asks for and ``BARE`` does not, as it is in the cluster."""
+    return sorted(f"{kind} {name}" for _, kind, name in cluster.objects if f"{kind} {name}" in TAKEN_OFF)
+
+
+def test_a_change_of_the_spec_deletes_what_it_takes_off_and_nothing_else(cluster):
+    _made(cluster)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, BARE, old=FULL)
+    assert _there(cluster) == []
+    assert sorted(cluster.deleted) == ["elpio-isolation", "elpio-limits", "elpio-quota", "registry"]
+    assert patch.status["ready"] is True
+    assert _message(patch) == "namespace acme provisioned"
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        # The operator starts again, or it is another version.
+        BARE,
+        # This change takes off something else.
+        {**BARE, "labels": {"team": "a"}},
+        # It comes back from another namespace: that one had them, and this one from before.
+        {**FULL, "namespace": "other"},
+        # Nothing tells what it takes off.
+        None,
+        {**FULL, "rbac": {"role": "root"}},
+    ],
+)
+def test_what_an_earlier_version_left_stays_and_is_named(cluster, old):
+    _made(cluster)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, BARE, old=old)
+    assert cluster.deleted == []
+    assert _there(cluster) == TAKEN_OFF
+    assert patch.status["ready"] is True
+    assert ", ".join(TAKEN_OFF) in _message(patch)
+    assert "Without the NetworkPolicy, the other namespaces reach the pods" in _message(patch)
+
+
+def test_a_tenant_does_not_delete_an_object_of_someone_else(cluster):
+    _made(cluster, uid="someone-else")
+    for key in [key for key in cluster.objects if key[2] not in ("registry", "elpio-quota", "elpio-limits")]:
+        del cluster.objects[key]
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, BARE, old=FULL)
+    assert cluster.deleted == []
+    assert _message(patch) == "namespace acme provisioned"
+
+
+def test_a_refused_deletion_is_told_and_comes_back(cluster, events):
+    _made(cluster)
+    cluster.refused["registry"] = ApiException(status=403)
+    patch = kopf.Patch()
+    # An error: kopf keeps the spec of before, and calls again with it.
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, BARE, old=FULL)
+    assert _there(cluster) == ["Secret registry"]
+    applied = _conditions(patch)["SpecApplied"]
+    assert applied["status"] == "False"
+    assert "Secret registry, still there" in applied["message"]
+
+    cluster.refused.clear()
+    again = kopf.Patch()
+    _reconcile_tenant(again, BARE, status=dict(patch.status), old=FULL)
+    assert _there(cluster) == []
+    assert _conditions(again)["SpecApplied"]["status"] == "True"
+
+
+def test_an_object_that_a_finalizer_holds_is_not_gone(cluster, events):
+    _made(cluster)
+    cluster.objects[("v1", "Secret", "registry")]["metadata"]["finalizers"] = ["example.com/hold"]
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, BARE, old=FULL)
+    assert "Secret registry, still there" in _conditions(patch)["SpecApplied"]["message"]
+
+
+def test_a_service_account_of_before_stays_without_the_role(cluster):
+    _made(cluster, {"serviceAccount": "first"})
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, {"serviceAccount": "second"}, old={"serviceAccount": "first"})
+    assert cluster.deleted == []
+    binding = next(o for o in cluster.applied if o["kind"] == "RoleBinding")
+    assert [s["name"] for s in binding["subjects"]] == ["second"]
+    assert "without the role of the tenant: ServiceAccount first" in _message(patch)
+
+    still = {"serviceAccount": "second", "rbac": {"serviceAccounts": ["first"]}}
+    _reconcile_tenant(patch, still, old={"serviceAccount": "second"})
+    assert _message(patch) == "namespace acme provisioned"
+
+
+def test_a_tenant_that_moves_leaves_its_first_namespace_as_it_is(cluster):
+    _made(cluster)
+    _reconcile_tenant(kopf.Patch(), {**BARE, "namespace": "other"}, old=FULL)
+    assert cluster.deleted == ["elpio-tenant-edit"]
+    assert _there(cluster) == TAKEN_OFF
+
+
+def test_kopf_keeps_the_spec_of_before_until_the_handler_succeeds():
+    """What the deletions rest on: written on the resource, and compared when the operator starts."""
+    stored = kopf.OperatorSettings().persistence.diffbase_storage
+    patch = kopf.Patch()
+    stored.store(body=kopf.Body({"metadata": {}, "spec": FULL}), patch=patch, essence={"spec": FULL})
+    assert stored.fetch(body=kopf.Body({**patch, "spec": BARE}))["spec"] == FULL
 
 
 BINDING, SPACE = ("rbac.authorization.k8s.io/v1", "RoleBinding"), ("v1", "Namespace")

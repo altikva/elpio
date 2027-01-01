@@ -197,6 +197,30 @@ until_ok 60 "mover has its second namespace" bound_to second-home "edit "
 until_ok 60 "held has its second role" kubectl get rolebinding/elpio-tenant-view -n held
 note "$ENGINE: on $OLD: bindings of reduced: $(bindings reduced), create for stays: $(may_create reduced stays), for leaves: $(may_create reduced leaves)"
 sheet=$(kubectl get elpiotenant reduced mover -o jsonpath='{.items[*].metadata.generation}')
+# A tenant whose spec asks for less on $OLD, one that will after the upgrade, and a Secret of someone else.
+guarded() { # <tenant> <more or less>
+  local more=''
+  [ "$2" = less ] || more='resourceQuota: { pods: 20 }, limits: {}, secrets: [{ name: registry, data: { a: "1" } }],'
+  kubectl apply -f - <<EOF
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTenant
+metadata: { name: $1 }
+spec: { $more networkIsolation: $([ "$2" = less ] && echo false || echo true) }
+EOF
+}
+guards() { # what a tenant has of them: 4 when all are there
+  kubectl get resourcequota/elpio-quota limitrange/elpio-limits networkpolicy/elpio-isolation secret/registry \
+    -n "$1" -o name --ignore-not-found | wc -l | tr -d ' '
+}
+has_guards() { [ "$(guards "$1")" = "$2" ]; }
+applied() { [ "$(tenant "$1" '{.metadata.generation}')" = "$(tenant "$1" '{.status.observedGeneration}')" ]; }
+for name in shrunk shrinks; do
+  guarded "$name" more
+  until_ok 60 "$name has its four objects" has_guards "$name" 4
+done
+guarded shrunk less
+until_ok 60 "the change of shrunk is applied" applied shrunk
+note "$ENGINE: on $OLD: objects of shrunk that its spec no longer asks for: $(guards shrunk)"
 for ns in "$NS" red blue; do client "$ns"; service "$ns" 1; done
 for ns in "$NS" red blue; do
   kubectl wait pod/client -n "$ns" --for=condition=Ready --timeout=3m
@@ -268,6 +292,30 @@ until_ok 30 "stays cannot create a Deployment in held any more" lost
 ready_again() { [ "$(tenant held '{.status.ready}')" = true ]; }
 until_ok 150 "held is ready again" ready_again
 note "$ENGINE: a tenant reduced and a tenant moved on $OLD only have the binding of their spec after the upgrade"
+
+step "A tenant loses what a change of its spec takes off, and the upgrade takes nothing"
+names_rest() { [[ "$(tenant shrunk '{.status.ready} {.status.conditions[?(@.type=="Ready")].message}')" == "true "*"still there and in force: LimitRange elpio-limits, NetworkPolicy elpio-isolation, ResourceQuota elpio-quota, Secret registry"* ]]; }
+until_ok 120 "the state of shrunk names what $OLD left" names_rest
+has_guards shrunk 4 || fail "the upgrade deleted objects of shrunk"
+kubectl create secret generic by-hand -n shrinks --from-literal=a=1
+kubectl label secret by-hand -n shrinks app.kubernetes.io/managed-by=elpio elpio.io/tenant=shrinks
+# The change comes while the operator is down, and a finalizer holds the Secret at first.
+kubectl patch secret registry -n shrinks --type merge -p '{"metadata":{"finalizers":["example.com/hold"]}}'
+kubectl scale deploy/elpio-operator -n elpio-system --replicas=0
+stopped() { local pods; pods=$(kubectl get pods -n elpio-system -l app=elpio-operator -o name) && [ -z "$pods" ]; }
+until_ok 120 "the operator is down" stopped
+guarded shrinks less
+has_guards shrinks 4 || fail "someone else deleted objects of shrinks"
+kubectl scale deploy/elpio-operator -n elpio-system --replicas=1
+kubectl rollout status deploy/elpio-operator -n elpio-system --timeout=3m
+until_ok 120 "only the Secret that is held is left" has_guards shrinks 1
+held_back() { [[ "$(tenant shrinks '{.status.conditions[?(@.type=="SpecApplied")].message}')" == *"Secret registry, still there"* ]]; }
+until_ok 60 "the state of shrinks names it" held_back
+kubectl patch secret registry -n shrinks --type merge -p '{"metadata":{"finalizers":null}}'
+until_ok 60 "nothing is left of what the change takes off" has_guards shrinks 0
+until_ok 150 "the change of shrinks is applied" applied shrinks
+kubectl get secret by-hand -n shrinks >/dev/null || fail "the Secret of someone else is gone"
+note "$ENGINE: a change made while the operator was down deletes the four objects that it takes off, and the upgrade none"
 
 step "A tenant that has the name of a namespace of the platform"
 [ "$(kubectl get ns green -o jsonpath='{.metadata.uid}')" = "$green" ] || fail "the namespace of green was replaced"
