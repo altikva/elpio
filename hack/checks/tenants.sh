@@ -158,6 +158,45 @@ EOF
 for ns in red blue green; do
   until_ok 60 "$ns is isolated" kubectl get networkpolicy elpio-isolation -n "$ns"
 done
+# A role that goes down on $OLD, for a member that stays and one that leaves, and a move.
+bindings() { kubectl get rolebinding -n "$1" -o name | sed -n 's|.*/elpio-tenant-||p' | sort | tr '\n' ' '; }
+bound_to() { [ "$(bindings "$1")" = "$2" ]; }
+may_create() { # A "no" can come with its reason.
+  local answer
+  answer=$(kubectl auth can-i create deployments -n "$1" --as="$2" 2>/dev/null || true)
+  echo "${answer%% *}"
+}
+# What a member with the role admin can do to keep a binding.
+hold() { kubectl patch rolebinding elpio-tenant-edit -n held --type merge -p "{\"metadata\":{\"finalizers\":[$1]}}"; }
+member() { # <tenant> <namespace> <role> <user...>
+  local name=$1 home=$2 role=$3
+  shift 3
+  kubectl apply -f - <<EOF
+apiVersion: elpio.io/v1alpha1
+kind: ElpioTenant
+metadata: { name: $name }
+spec: { namespace: $home, rbac: { role: $role, users: [$(IFS=,; echo "$*")] } }
+EOF
+}
+member reduced reduced edit stays leaves
+member mover first-home edit stays
+member held held edit stays
+until_ok 60 "reduced has its first role" bound_to reduced "edit "
+until_ok 60 "mover has its first namespace" bound_to first-home "edit "
+until_ok 60 "held has its first role" bound_to held "edit "
+hold '"example.com/hold"'
+[ "$(may_create reduced leaves)" = yes ] || fail "on $OLD, the member has no right to lose"
+kubectl create rolebinding by-hand -n reduced --clusterrole=edit --user=other
+kubectl label rolebinding by-hand -n reduced app.kubernetes.io/managed-by=elpio elpio.io/tenant=reduced
+kubectl create configmap data -n first-home --from-literal=kept=yes
+member reduced reduced view stays
+member mover second-home edit stays
+member held held view stays
+until_ok 60 "reduced has its second role" kubectl get rolebinding/elpio-tenant-view -n reduced
+until_ok 60 "mover has its second namespace" bound_to second-home "edit "
+until_ok 60 "held has its second role" kubectl get rolebinding/elpio-tenant-view -n held
+note "$ENGINE: on $OLD: bindings of reduced: $(bindings reduced), create for stays: $(may_create reduced stays), for leaves: $(may_create reduced leaves)"
+sheet=$(kubectl get elpiotenant reduced mover -o jsonpath='{.items[*].metadata.generation}')
 for ns in "$NS" red blue; do client "$ns"; service "$ns" 1; done
 for ns in "$NS" red blue; do
   kubectl wait pod/client -n "$ns" --for=condition=Ready --timeout=3m
@@ -204,6 +243,31 @@ for ns in red blue; do
 done
 two_walls "after the upgrade"
 note "$ENGINE: the services of two isolated tenants answer through the gateway, and their pods do not reach each other"
+
+step "A tenant has the binding of its spec, and no other that it made"
+until_ok 120 "reduced only has the one of its role, without a change of its spec" bound_to reduced "view "
+until_ok 60 "mover has none in its first namespace" bound_to first-home ""
+[ "$(kubectl get elpiotenant reduced mover -o jsonpath='{.items[*].metadata.generation}')" = "$sheet" ] || fail "the spec of a tenant changed"
+for user in stays leaves; do
+  [ "$(may_create reduced "$user")" = no ] || fail "$user can still create a Deployment in reduced"
+done
+[ "$(may_create first-home stays)" = no ] || fail "stays can still create a Deployment in the first namespace"
+[ "$(may_create second-home stays)" = yes ] || fail "stays has lost its right in the second namespace"
+[ "$(kubectl auth can-i list deployments -n reduced --as=stays || true)" = yes ] || fail "stays cannot read in reduced"
+[ "$(may_create reduced other)" = yes ] || fail "the binding made by hand is gone"
+[ "$(field configmap/data '{.data.kept}' first-home)" = yes ] || fail "the first namespace of mover lost its data"
+says_where() { [[ "$(tenant mover '{.status.ready} {.status.conditions[?(@.type=="Ready")].message}')" == "true "*"namespace first-home of an earlier spec"*"Deleting the tenant deletes it too"* ]]; }
+until_ok 60 "the state of mover names its first namespace" says_where
+not_ready() { [[ "$(tenant held '{.status.ready} {.status.conditions[?(@.type=="Ready")].message}')" == "false "*"held/elpio-tenant-edit"* ]]; }
+until_ok 120 "held is not ready, and names the binding that a finalizer keeps" not_ready
+note "$ENGINE: while a finalizer holds the earlier binding, create for stays: $(may_create held stays)"
+hold ''
+until_ok 30 "held only has the one of its role once the finalizer is gone" bound_to held "view "
+lost() { [ "$(may_create held stays)" = no ]; }
+until_ok 30 "stays cannot create a Deployment in held any more" lost
+ready_again() { [ "$(tenant held '{.status.ready}')" = true ]; }
+until_ok 150 "held is ready again" ready_again
+note "$ENGINE: a tenant reduced and a tenant moved on $OLD only have the binding of their spec after the upgrade"
 
 step "A tenant that has the name of a namespace of the platform"
 [ "$(kubectl get ns green -o jsonpath='{.metadata.uid}')" = "$green" ] || fail "the namespace of green was replaced"

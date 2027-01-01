@@ -233,14 +233,16 @@ def read_object(obj: Dict[str, Any], dyn: Optional["dynamic.DynamicClient"] = No
 def list_objects(
     api_version: str,
     kind: str,
-    namespace: str,
-    label_selector: str,
+    namespace: Optional[str],
+    label_selector: str = "",
     dyn: Optional["dynamic.DynamicClient"] = None,
+    name: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """List the objects of a namespace that match a label selector."""
+    """List the objects that match, in a namespace or, with ``None``, in all of them."""
     dyn = dyn or client()
     api = dyn.resources.get(api_version=api_version, kind=kind)
-    return api.get(namespace=namespace, label_selector=label_selector).to_dict().get("items") or []
+    asked = {"field_selector": f"metadata.name={name}"} if name else {}
+    return api.get(namespace=namespace, label_selector=label_selector, **asked).to_dict().get("items") or []
 
 
 def merge_object(
