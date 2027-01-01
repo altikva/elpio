@@ -333,6 +333,9 @@ until_ok 180 "a change to the service scaled on CPU goes through" eval "ask http
 
 step "Back to $OLD"
 start_probe
+# Helm 4 cannot go back from two webhooks in one object, as 0.3.3 to 0.3.6 have them: the
+# known way around. The rollback makes the object again.
+kubectl delete mutatingwebhookconfiguration elpio-service-defaults
 helm rollback elpio 1 -n elpio-system --wait --timeout 5m
 dispatchers "$OLD"
 for kind in rabbit nats; do queues publish "$kind" jobs "$kind-8" "$kind-9"; done
