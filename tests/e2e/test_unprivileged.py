@@ -18,8 +18,10 @@ ENGINE = os.getenv("ELPIO_ENGINE", "knative").lower()
 pytestmark = pytest.mark.e2e
 
 NS = "default"
+LABEL = "serving.knative.dev/service" if ENGINE == "knative" else "elpio.io/service"
 IMAGES = {
-    "runs-as-user": {"repository": "ghcr.io/knative/helloworld-go", "tag": "latest"},
+    # Its user is a number, 101: of a name, Kubernetes cannot tell that it is not root, and refuses it too.
+    "runs-as-user": {"repository": "docker.io/nginxinc/nginx-unprivileged", "tag": "1.30.6-alpine-slim"},
     "runs-as-root": {"repository": "registry.k8s.io/e2e-test-images/agnhost", "tag": "2.47"},
 }
 
@@ -37,8 +39,20 @@ def _until(name, expected, *words, timeout=180):
         shown = (status.get("ready"), ready.get("reason"))
         if shown == expected and all(word in ready.get("message", "") for word in words):
             return
-        assert time.time() < end, f"{name}: not {expected} {words} within {timeout}s: {ready}"
+        assert time.time() < end, f"{name}: not {expected} {words} within {timeout}s: {status}\n{_seen(name)}"
         time.sleep(2)
+
+
+def _seen(name):
+    """What the cluster has of a service: the child of the engine, and the state of its containers."""
+    child = "services.serving.knative.dev" if ENGINE == "knative" else "deployment"
+    state = "{range .items[*]}{.metadata.name}: {.status.containerStatuses[*].state}{'\\n'}{end}"
+    return "\n".join(
+        (
+            _kubectl("get", child, name, "-n", NS, "-o", "jsonpath={.metadata.generation} {.status}", check=False),
+            _kubectl("get", "pods", "-n", NS, "-l", f"{LABEL}={name}", "-o", f"jsonpath={state}", check=False),
+        )
+    )
 
 
 def _service(name, unprivileged):
@@ -64,8 +78,7 @@ def test_an_image_that_runs_as_root_is_refused_with_the_reason(services):
     _until("runs-as-user", (True, "Reconciled"))
     _until("runs-as-root", (False, "PodCannotStart"), "CreateContainerConfigError", "root")
 
-    label = "serving.knative.dev/service" if ENGINE == "knative" else "elpio.io/service"
-    pods = json.loads(_kubectl("get", "pods", "-n", NS, "-l", f"{label}=runs-as-user", "-o", "json"))["items"]
+    pods = json.loads(_kubectl("get", "pods", "-n", NS, "-l", f"{LABEL}=runs-as-user", "-o", "json"))["items"]
     # The proxy that Knative adds has its own settings.
     containers = [c for pod in pods for c in pod["spec"]["containers"] if c["name"] != "queue-proxy"]
     assert containers
