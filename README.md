@@ -374,6 +374,11 @@ tenant.
 As long as one of these bindings is there, even held by a finalizer, it gives its role: the tenant is not ready,
 with the reason `EarlierRoleBinding`, and its state names it. Elpio tries again, and leaves the finalizer alone.
 
+A change of the spec also deletes what it takes off: a `Secret`, the quota, the limits, or the `NetworkPolicy` when
+`networkIsolation` becomes `false`, which opens the namespace. Only an object that the tenant made goes. One that was
+already out of the spec before the change stays, such as what a version up to 0.3.6 left: the state of the tenant
+names it. An earlier `serviceAccount` always stays, without the role of the tenant, for the pods that use it.
+
 A member with the `admin` role can give rights to others. Those `RoleBindings` are not from Elpio, and stay when
 the role of the tenant goes down. Read all of them after such a change:
 `kubectl get rolebindings -n <namespace> -o wide`.
