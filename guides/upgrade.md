@@ -27,7 +27,7 @@ The settings that you added to the operator with `kubectl set env` stay. Those t
 from it with `elpio install --manifests deploy`.
 
 `elpio install` does not touch the admission webhook. If you installed it from `deploy/webhook/webhook.yaml`,
-**write your list of allowed registries in the new file before you apply it.** The files up to 0.3.5 have an
+**write your list of allowed registries in the new file before you apply it.** The files up to 0.3.6 have an
 empty list, which lets every image in. Later ones leave the list out: a list set with `kubectl set env` after
 such a file stays, but one that was in the file applied before, or set over it, is removed. Without a list, the
 webhook says in its log, when it starts, that it accepts the images of every registry.
