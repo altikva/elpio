@@ -18,11 +18,11 @@ All notable changes to Elpio are documented here. Format loosely follows
   went on answering, but their changes were no longer applied, while they were still shown as ready. To get out
   of it: `elpio install --engine keda`. The changes that were waiting are then applied.
   When `ELPIO_ENGINE` comes from a ConfigMap or a Secret, the command stops before any change and says what to do.
-- `helm rollback` with Helm 4 from 0.3.3, 0.3.4 or 0.3.5 to an earlier version was refused, with
+- `helm rollback` with Helm 4 from any version between 0.3.3 and 0.3.6 to an earlier one was refused, with
   `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
   and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
   a service can be refused for a moment: try again. In a trial, one request out of 334 was, and none went in
-  without the checks. To go back from one of these three versions without
+  without the checks. To go back from one of these versions without
   upgrading, first run `kubectl delete mutatingwebhookconfiguration elpio-service-defaults`.
 - A restart of the operator with many services no longer slows down when the cluster lacks a kind that the
   operator looks for: a `Certificate` without cert-manager, or an `HTTPScaledObject` with a KEDA HTTP add-on
@@ -41,6 +41,66 @@ All notable changes to Elpio are documented here. Format loosely follows
   Kubernetes and the image. A service of which no pod has started since its last change stays ready, with the
   reason `NotStarted`. `elpio status` shows the reason and the message. The role of the operator gets the right
   to list the pods: with a role of your own, add `list` on `pods`, or the state stays `NotStarted`.
+
+## [0.3.6] - 2027-01-01
+
+**This is a security fix. Every version from 0.1.0 to 0.3.5 is affected.** Everyone should upgrade, and
+without waiting if you ever changed `rbac.role` or `spec.namespace` of an `ElpioTenant`.
+
+### Security
+- `ElpioTenant`: when `rbac.role` changed, the `RoleBinding` of the role before stayed next to the new one, and the
+  tenant was shown as ready. A tenant that went from `admin` or `edit` to `view` kept its rights, and so did a
+  member taken off the list in the same change. When `spec.namespace` changed, the binding stayed in the
+  namespace before. These bindings are now deleted.
+
+### Upgrading from 0.3.5
+Upgrade the operator: `helm upgrade` with the chart of a clone at the tag `v0.3.6`, or `elpio install`
+from the 0.3.6 package. The CRDs and the rights of the operator do not change. The dispatchers of the tasks that
+name no image restart on 0.3.6. From a version before 0.3.5, read the notes of the versions in between too.
+
+With KEDA, do not run `elpio install` as it is. In this version it has no option for the engine, and it sets the
+operator back to `knative`: the changes of the services are then no longer applied. From 0.3.5, change the image only:
+
+```bash
+kubectl set image -n elpio-system deployment/elpio-operator operator=ghcr.io/altikva/elpio:0.3.6
+```
+
+From an earlier version, set `ELPIO_ENGINE` to `keda` in `deploy/operator/deployment.yaml` of a clone at the tag
+`v0.3.6`, then run `elpio install --manifests deploy` in it. If the engine was already set back:
+`kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=keda`.
+
+**The upgrade deletes by itself the bindings that an earlier change left**, when the operator starts. Nothing to
+change in the tenants. Only the bindings that the tenant made go. One that has the name of an earlier role and
+another owner stays, and the state of the tenant names it. If a binding cannot be deleted, the tenant is not ready,
+with the reason `EarlierRoleBinding`, and the operator tries again. This is also so for a binding that a finalizer
+holds: Kubernetes gives its rights as long as it is there. Elpio does not remove the finalizer: look at who put it
+there, then remove it yourself.
+
+The service account of the tenant loses its rights as well in a namespace that the tenant left. A pod that stayed
+there and calls the Kubernetes API is refused from then on.
+
+With a role of your own for the operator, check that it has `list` and `delete` on `rolebindings`, and `list` on
+`namespaces`, in the whole cluster.
+
+**If you do not upgrade now**, list these bindings:
+
+```bash
+kubectl get elpiotenants -o custom-columns=TENANT:.metadata.name,ROLE:.spec.rbac.role,NAMESPACE:.status.namespace
+kubectl get rolebindings -A | grep elpio-tenant-
+```
+
+A tenant without a role has `edit`. Each tenant has one binding, `elpio-tenant-<role>`, in its namespace. Delete the
+others: `kubectl delete rolebinding elpio-tenant-<earlier role> -n <namespace>`.
+
+**What the upgrade does not do:**
+- A member who had the `admin` role could give rights to others, with bindings of their own. They are not from Elpio
+  and stay. After a role goes down from `admin`, read all of them: `kubectl get rolebindings -n <namespace> -o wide`.
+- It cannot tell what was done with the rights that stayed.
+- A `Secret` taken off `secrets`, and a quota, limits or a network policy that the spec no longer asks for, still stay.
+
+### Changed
+- `ElpioTenant`: after a change of `spec.namespace`, the state names the namespace before as long as it is there.
+  Elpio does not delete it, since it holds data. It also says when deleting the tenant would delete it.
 
 ## [0.3.5] - 2026-12-29
 
@@ -494,7 +554,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/altikva/elpio/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/altikva/elpio/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/altikva/elpio/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3

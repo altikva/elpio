@@ -29,6 +29,7 @@ from prometheus_client import REGISTRY
 from pydantic import ValidationError
 
 from elpio import k8s
+from elpio.k8s import ApplyFailed
 from elpio.operator import (
     autoscalers,
     common,
@@ -76,6 +77,10 @@ class FakeCluster:
         self.apply_error = None
         self.merged = []
         self.deleted = []
+        # The same, as ``namespace/name``.
+        self.places = []
+        # The names whose deletion alone is refused, with the error.
+        self.refused = {}
         self.errors = {}
         self.resources = self
 
@@ -93,9 +98,9 @@ class _FakeResource:
         self.cluster = cluster
         self.key = (api_version, kind)
 
-    def get(self, name=None, namespace=None, label_selector=None):
+    def get(self, name=None, namespace=None, label_selector=None, field_selector=""):
         if name is None:
-            return self._list(namespace, label_selector)
+            return self._list(namespace, label_selector, field_selector.partition("metadata.name=")[2])
         self.cluster.reads.append((*self.key, name, namespace))
         self._raise("get")
         try:
@@ -103,7 +108,7 @@ class _FakeResource:
         except KeyError:
             raise ApiException(status=404) from None
 
-    def _list(self, namespace, label_selector):
+    def _list(self, namespace, label_selector, name):
         self._raise("list")
         key, _, value = label_selector.partition("=")
         items = [
@@ -111,6 +116,8 @@ class _FakeResource:
             for (api_version, kind, _name), obj in self.cluster.objects.items()
             if (api_version, kind) == self.key
             and (not key or obj.get("metadata", {}).get("labels", {}).get(key) == value)
+            and name in ("", obj.get("metadata", {}).get("name"))
+            and namespace in (None, obj.get("metadata", {}).get("namespace") or namespace)
         ]
         return _Found({"items": items})
 
@@ -120,8 +127,18 @@ class _FakeResource:
 
     def delete(self, name, namespace, **kwargs):
         self._raise("delete")
+        if name in self.cluster.refused:
+            raise self.cluster.refused[name]
+        key = (*self.key, f"{namespace}/{name}")
+        key = key if key in self.cluster.objects else (*self.key, name)
+        meta = self.cluster.objects[key].get("metadata", {})
         self.cluster.deleted.append(name)
-        del self.cluster.objects[(*self.key, name)]
+        self.cluster.places.append(f"{namespace}/{name}")
+        if meta.get("finalizers"):
+            # Accepted, and still there.
+            meta["deletionTimestamp"] = NOW
+        else:
+            del self.cluster.objects[key]
 
     def patch(self, body, **kwargs):
         if kwargs.get("content_type") == "application/merge-patch+json":
@@ -2809,3 +2826,319 @@ def test_an_error_on_a_tenant_never_quotes_the_spec_or_the_answer(
         assert " in refuse_the_secret\n" in caplog.text
     for shown in (str(failed.value), caplog.text, json.dumps([dict(patch), events])):
         assert CANARY not in shown
+
+
+BINDING, SPACE = ("rbac.authorization.k8s.io/v1", "RoleBinding"), ("v1", "Namespace")
+VIEW = {"rbac": {"role": "view"}}
+
+
+def _bound(cluster, role, namespace="acme", uid=META["uid"], writer="elpio", labels=None, **more):
+    """A binding in the cluster, with the name that Elpio gives to the one of ``role``."""
+    home = {"name": "acme", "ownerReferences": [{"uid": META["uid"]}]}
+    cluster.objects.setdefault((*SPACE, "acme"), {"metadata": home})
+    name = f"elpio-tenant-{role}"
+    meta = {"name": name, "namespace": namespace, "labels": labels or {}, **more}
+    meta["managedFields"] = [{"manager": writer}]
+    if uid:
+        meta["ownerReferences"] = [{"uid": uid}]
+    cluster.objects[(*BINDING, name if namespace == "acme" else f"{namespace}/{name}")] = {"metadata": meta}
+
+
+@pytest.fixture
+def deleted(cluster):
+    """What the tenant deletes, as ``namespace/name``."""
+    return cluster.places
+
+
+def _message(patch):
+    return _conditions(patch)["Ready"]["message"]
+
+
+@pytest.mark.parametrize("before, after", [("admin", "view"), ("edit", "view"), ("view", "admin")])
+def test_a_tenant_only_keeps_the_binding_of_its_role(cluster, before, after):
+    _bound(cluster, before)
+    _bound(cluster, after)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, {"rbac": {"role": after}})
+    assert cluster.deleted == [f"elpio-tenant-{before}"]
+    assert [o["roleRef"]["name"] for o in cluster.applied if o["kind"] == "RoleBinding"] == [after]
+    assert patch.status["ready"] is True
+    assert _message(patch) == "namespace acme provisioned"
+
+
+def test_the_labels_of_an_earlier_binding_do_not_count(cluster, deleted):
+    """``spec.labels`` can replace those of Elpio, and a member can take them off."""
+    _bound(cluster, "admin", labels={"elpio.io/tenant": "blue", "app.kubernetes.io/managed-by": "helm"})
+    _reconcile_tenant(kopf.Patch(), VIEW)
+    assert deleted == ["acme/elpio-tenant-admin"]
+
+
+@pytest.mark.parametrize("uid, writer", [("someone-else", "elpio"), (None, "kubectl-create")])
+def test_a_binding_that_the_tenant_did_not_make_stays_and_is_named(cluster, deleted, uid, writer):
+    ours = {"elpio.io/tenant": "acme", "app.kubernetes.io/managed-by": "elpio"}
+    _bound(cluster, "admin", uid=uid, writer=writer, labels=ours)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, VIEW)
+    assert deleted == []
+    assert "the RoleBinding acme/elpio-tenant-admin has the name of an earlier role" in _message(patch)
+
+
+def test_a_binding_that_lost_its_owner_is_known_by_its_writer(cluster, deleted):
+    _bound(cluster, "admin", uid=None)
+    _reconcile_tenant(kopf.Patch(), VIEW)
+    assert deleted == ["acme/elpio-tenant-admin"]
+
+
+def test_a_tenant_leaves_the_bindings_of_the_others_alone(cluster, deleted):
+    _bound(cluster, "admin", namespace="blue", uid="uid-of-blue")
+    _bound(cluster, "edit", namespace="green", uid=None)
+    cluster.seed(*BINDING, "by-hand", {"metadata": {"name": "by-hand", "namespace": "acme"}})
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, VIEW)
+    assert deleted == []
+    assert _message(patch) == "namespace acme provisioned"
+
+
+@pytest.mark.parametrize("refused", ["Secret", "ResourceQuota", "RoleBinding"])
+def test_an_earlier_role_goes_whatever_else_is_refused(cluster, events, monkeypatch, refused):
+    _bound(cluster, "admin")
+    real = common._apply
+
+    def apply(obj, live):
+        if obj["kind"] == refused:
+            raise ApplyFailed(obj, ApiException(status=403))
+        real(obj, live)
+
+    monkeypatch.setattr(common, "_apply", apply)
+    with pytest.raises(kopf.TemporaryError):
+        spec = {**VIEW, "resourceQuota": {"pods": 3}, "secrets": [{"name": "registry", "data": {"a": "1"}}]}
+        _reconcile_tenant(kopf.Patch(), spec)
+    assert cluster.deleted == ["elpio-tenant-admin"]
+
+
+def test_an_earlier_role_goes_when_a_secret_has_a_name_that_is_taken(cluster, deleted, events):
+    _bound(cluster, "admin")
+    cluster.objects[("v1", "Secret", "registry")] = {"metadata": {"name": "registry", "namespace": "acme"}}
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, {**VIEW, "secrets": [{"name": "registry", "data": {"a": "1"}}]})
+    assert deleted == ["acme/elpio-tenant-admin"]
+    assert patch.status["ready"] is False
+
+
+@pytest.mark.parametrize("secrets", [[], [{"name": "registry", "data": {"a": "1"}}]])
+def test_the_new_binding_is_there_before_the_earlier_one_goes_and_the_secrets_come_last(
+    cluster, monkeypatch, secrets
+):
+    _bound(cluster, "admin")
+    there, real = [], tenant_handlers.delete_stale
+
+    def look(*args):
+        there.extend(o["kind"] for o in cluster.applied)
+        real(*args)
+
+    monkeypatch.setattr(tenant_handlers, "delete_stale", look)
+    _reconcile_tenant(kopf.Patch(), {**VIEW, "secrets": secrets})
+    assert "RoleBinding" in there
+    assert "Secret" not in there
+
+
+def test_a_tenant_is_not_ready_with_an_earlier_role_and_tries_again(cluster, events):
+    _bound(cluster, "admin")
+    cluster.errors["delete"] = ApiException(status=403)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, VIEW)
+    assert patch.status["ready"] is False
+    assert "acme/elpio-tenant-admin" in _message(patch)
+    assert _conditions(patch)["SpecApplied"]["status"] == "False"
+
+    del cluster.errors["delete"]
+    again = kopf.Patch()
+    _reconcile_tenant(again, VIEW, status=dict(patch.status))
+    assert again.status["ready"] is True
+    assert cluster.deleted == ["elpio-tenant-admin"]
+
+
+def test_a_tenant_is_not_ready_when_its_bindings_cannot_be_read(cluster, events):
+    cluster.errors["list"] = ApiException(status=403)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, {})
+    assert patch.status["ready"] is False
+    assert "Elpio cannot tell" in _message(patch)
+
+
+def test_a_role_that_goes_down_and_up_again_leaves_one_binding(cluster):
+    for role, other in (("view", "edit"), ("edit", "view")):
+        _bound(cluster, "edit")
+        _bound(cluster, "view")
+        cluster.deleted.clear()
+        _reconcile_tenant(kopf.Patch(), {"rbac": {"role": role}})
+        assert cluster.deleted == [f"elpio-tenant-{other}"]
+
+
+def test_an_operator_stopped_in_the_middle_finishes_when_it_starts_again(cluster, monkeypatch):
+    _bound(cluster, "admin")
+    _bound(cluster, "edit")
+    real = tenant_handlers.delete_stale
+
+    def stop_after_one(*args):
+        real(*args)
+        raise SystemExit
+
+    monkeypatch.setattr(tenant_handlers, "delete_stale", stop_after_one)
+    with pytest.raises(SystemExit):
+        _reconcile_tenant(kopf.Patch(), VIEW)
+    assert len(cluster.deleted) == 1
+
+    monkeypatch.setattr(tenant_handlers, "delete_stale", real)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, VIEW)
+    assert sorted(cluster.deleted) == ["elpio-tenant-admin", "elpio-tenant-edit"]
+    assert patch.status["ready"] is True
+
+
+def test_a_tenant_that_moves_keeps_no_binding_in_the_namespaces_before(cluster, deleted):
+    # Of the same role too: the name is the same, the place is not.
+    _bound(cluster, "edit", namespace="before")
+    _bound(cluster, "admin", namespace="long-before")
+    _bound(cluster, "edit")
+    _reconcile_tenant(kopf.Patch(), {})
+    assert sorted(deleted) == ["before/elpio-tenant-edit", "long-before/elpio-tenant-admin"]
+
+
+def test_a_tenant_that_cannot_move_keeps_its_rights_where_it_is(cluster, deleted, events):
+    _bound(cluster, "edit", namespace="before")
+    cluster.objects[(*SPACE, "taken")] = {"metadata": {"name": "taken"}}
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(kopf.Patch(), {"namespace": "taken"})
+    assert deleted == []
+
+
+@pytest.mark.parametrize("target, reason", [("taken", "NameTaken"), ("keda", "NameReserved")])
+def test_a_refused_move_says_that_the_earlier_role_is_still_given(cluster, deleted, events, target, reason):
+    """The role goes down in the same change: the namespace before still gives the earlier one."""
+    _bound(cluster, "admin", namespace="before")
+    cluster.objects[(*SPACE, target)] = {"metadata": {"name": target}}
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, {"namespace": target, **VIEW})
+    assert deleted == []
+    assert patch.status["ready"] is False
+    assert _ready_reason(patch) == reason
+    assert "give their role: before/elpio-tenant-admin" in _message(patch)
+    assert _conditions(patch)["SpecApplied"]["status"] == "False"
+
+
+def test_a_refused_move_deletes_nothing_in_the_namespace_of_another(cluster, deleted, events):
+    """A binding without an owner, that Elpio wrote: another tenant may have left it there."""
+    cluster.objects[(*SPACE, "taken")] = {"metadata": {"name": "taken", "labels": {"elpio.io/tenant": "blue"}}}
+    _bound(cluster, "admin", namespace="taken", uid=None)
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(kopf.Patch(), {"namespace": "taken", **VIEW})
+    assert deleted == []
+
+
+@pytest.mark.parametrize("going", [True, False])
+def test_a_tenant_is_not_ready_while_a_finalizer_holds_an_earlier_binding(cluster, events, going):
+    """Kubernetes gives the role of a binding as long as it is there, even on its way out."""
+    more = {"deletionTimestamp": NOW} if going else {}
+    _bound(cluster, "admin", finalizers=["example.com/hold"], **more)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, VIEW)
+    assert patch.status["ready"] is False
+    assert _ready_reason(patch) == "EarlierRoleBinding"
+    assert "acme/elpio-tenant-admin" in _message(patch)
+    # It is left to who put it there.
+    held = cluster.objects[(*BINDING, "elpio-tenant-admin")]["metadata"]
+    assert held["finalizers"] == ["example.com/hold"]
+
+    del cluster.objects[(*BINDING, "elpio-tenant-admin")]
+    again = kopf.Patch()
+    _reconcile_tenant(again, VIEW, status=dict(patch.status))
+    assert again.status["ready"] is True
+
+
+@pytest.mark.parametrize("home", ["acme", "before"])
+@pytest.mark.parametrize("how", ["refused", "held"])
+def test_an_earlier_binding_that_resists_does_not_keep_the_others(cluster, deleted, events, how, home):
+    _bound(cluster, "admin", namespace=home, **({"finalizers": ["example.com/hold"]} if how == "held" else {}))
+    _bound(cluster, "edit")
+    if how == "refused":
+        cluster.refused["elpio-tenant-admin"] = ApiException(status=403)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError) as failed:
+        _reconcile_tenant(patch, VIEW)
+    assert "acme/elpio-tenant-edit" in deleted
+    assert patch.status["ready"] is False
+    for told in (str(failed.value), _message(patch)):
+        assert f"{home}/elpio-tenant-admin" in told
+        assert "elpio-tenant-edit" not in told
+
+
+def test_every_earlier_binding_that_resists_is_named(cluster, events):
+    for role in ("admin", "edit"):
+        _bound(cluster, role, finalizers=["example.com/hold"])
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, VIEW)
+    assert "acme/elpio-tenant-admin, acme/elpio-tenant-edit" in _message(patch)
+
+
+def test_an_earlier_binding_that_went_in_the_meantime_is_gone(cluster, monkeypatch):
+    _bound(cluster, "admin")
+
+    def gone(*_args):
+        del cluster.objects[(*BINDING, "elpio-tenant-admin")]
+        raise ApplyFailed({"kind": "RoleBinding", "metadata": {"name": "elpio-tenant-admin"}}, ApiException(status=404))
+
+    monkeypatch.setattr(tenant_handlers, "delete_stale", gone)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, VIEW)
+    assert patch.status["ready"] is True
+
+
+def test_a_name_that_is_taken_is_told_with_the_binding_that_stays(cluster, events):
+    _bound(cluster, "admin", finalizers=["example.com/hold"])
+    cluster.objects[("v1", "Secret", "registry")] = {"metadata": {"name": "registry", "namespace": "acme"}}
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError) as failed:
+        _reconcile_tenant(patch, {**VIEW, "secrets": [{"name": "registry", "data": {"a": "1"}}]})
+    assert "registry already exists" in str(failed.value)
+    assert _ready_reason(patch) == "NameTaken"
+    assert "registry already exists" in _message(patch) and "acme/elpio-tenant-admin" in _message(patch)
+
+
+def test_a_tenant_whose_move_is_refused_half_way_is_not_ready(cluster, deleted, events):
+    _bound(cluster, "admin", namespace="before")
+    cluster.apply_error = ApiException(status=500)
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, {})
+    assert deleted == []
+    assert patch.status["ready"] is False
+    assert "before/elpio-tenant-admin" in _message(patch)
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_a_tenant_says_that_its_namespace_before_is_still_there(cluster, deleted, owned):
+    meta = {"name": "before", "labels": {} if owned else {"elpio.io/tenant": "acme"}}
+    meta["ownerReferences"] = [{"uid": META["uid"]}] if owned else []
+    cluster.objects[(*SPACE, "before")] = {"metadata": meta}
+    cluster.objects[(*SPACE, "other")] = {"metadata": {"name": "other"}}
+    first, second = kopf.Patch(), kopf.Patch()
+    _reconcile_tenant(first, {})
+    # As long as it is there, not only the first time.
+    _reconcile_tenant(second, {}, status=dict(first.status))
+    for patch in (first, second):
+        assert patch.status["ready"] is True
+        assert "the namespace before of an earlier spec is still there" in _message(patch)
+        assert ("Deleting the tenant deletes it too" in _message(patch)) is owned
+        assert "other" not in _message(patch)
+
+    del cluster.objects[(*SPACE, "before")]
+    third = kopf.Patch()
+    _reconcile_tenant(third, {}, status=dict(second.status))
+    assert _message(third) == "namespace acme provisioned"

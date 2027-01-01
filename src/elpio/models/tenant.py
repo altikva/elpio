@@ -28,6 +28,9 @@ KIND = "ElpioTenant"
 PLURAL = "elpiotenants"
 
 
+ROLES = ("admin", "edit", "view")
+
+
 class RbacConfig(BaseModel):
     """Who gets access to the tenant namespace, and at what level."""
 

@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.5).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.6).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -355,6 +355,18 @@ A tenant cannot take a namespace that has a part in the platform: those that eve
 in, listed below. The admission webhook refuses a new tenant of that name, or with it as
 `spec.namespace`; without the webhook the tenant shows `NameReserved`. A tenant that already had one
 goes on as before, and its `Ready` condition asks to move it.
+
+A change of `rbac.role` deletes the `RoleBinding` of the role before. A change of `spec.namespace` does so in the
+namespace before, which stays with all it holds: the state of the tenant names it, and an administrator of the
+cluster deletes it once its data is moved. **Deleting the tenant deletes it too**, unless it was there before the
+tenant.
+
+As long as one of these bindings is there, even held by a finalizer, it gives its role: the tenant is not ready,
+with the reason `EarlierRoleBinding`, and its state names it. Elpio tries again, and leaves the finalizer alone.
+
+A member with the `admin` role can give rights to others. Those `RoleBindings` are not from Elpio, and stay when
+the role of the tenant goes down. Read all of them after such a change:
+`kubectl get rolebindings -n <namespace> -o wide`.
 
 ## Isolation between tenants
 
