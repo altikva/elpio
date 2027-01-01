@@ -16,25 +16,97 @@ that is older than the Tenant is not owned: it stays when the Tenant is deleted.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Dict, List, Optional, Tuple
 
 import kopf
 
-from elpio.k8s import ApplyFailed, read_object
-from elpio.models.tenant import GROUP, PLURAL, VERSION, TenantSpec
+from elpio.k8s import ApplyFailed, list_objects, read_object
+from elpio.models.tenant import GROUP, PLURAL, ROLES, VERSION, TenantSpec
 from elpio.operator.common import (
     NameReserved,
     NameTaken,
     apply_all,
     belongs,
     brief_errors,
+    delete_stale,
     owner_reference,
+    owner_uids,
+    refusals_of,
     refuse,
     show_applied,
     show_not_applied,
 )
 from elpio.status import condition, merge_conditions, now_rfc3339
-from elpio.tenant import platform_namespaces, render_tenant
+from elpio.tenant import binding_name, platform_namespaces, render_tenant
+
+_RBAC = "rbac.authorization.k8s.io/v1"
+# A namespace, and a name in it.
+Place = Tuple[str, str]
+
+
+def _list(api_version: str, kind: str, namespace: Optional[str] = None, name: Optional[str] = None) -> List[Dict]:
+    with refusals_of(kind, name or "(all)"):
+        return list_objects(api_version, kind, namespace, name=name)
+
+
+def _wrote(binding: Dict[str, Any]) -> bool:
+    """Whether Elpio wrote a binding that has no owner any more."""
+    meta = binding["metadata"]
+    writers = {entry.get("manager") for entry in meta.get("managedFields") or []}
+    return not meta.get("ownerReferences") and "elpio" in writers
+
+
+def _earlier_bindings(uid: str, namespace: str, role: str) -> Tuple[List[Place], List[Place]]:
+    """The bindings of the earlier specs of a tenant: those that it made, and those that it may not have.
+
+    There is one for each role, and the spec can have named another namespace before. They are
+    looked for by their names, and the owner is the proof: the labels are not one, since
+    ``spec.labels`` can replace them, and the name alone is not one either.
+    """
+    made, unknown = [], []
+    for other in ROLES:
+        for live in _list(_RBAC, "RoleBinding", name=binding_name(other)):
+            meta = live["metadata"]
+            place = meta["namespace"], meta["name"]
+            if place == (namespace, binding_name(role)) or meta.get("deletionTimestamp"):
+                continue
+            if uid in owner_uids(live) or (place[0] == namespace and _wrote(live)):
+                made.append(place)
+            elif place[0] == namespace:
+                unknown.append(place)
+    return made, unknown
+
+
+def _names(places: List[Place]) -> str:
+    return ", ".join("/".join(place) for place in places)
+
+
+def _show_rights_left(patch: Any, status: Any, left: Optional[List[Place]]) -> None:
+    """Not ready as long as a binding of an earlier spec still gives its role."""
+    message = f"RoleBindings of an earlier spec are still there, and give its role: {_names(left or [])}"
+    if left is None:
+        message = "Elpio cannot tell whether a RoleBinding of an earlier spec is still there"
+    shown = condition("Ready", False, reason="EarlierRoleBinding", message=message)
+    patch.status["ready"] = False
+    patch.status["conditions"] = merge_conditions(status.get("conditions"), [shown], now_rfc3339())
+
+
+def _earlier_namespaces(tenant: str, uid: str, namespace: str) -> str:
+    """What to say of the namespaces that the spec named before. They hold data: they stay."""
+    said = ""
+    for live in _list("v1", "Namespace"):
+        meta = live["metadata"]
+        mine = uid in owner_uids(live)
+        named = (meta.get("labels") or {}).get("elpio.io/tenant") == tenant
+        if meta["name"] == namespace or meta.get("deletionTimestamp") or not (mine or named):
+            continue
+        said += (
+            f"; the namespace {meta['name']} of an earlier spec is still there with all it holds: Elpio does "
+            "not delete it, an administrator of the cluster has to, once its data is moved"
+        )
+        if mine:
+            said += ". Deleting the tenant deletes it too"
+    return said
 
 
 def _was_there_before(namespace: Any, tenant_created: Any) -> bool:
@@ -77,16 +149,51 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
     if kept:
         # Applied without its owner, it loses the one an earlier version gave it.
         namespace["metadata"].pop("ownerReferences", None)
+    # None: not known yet.
+    left: Optional[List[Place]] = None
+    unknown: List[Place] = []
+
+    def drop_earlier_bindings(everywhere: bool) -> None:
+        nonlocal left, unknown
+        left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role)
+        for place in list(left):
+            if everywhere or place[0] == ns:
+                delete_stale(_RBAC, "RoleBinding", place[1], place[0], logger)
+                left.remove(place)
+
+    def before(obj: Dict[str, Any]) -> None:
+        # The new binding is there by now, and the cluster can refuse a Secret.
+        if obj["kind"] == "Secret" and left is None:
+            drop_earlier_bindings(everywhere=True)
+
     try:
-        apply_all(objects, logger, "tenant child")
+        try:
+            apply_all(objects, logger, "tenant child", before=before)
+        except (ApplyFailed, NameTaken):
+            # A role that was taken away goes all the same. Not in the namespace before: the
+            # tenant may still be there, when it is its move that was refused.
+            if left is None:
+                drop_earlier_bindings(everywhere=False)
+            raise
+        if left is None:
+            drop_earlier_bindings(everywhere=True)
+        said = _earlier_namespaces(name, meta["uid"], ns)
     except NameTaken as exc:
         raise refuse(exc, status, patch, body) from exc
     except ApplyFailed as exc:
+        if left is None or left:
+            _show_rights_left(patch, status, left)
         raise show_not_applied(exc, status, patch, body) from exc
 
     message = f"namespace {ns} provisioned"
     if kept:
         message += "; it was there before the tenant, and stays when the tenant is deleted"
+    message += said
+    if unknown:
+        message += (
+            f"; the RoleBinding {_names(unknown)} has the name of an earlier role of the tenant, but another "
+            "owner: it stays, and gives its rights. Delete it if it should not be there"
+        )
     if reserved:
         message += (
             "; it has a part in the platform, and every isolated tenant lets it in: "

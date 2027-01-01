@@ -305,6 +305,15 @@ in, listed below. The admission webhook refuses a new tenant of that name, or wi
 `spec.namespace`; without the webhook the tenant shows `NameReserved`. A tenant that already had one
 goes on as before, and its `Ready` condition asks to move it.
 
+A change of `rbac.role` deletes the `RoleBinding` of the role before. A change of `spec.namespace` does so in the
+namespace before, which stays with all it holds: the state of the tenant names it, and an administrator of the
+cluster deletes it once its data is moved. **Deleting the tenant deletes it too**, unless it was there before the
+tenant.
+
+A member with the `admin` role can give rights to others. Those `RoleBindings` are not from Elpio, and stay when
+the role of the tenant goes down. Read all of them after such a change:
+`kubectl get rolebindings -n <namespace> -o wide`.
+
 ## Isolation between tenants
 
 `networkIsolation`, on by default, closes the namespace of a tenant to the pods of the other
