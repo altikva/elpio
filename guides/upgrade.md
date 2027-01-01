@@ -12,7 +12,7 @@ elpio install
 kubectl -n elpio-system rollout status deployment/elpio-operator --timeout=180s
 ```
 
-**Up to 0.3.5, the command sets the engine back to Knative.** With the KEDA engine, the services go on
+**Up to 0.3.6, the command sets the engine back to Knative.** With the KEDA engine, the services go on
 answering, but their changes are no longer applied, while they are still shown as ready. Put the engine back
 after each `elpio install`; the changes that were waiting are then applied:
 
@@ -20,7 +20,7 @@ after each `elpio install`; the changes that were waiting are then applied:
 kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=keda
 ```
 
-From 0.3.6 the command keeps the engine that is in place, and says which one it is.
+From 0.3.7 the command keeps the engine that is in place, and says which one it is.
 
 `elpio install` does not touch the admission webhook. If you installed it from `deploy/webhook/webhook.yaml`,
 that file has an empty list of allowed registries, which lets every image in: write your own list in the new
@@ -42,7 +42,7 @@ helm history elpio -n elpio-system
 helm rollback elpio <revision> -n elpio-system --wait
 ```
 
-**From 0.3.3, 0.3.4 or 0.3.5 to 0.3.2 or earlier, Helm 4 refuses the rollback**, with
+**From 0.3.3, 0.3.4, 0.3.5 or 0.3.6 to 0.3.2 or earlier, Helm 4 refuses the rollback**, with
 `webhooks[1].sideEffects: Required value`. Delete the configuration of the webhook first; the rollback makes
 it again:
 
@@ -57,7 +57,11 @@ configurations with `kubectl get mutatingwebhookconfiguration`, and use the name
 Elpio, in the last command too. **From the first command to the end of the rollback,
 services are accepted without the checks of the webhook**, the allowed registries included. So run the rollback
 at once, and check with the last command that the configuration is back. Tested with a rollback from
-0.3.5 to 0.3.2.
+0.3.5 to 0.3.2, and from 0.3.6 to 0.1.0.
+
+**A rollback to 0.3.5 or earlier opens again the security problem that 0.3.6 fixed**: a tenant whose role goes
+down keeps the rights before. Look at its `RoleBindings` by hand after each change of role or of namespace, as the
+[notes of 0.3.6](../CHANGELOG.md) say.
 
 ## Changing the engine
 
@@ -75,9 +79,9 @@ elpio status hello
 ```
 
 `elpio install` says `engine changed from keda to knative`, and `elpio status` shows the new engine in the
-column `ENGINE`. With a version before 0.3.6, or with Helm, the second command is another one:
+column `ENGINE`. With a version before 0.3.7, or with Helm, the second command is another one:
 
-- before 0.3.6: `kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=knative`
+- before 0.3.7: `kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=knative`
 - with Helm: `helm upgrade elpio deploy/helm/elpio -n elpio-system --reuse-values --set engine=knative --wait`
   (this one was not part of the trials below)
 

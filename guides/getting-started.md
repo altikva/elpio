@@ -66,7 +66,7 @@ Or with Helm, from a clone at the tag of the version. The chart also installs th
 which needs [cert-manager](#cert-manager) first:
 
 ```bash
-git clone --depth 1 --branch v0.3.6 https://github.com/altikva/elpio
+git clone --depth 1 --branch v0.3.7 https://github.com/altikva/elpio
 cd elpio
 helm install elpio deploy/helm/elpio -n elpio-system --create-namespace   # with KEDA: --set engine=keda
 kubectl -n elpio-system rollout status deployment/elpio-operator --timeout=180s
@@ -268,9 +268,9 @@ real domain, point its DNS record to the external address of the Service `traefi
 
 ## What was tried
 
-The steps of this page were run on new kind clusters before the release of 0.3.6, with **Elpio 0.3.5** and the
+The steps of this page were run on new kind clusters before the release of 0.3.7, with **Elpio 0.3.5** and the
 versions that the page names for the rest. Two commands could not be run as they are written:
 
-- `git clone --branch v0.3.6`: the tag did not exist yet. It was run with `v0.3.5`.
-- `elpio install --engine keda`: the option is new in 0.3.6. On these clusters, the engine was set with
-  `kubectl set env`. The option itself was run from the code of 0.3.6, on an operator already in place.
+- `git clone --branch v0.3.7`: the tag did not exist yet. It was run with `v0.3.5`.
+- `elpio install --engine keda`: the option is new in 0.3.7. On these clusters, the engine was set with
+  `kubectl set env`. The option itself was run from the code of 0.3.7, on an operator already in place.

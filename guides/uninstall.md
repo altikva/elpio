@@ -27,7 +27,7 @@ service went on running after everything else was gone.
 Installed with `elpio install`, from a clone at the tag of your version (`elpio version`):
 
 ```bash
-git clone --depth 1 --branch v0.3.6 https://github.com/altikva/elpio elpio-clone
+git clone --depth 1 --branch v0.3.7 https://github.com/altikva/elpio elpio-clone
 kubectl delete -f elpio-clone/deploy/crds
 kubectl delete -f elpio-clone/deploy/operator
 ```
@@ -97,7 +97,7 @@ the tool that installed them, after Elpio.
 
 ## What was tried
 
-On new kind clusters, with **Elpio 0.3.5** and one or two services. The clone was at the tag `v0.3.5`: `v0.3.6` did
+On new kind clusters, with **Elpio 0.3.5** and one or two services. The clone was at the tag `v0.3.5`: `v0.3.7` did
 not exist yet. Functions, tasks and tenants were not part of these trials.
 
 | | Knative | KEDA |
