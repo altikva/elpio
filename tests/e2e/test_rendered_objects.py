@@ -53,6 +53,7 @@ SERVICE = {
     "scaling": {"minScale": 0, "maxScale": 5, "target": 50},
     "ingress": {"host": "api.example.com", "tls": True},
     "serviceAccount": "default",
+    "unprivileged": True,
     "traffic": [{"revisionName": "api-1", "percent": 80}, {"latestRevision": True, "percent": 20}],
 }
 TASK = {

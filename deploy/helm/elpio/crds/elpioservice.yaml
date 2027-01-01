@@ -163,6 +163,14 @@ spec:
                     host: { type: string }
                     tls: { type: boolean, default: false }
                 serviceAccount: { type: string }
+                unprivileged:
+                  type: boolean
+                  default: false
+                  description: >-
+                    Run the container as a user other than root, without Linux
+                    capabilities, without a way to gain privileges, and with the
+                    default seccomp profile of the runtime. An image that runs
+                    as root does not start.
                 traffic:
                   type: array
                   description: >-

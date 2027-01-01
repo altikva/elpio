@@ -145,6 +145,23 @@ def external_secret(
     }
 
 
+def container_security(spec: ElpioServiceSpec) -> Dict[str, Any]:
+    """What ``unprivileged`` asks of the container.
+
+    On the container and not on the pod: there, Knative refuses them unless its settings allow it.
+    """
+    if not spec.unprivileged:
+        return {}
+    return {
+        "securityContext": {
+            "runAsNonRoot": True,
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
+    }
+
+
 def container_resources(spec: ElpioServiceSpec) -> Dict[str, Any]:
     if not spec.resources:
         return {}
