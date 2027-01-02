@@ -77,6 +77,9 @@ services are accepted without the checks of the webhook**, the allowed registrie
 at once, and check with the last command that the configuration is back. Tested with a rollback from
 0.3.5 to 0.3.2, and from 0.3.6 to 0.1.0.
 
+**A version up to 0.3.6 does not know `unprivileged`**: after a rollback to one of them, the pods of such a service
+run again without these settings, and nothing says so.
+
 **A rollback to 0.3.5 or earlier opens again the security problem that 0.3.6 fixed**: a tenant whose role goes
 down keeps the rights before. Look at its `RoleBindings` by hand after each change of role or of namespace, as the
 [notes of 0.3.6](../CHANGELOG.md) say.

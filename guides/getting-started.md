@@ -1,9 +1,5 @@
 # From an empty cluster to the first answer
 
-> **Written for Elpio 0.3.7, which is not published yet.** With 0.3.6, clone the tag `v0.3.6`. There, `elpio install`
-> has no option for the engine: with KEDA, run it alone, then
-> `kubectl set env -n elpio-system deployment/elpio-operator ELPIO_ENGINE=keda`.
-
 This page goes from a cluster without anything to a service that answers, first in HTTP, then in HTTPS
 on a domain. The README has the [versions that are tested](../README.md#versions), and the
 [end of this page](#what-was-tried) says what was run, and with which version.

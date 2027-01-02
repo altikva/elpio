@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.6).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.7).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -299,10 +299,10 @@ A few install-time knobs harden a deployment:
 
 ## Quickstart
 
-New to it? [From an empty cluster to the first answer](https://github.com/altikva/elpio/blob/develop/guides/getting-started.md)
+New to it? [From an empty cluster to the first answer](https://github.com/altikva/elpio/blob/main/guides/getting-started.md)
 installs an engine and Elpio, sends the first request, then sets up HTTPS. See also how to
-[upgrade and go back](https://github.com/altikva/elpio/blob/develop/guides/upgrade.md) and how to
-[uninstall](https://github.com/altikva/elpio/blob/develop/guides/uninstall.md).
+[upgrade and go back](https://github.com/altikva/elpio/blob/main/guides/upgrade.md) and how to
+[uninstall](https://github.com/altikva/elpio/blob/main/guides/uninstall.md).
 
 ```bash
 pip install elpio                  # the elpio CLI

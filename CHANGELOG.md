@@ -3,7 +3,41 @@
 All notable changes to Elpio are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [0.3.7] - 2027-01-05
+
+**A change of an `ElpioTenant` now deletes what it takes off.** `networkIsolation: false` really opens the namespace,
+where the rule used to stay, and a `Secret` taken off `secrets` is deleted: a pod that still uses it can no longer
+start. The upgrade itself deletes none of them.
+
+### Upgrading from 0.3.6
+**The CRDs change, and the operator gets one more right**: to list the pods. With Helm, apply the CRDs first, since
+`helm upgrade` leaves them as they are. From a clone at the tag `v0.3.7`:
+
+```bash
+kubectl apply -f deploy/crds
+helm upgrade elpio deploy/helm/elpio -n elpio-system --reuse-values --wait
+```
+
+Or `elpio install` from the 0.3.7 package, which applies the CRDs too and keeps the engine in place. The dispatchers
+of the tasks that name no image restart on 0.3.7. From a version before 0.3.6, read the notes of the versions in
+between too. [guides/upgrade.md](guides/upgrade.md) has the steps, and the way back.
+
+Before the upgrade:
+- **If you applied `deploy/webhook/webhook.yaml`**, write your list of allowed registries in the new file before you
+  apply it: the first change of file removes the list, and every image is then accepted.
+- **If you have NATS tasks at rest with KEDA 2.20 or 2.21**, those that never started do so after the upgrade, and
+  handle the messages that their stream still holds. When the consumer of a task was deleted, **messages already
+  handled come back too**: the service that handles them must accept one twice. Look at what the stream holds
+  before you upgrade.
+- With a role of your own for the operator, add `list` on `pods`.
+
+After the upgrade:
+- The state of each tenant names what an earlier spec left in its namespace. Read it, and delete what should not be
+  there. This command does not show the values of the secrets:
+  `kubectl get elpiotenants -o custom-columns='TENANT:.metadata.name,STATE:.status.conditions[?(@.type=="Ready")].message'`
+- A service whose pod does not start can now be shown as not ready, with the reason `PodCannotStart`. Most of these
+  services already did not start: the state did not say it. One that needs more than three minutes to start also has
+  this reason in the meantime.
 
 ### Added
 - Three pages in `guides/`, each with what was tried and with which version. The first goes from an empty
