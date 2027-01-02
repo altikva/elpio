@@ -80,10 +80,12 @@ spec:
     name: {{ .Release.Name }}-selfsigned
     kind: Issuer
 ---
+# One webhook in each object. cert-manager writes the authority in each webhook and owns that field, so
+# Helm cannot take one webhook out of an object: a rollback to a version without it would be refused.
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
-  name: {{ .Release.Name }}-service-defaults
+  name: {{ .Release.Name }}-services
   annotations:
     cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ .Release.Name }}-webhook-tls
 webhooks:
@@ -103,7 +105,15 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["elpioservices"]
         scope: Namespaced
-  # Only new tenants. The operator checks the name too, so a webhook that is down stops no one.
+---
+# Only new tenants. The operator checks the name too, so a webhook that is down stops no one.
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ .Release.Name }}-tenants
+  annotations:
+    cert-manager.io/inject-ca-from: {{ .Release.Namespace }}/{{ .Release.Name }}-webhook-tls
+webhooks:
   - name: tenants.elpio.io
     admissionReviewVersions: ["v1"]
     sideEffects: None

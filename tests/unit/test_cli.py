@@ -6,7 +6,10 @@
 # -#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#-#
 # Description: Unit tests for the cli.
 
+import json
+import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -75,27 +78,102 @@ def test_version_flag_prints_to_stdout():
     assert __version__ in res.stdout
 
 
+class _Cluster:
+    """A ``kubectl`` that keeps the engine of the operator, as a cluster does."""
+
+    def __init__(self, monkeypatch, engine=None, answers=0):
+        self.engine, self.answers, self.targets, self.applied = engine, answers, [], None
+        monkeypatch.delenv("ELPIO_ENGINE", raising=False)
+        monkeypatch.setattr("elpio.cli.subprocess.run", self.run)
+
+    def run(self, argv, check=False, **kw):
+        out = ""
+        if "get" in argv:
+            if self.answers:
+                raise subprocess.CalledProcessError(self.answers, argv)
+            if self.engine is not None:
+                env = [{"name": "ELPIO_ENGINE", "value": self.engine}] if self.engine else []
+                out = json.dumps({"spec": {"template": {"spec": {"containers": [{"env": env}]}}}})
+        else:
+            target = argv[argv.index("-f") + 1]
+            self.targets.append(Path(target).name)
+            if target == "-":
+                self.applied = json.loads(kw["input"])["items"]
+                (deployment,) = [o for o in self.applied if o["kind"] == "Deployment"]
+                (container,) = deployment["spec"]["template"]["spec"]["containers"]
+                (self.engine,) = [e["value"] for e in container["env"] if e["name"] == "ELPIO_ENGINE"]
+        return SimpleNamespace(returncode=0, stdout=out)
+
+
+def _install(*args, **kw):
+    res = CliRunner().invoke(main, ["install", *args], **kw)
+    assert res.exit_code == 0, res.output
+    return res.output
+
+
 def test_install_applies_namespace_rbac_before_the_operator(monkeypatch):
-    import os
+    cluster = _Cluster(monkeypatch)
+    assert "engine knative, the default" in _install()
+    # CRDs, then the namespace+RBAC, then the operator, with its engine.
+    assert cluster.targets == ["crds", "rbac.yaml", "-"]
+    assert cluster.engine == "knative"
 
-    calls = []
 
-    def fake_run(argv, check=False, **kw):
-        calls.append(list(argv))
+def test_install_applies_every_manifest_of_the_operator(monkeypatch):
+    cluster = _Cluster(monkeypatch)
+    _install()
+    folder = Path(__file__).resolve().parents[2] / "deploy" / "operator"
+    assert {file.name for file in folder.iterdir()} == {"rbac.yaml", "deployment.yaml"}
+    shipped = list(yaml.safe_load_all((folder / "deployment.yaml").read_text()))
+    # Only the place of the engine in the list may differ.
+    for item in (*shipped, *cluster.applied):
+        if item["kind"] == "Deployment":
+            item["spec"]["template"]["spec"]["containers"][0]["env"].sort(key=lambda e: e["name"])
+    assert cluster.applied == shipped
 
-        class _Done:
-            returncode = 0
-            stdout = None
 
-        return _Done()
+@pytest.mark.parametrize("again", [1, 2])
+def test_install_keeps_the_engine_in_place(monkeypatch, again):
+    cluster = _Cluster(monkeypatch, engine="keda")
+    for _ in range(again):
+        assert "engine keda, unchanged" in _install()
+    assert cluster.engine == "keda"
 
-    monkeypatch.setattr("elpio.cli.subprocess.run", fake_run)
-    res = CliRunner().invoke(main, ["install"])
-    assert res.exit_code == 0
 
-    targets = [os.path.basename(a[a.index("-f") + 1].rstrip("/")) for a in calls if "-f" in a]
-    # CRDs, then the namespace+RBAC, then the operator Deployment dir.
-    assert targets == ["crds", "rbac.yaml", "operator"]
+@pytest.mark.parametrize("args, env", [(["--engine", "keda"], {}), ([], {"ELPIO_ENGINE": "keda"})])
+@pytest.mark.parametrize("before, said", [
+    (None, "engine keda\n"),
+    ("knative", "engine changed from knative to keda"),
+    # An operator without the variable runs with Knative.
+    ("", "engine changed from knative to keda"),
+])
+def test_install_takes_the_engine_that_is_asked_for(monkeypatch, args, env, before, said):
+    cluster = _Cluster(monkeypatch, engine=before)
+    assert said in _install(*args, env=env)
+    assert cluster.engine == "keda"
+
+
+def test_install_refuses_an_engine_it_does_not_know(monkeypatch):
+    cluster = _Cluster(monkeypatch, engine="keda")
+    assert CliRunner().invoke(main, ["install", "--engine", "kedaa"]).exit_code == 2
+    assert cluster.targets == []
+
+
+def test_install_changes_nothing_when_the_engine_cannot_be_read(monkeypatch):
+    cluster = _Cluster(monkeypatch, answers=1)
+    assert CliRunner().invoke(main, ["install"]).exit_code == 1
+    assert cluster.targets == []
+
+
+@pytest.mark.parametrize("args", [[], ["--engine", "keda"]])
+def test_install_changes_nothing_when_the_engine_is_a_reference(monkeypatch, args):
+    cluster = _Cluster(monkeypatch, engine="keda")
+    entry = {"name": "ELPIO_ENGINE", "valueFrom": {"configMapKeyRef": {"name": "elpio", "key": "engine"}}}
+    monkeypatch.setattr("elpio.cli._operator_env", lambda deployment: [entry])
+    res = CliRunner().invoke(main, ["install", *args])
+    assert res.exit_code == 1
+    assert "kubectl set env deployment/elpio-operator" in res.output
+    assert cluster.targets == []
 
 
 def test_the_package_ships_what_install_applies():
@@ -144,6 +222,23 @@ def test_status_gets_the_service_with_readiness_columns(monkeypatch):
         assert col in out_flag
     assert BANNER_MARK in res.stderr  # banner still on stderr
     assert res.stdout == ""  # stdout stays clean (kubectl owns it)
+
+
+@pytest.mark.parametrize(
+    "found, told",
+    [
+        ("knative http://hello.demo.svc.cluster.local", "answers inside the cluster only"),
+        ("keda ", 'curl -H "Host: hello.demo" http://'),
+        ("keda ", "the default namespace of the add-on"),
+        ("knative https://api.example.com", None),
+        ("", None),
+    ],
+)
+def test_status_says_from_where_the_url_answers(monkeypatch, found, told):
+    _record_kubectl(monkeypatch, stdout=found)
+    res = CliRunner().invoke(main, ["status", "hello", "-n", "demo"])
+    assert res.exit_code == 0
+    assert told in res.stderr if told else "elpio: " not in res.stderr
 
 
 def test_status_defaults_namespace_to_default(monkeypatch):

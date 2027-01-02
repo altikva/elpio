@@ -123,8 +123,8 @@ def test_request_wakes_then_scales_back_to_zero(deployed):
     _wait(lambda: _revision_replicas() == 0, timeout=180, what="initial scale-to-zero")
 
     # A single in-cluster request must wake the revision (0 -> N) via the
-    # Knative activator.
-    _wake(f"http://{NAME}.{NS}.svc.cluster.local")
+    # Knative activator, at the URL that the service shows.
+    _wake(_kubectl("get", "elpioservice", NAME, "-n", NS, "-o", "jsonpath={.status.url}"))
     assert _wait(lambda: _revision_replicas() >= 1, timeout=60, what="scale up on request")
 
     # After the idle window it returns to zero.

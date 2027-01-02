@@ -3,7 +3,114 @@
 All notable changes to Elpio are documented here. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/).
 
-## [Unreleased]
+## [0.3.7] - 2027-01-05
+
+**A change of an `ElpioTenant` now deletes what it takes off.** `networkIsolation: false` really opens the namespace,
+where the rule used to stay, and a `Secret` taken off `secrets` is deleted: a pod that still uses it can no longer
+start. The upgrade itself deletes none of them.
+
+### Upgrading from 0.3.6
+**The CRDs change, and the operator gets one more right**: to list the pods. With Helm, apply the CRDs first, since
+`helm upgrade` leaves them as they are. From a clone at the tag `v0.3.7`:
+
+```bash
+kubectl apply -f deploy/crds
+helm upgrade elpio deploy/helm/elpio -n elpio-system --reuse-values --wait
+```
+
+Or `elpio install` from the 0.3.7 package, which applies the CRDs too and keeps the engine in place. The dispatchers
+of the tasks that name no image restart on 0.3.7. From a version before 0.3.6, read the notes of the versions in
+between too. [guides/upgrade.md](guides/upgrade.md) has the steps, and the way back.
+
+Before the upgrade:
+- **If you applied `deploy/webhook/webhook.yaml`**, write your list of allowed registries in the new file before you
+  apply it: the first change of file removes the list, and every image is then accepted.
+- **If you have NATS tasks at rest with KEDA 2.20 or 2.21**, those that never started do so after the upgrade, and
+  handle the messages that their stream still holds. When the consumer of a task was deleted, **messages already
+  handled come back too**: the service that handles them must accept one twice. Look at what the stream holds
+  before you upgrade.
+- With a role of your own for the operator, add `list` on `pods`.
+
+After the upgrade:
+- The state of each tenant names what an earlier spec left in its namespace. Read it, and delete what should not be
+  there. This command does not show the values of the secrets:
+  `kubectl get elpiotenants -o custom-columns='TENANT:.metadata.name,STATE:.status.conditions[?(@.type=="Ready")].message'`
+- A service whose pod does not start can now be shown as not ready, with the reason `PodCannotStart`. Most of these
+  services already did not start: the state did not say it. One that needs more than three minutes to start also has
+  this reason in the meantime.
+
+### Added
+- Three pages in `guides/`, each with what was tried and with which version. The first goes from an empty
+  cluster to the first answer, in HTTP then in HTTPS. The second is about upgrading, going back and changing the
+  engine. The third is about uninstalling: the services first, then the CRDs, then the operator. In another order
+  the deletion can wait for ever, and the page gives the way out.
+- `ElpioService`: `unprivileged: true` runs the container as a user other than root, without Linux capabilities,
+  without a way to gain privileges, and with the default seccomp profile of the runtime. It is off by default, and
+  works with both engines. It needs the new CRD: `helm upgrade` does not change the CRDs, apply them first.
+
+### Changed
+- `ElpioTenant`: a change of the spec now deletes what it takes off: a `Secret` of `secrets`, `resourceQuota`,
+  `limits`, or the `NetworkPolicy` of `networkIsolation`. **With `networkIsolation: false`, the other namespaces reach
+  the pods of the tenant from then on**; up to 0.3.6 the rule stayed. **A pod that still uses a deleted `Secret` can no
+  longer start**: first change what uses it, then take it off `secrets`. What an earlier version left is not deleted by
+  the upgrade: the state of the tenant names it, and an administrator deletes what should not be there. An earlier
+  `serviceAccount` stays too, without the role of the tenant.
+
+### Fixed
+- An object that took the name of one that the operator was about to delete is no longer deleted in its place. This
+  could happen to a build, or to an object that the spec no longer asks for, when someone replaced it at that moment.
+- `elpio install` keeps the engine in place. It used to put `knative` back each time, without saying so, on
+  an operator set to `keda`: an upgrade with this command changed the engine. It now says which engine it
+  leaves, and `--engine`, or `ELPIO_ENGINE` in its environment, changes it. After that, the services
+  went on answering, but their changes were no longer applied, while they were still shown as ready. To get out
+  of it: `elpio install --engine keda`. The changes that were waiting are then applied.
+  When `ELPIO_ENGINE` comes from a ConfigMap or a Secret, the command stops before any change and says what to do.
+- `helm rollback` with Helm 4 from any version between 0.3.3 and 0.3.6 to an earlier one was refused, with
+  `webhooks[1].sideEffects: Required value`. The chart now has one object for each webhook, `<release>-services`
+  and `<release>-tenants`, in place of `<release>-service-defaults`. While the upgrade replaces it, the change of
+  a service can be refused for a moment: try again. In a trial, one request out of 334 was, and none went in
+  without the checks. To go back from one of these versions without
+  upgrading, first run `kubectl delete mutatingwebhookconfiguration elpio-service-defaults`.
+- A restart of the operator with many services no longer slows down when the cluster lacks a kind that the
+  operator looks for: a `Certificate` without cert-manager, or an `HTTPScaledObject` with a KEDA HTTP add-on
+  that no longer has it. Each service made the operator read the list of the API again. With 100 services and
+  a simulated API server, this took up to 12 times longer. A kind that is absent is now remembered for ten
+  seconds: one that is installed is seen after that time.
+- The URL shown for a service is now one that answers. It is the custom domain once it is served, in `https`
+  only when its certificate is there. Without a domain, it is the address inside the cluster, and `elpio status`
+  says so. With the KEDA engine, a service that scales on its requests and has no domain shows no URL: the former
+  one timed out while the service slept. `elpio status` gives the request to make instead.
+- With the KEDA engine, `ingress.tls: true` had no effect and nothing said so. The service now has a
+  `DomainReady` condition that is `False`, with the reason `TlsNotSupported`: this engine makes no
+  certificate. The service goes on in HTTP, and its `Ready` condition does not change.
+- With the KEDA engine, a service whose image does not exist, or whose pod stops at once, was shown as ready.
+  `Ready` is now `False` in that case, with the reason `PodCannotStart` and a message that has the reason of
+  Kubernetes and the image. A service of which no pod has started since its last change stays ready, with the
+  reason `NotStarted`. `elpio status` shows the reason and the message. The role of the operator gets the right
+  to list the pods: with a role of your own, add `list` on `pods`, or the state stays `NotStarted`.
+- A NATS task that rests at zero, the default, never started with KEDA 2.20 or 2.21, and its messages waited:
+  KEDA reads a consumer that only a dispatcher creates. The operator now starts one dispatcher for it, then KEDA
+  stops it. **The tasks that waited start after the upgrade, and handle the messages that their stream still
+  holds.** The same goes when the NATS server comes after the task, or when the consumer of a task at rest was
+  deleted: a new consumer then receives all that the stream still holds, **messages already handled included**,
+  so the service that handles them must accept one twice. While the server does not answer, or refuses the
+  password, each NATS task at zero keeps one pod that tries again. With an earlier version, set `minReplicas`
+  to 1, wait for the task to be ready, then set it back to 0.
+- Applying `deploy/webhook/webhook.yaml` again emptied the list of allowed registries, which let every image in.
+  The file now leaves `ELPIO_ALLOWED_REGISTRIES` out, so a list set with `kubectl set env` after this file stays.
+  **Over a file of 0.3.6 or earlier, the first change of file still removes the list**: write yours in the new
+  file before you apply it. When it starts without a list, the webhook says so in its log. The Helm chart keeps
+  its own setting, `webhook.allowedRegistries`.
+- With the KEDA engine, a service stayed ready when no node took its pod, or when its pod ran and its readiness
+  probe never passed. After three minutes, `Ready` is now `False`, with the reason `PodCannotStart` and which of
+  the two it is. A service that needs longer to start has it in the meantime, and it ends when the pod is ready.
+- Deleting the CRDs waited for ever when the operator, or the CRDs, went before the services. The operator now ends
+  this deletion, also when it is put back afterwards.
+- With Knative, a service whose last version does not start only said that it was waiting for Knative. Its `Ready`
+  condition now has the reason `PodCannotStart`, as with the KEDA engine, and the message has the reason of
+  Kubernetes. With both engines, the message also says why Kubernetes refuses to create a container: a `Secret`
+  that is missing, or an image that runs as root. A version that takes more than three minutes to be ready shows
+  `PodCannotStart` in the meantime, now with Knative too, then the service is ready again.
 
 ## [0.3.6] - 2027-01-01
 
@@ -351,7 +458,8 @@ and start them again. Leave the new CRDs in place.
   "Tenants and existing namespaces" in the README.
 - A tenant of 0.1.0 that took over an existing namespace keeps working. 0.2.0 no longer
   deletes that namespace with the tenant, and the state of the tenant says so. Check it
-  before you delete such a tenant: `kubectl get elpiotenant <tenant> -o yaml`. After a
+  before you delete such a tenant:
+  `kubectl get elpiotenant <tenant> -o jsonpath='{.status.conditions[*].message}'`. After a
   return to 0.1.0, deleting the tenant deletes the namespace again: save it first.
 - Another object that 0.1.0 took over, such as a `Deployment`, cannot be told from one it
   made: it is deleted with its resource. Save what you need before you delete it.
@@ -517,7 +625,8 @@ and start them again. Leave the new CRDs in place.
 - `ElpioFunction` / `ElpioTask` stub CRDs (Phase 3).
 - Unit tests (model + engine rendering) and a kind-based e2e harness stub.
 
-[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/altikva/elpio/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/altikva/elpio/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/altikva/elpio/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/altikva/elpio/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/altikva/elpio/compare/v0.3.2...v0.3.3

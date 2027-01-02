@@ -31,6 +31,7 @@ from elpio.engines.base import (
     container_env,
     container_env_from,
     container_resources,
+    container_security,
     external_secret,
 )
 from elpio.models.service import ElpioServiceSpec
@@ -117,6 +118,7 @@ class KedaEngine(ServingEngine):
         if spec.envFrom:
             container["envFrom"] = [container_env_from(f) for f in spec.envFrom]
         container.update(container_resources(spec))
+        container.update(container_security(spec))
         if spec.readinessProbe:
             container["readinessProbe"] = {
                 "httpGet": {"path": spec.readinessProbe.path, "port": spec.port}
@@ -153,7 +155,8 @@ class KedaEngine(ServingEngine):
     def _interceptor_route(self, name, namespace, spec, labels) -> Dict[str, Any]:
         # NB: custom-domain + automatic-TLS (DomainMapping / cert-manager
         # Certificate) is a Knative-engine feature. The KEDA path only uses
-        # ingress.host as the interceptor routing host and ignores ingress.tls.
+        # ingress.host as the interceptor routing host; the operator says on the
+        # service that ingress.tls is not supported.
         host = spec.ingress.host or f"{name}.{namespace}"
         if spec.scaling.metric == "rps":
             scaling_metric = {
@@ -219,5 +222,9 @@ class KedaEngine(ServingEngine):
         parts = http_scaler().rpartition(":")[0].split(".")
         return (parts[1],) if len(parts) > 1 and parts[1] else ()
 
-    def url_for(self, name: str, namespace: str) -> str:
-        return f"http://{name}.{namespace}.svc.cluster.local"
+    def url_for(self, name: str, namespace: str, spec: ElpioServiceSpec) -> Optional[str]:
+        if spec.scaling.metric in _HTTP_METRICS:
+            # Only the interceptor wakes the service up, and it finds it by the Host header. The
+            # Service behind it has no pod to answer while the service sleeps.
+            return f"http://{spec.ingress.host}" if spec.ingress.host else None
+        return f"http://{name}.{namespace}.svc.cluster.local:{spec.port}"

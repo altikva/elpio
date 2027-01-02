@@ -203,8 +203,8 @@ def pipelinerun_digest(status: Optional[Dict[str, Any]]) -> Optional[str]:
 
 def superseded_builds(
     runs: List[Dict[str, Any]], current: str, generation: int, owner_uid: str
-) -> Tuple[List[str], List[str]]:
-    """Split the runs a function no longer needs into names to delete and to cancel.
+) -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Split the runs a function no longer needs into runs to delete and names to cancel.
 
     Only runs owned by the function and older than ``generation`` count, and
     never ``current``. The newest ``KEPT_OLD_BUILDS`` of them are kept, and
@@ -222,7 +222,7 @@ def superseded_builds(
             older.append((number, run))
     older.sort(key=lambda item: item[0], reverse=True)
 
-    delete = [run["metadata"]["name"] for _, run in older[KEPT_OLD_BUILDS:]]
+    delete = [run for _, run in older[KEPT_OLD_BUILDS:]]
     cancel = [
         run["metadata"]["name"]
         for _, run in older[:KEPT_OLD_BUILDS]

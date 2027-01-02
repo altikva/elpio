@@ -43,8 +43,11 @@ class ServingEngine(ABC):
         """Return the list of Kubernetes objects to server-side apply."""
 
     @abstractmethod
-    def url_for(self, name: str, namespace: str) -> str:
-        """Best-effort in-cluster URL for the service (for ``.status.url``)."""
+    def url_for(self, name: str, namespace: str, spec: ElpioServiceSpec) -> Optional[str]:
+        """An address where the service answers without its custom domain (for ``.status.url``).
+
+        ``None`` when no URL is enough to reach it.
+        """
 
     def domain_refs(self, spec: ElpioServiceSpec) -> List[Tuple[str, str, str]]:
         """``(api_version, kind, name)`` of the objects that serve the custom domain.
@@ -139,6 +142,23 @@ def external_secret(
         "kind": "ExternalSecret",
         "metadata": {"name": es.name, "namespace": namespace, "labels": labels},
         "spec": spec,
+    }
+
+
+def container_security(spec: ElpioServiceSpec) -> Dict[str, Any]:
+    """What ``unprivileged`` asks of the container.
+
+    On the container and not on the pod: there, Knative refuses them unless its settings allow it.
+    """
+    if not spec.unprivileged:
+        return {}
+    return {
+        "securityContext": {
+            "runAsNonRoot": True,
+            "allowPrivilegeEscalation": False,
+            "capabilities": {"drop": ["ALL"]},
+            "seccompProfile": {"type": "RuntimeDefault"},
+        }
     }
 
 

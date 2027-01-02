@@ -16,9 +16,10 @@ that is older than the Tenant is not owned: it stays when the Tenant is deleted.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 import kopf
+from pydantic import ValidationError
 
 from elpio.k8s import ApplyFailed, list_objects, read_object
 from elpio.models.tenant import GROUP, PLURAL, ROLES, VERSION, TenantSpec
@@ -42,6 +43,16 @@ from elpio.tenant import binding_name, platform_namespaces, render_tenant
 _RBAC = "rbac.authorization.k8s.io/v1"
 # A namespace, and a name in it.
 Place = Tuple[str, str]
+# A kind, and a name in the namespace of the tenant.
+Thing = Tuple[str, str]
+# What a tenant makes in its namespace, next to its binding.
+_GUARDRAILS = (
+    ("v1", "ServiceAccount"),
+    ("v1", "ResourceQuota"),
+    ("v1", "LimitRange"),
+    ("networking.k8s.io/v1", "NetworkPolicy"),
+    ("v1", "Secret"),
+)
 
 
 def _list(api_version: str, kind: str, namespace: Optional[str] = None, name: Optional[str] = None) -> List[Dict]:
@@ -56,8 +67,8 @@ def _wrote(binding: Dict[str, Any]) -> bool:
     return not meta.get("ownerReferences") and "elpio" in writers
 
 
-def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[List[Place], List[Place]]:
-    """The bindings of the earlier specs of a tenant: those that it made, and those that it may not have.
+def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[Dict[Place, Dict], List[Place]]:
+    """The bindings of the earlier specs of a tenant: those that it made, as read, and those that it may not have.
 
     One that is being deleted is still there: it gives its role as long as a finalizer holds it.
 
@@ -66,7 +77,7 @@ def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[
     ``spec.labels`` can replace them, and the name alone is not one either. One without an owner only
     counts in a namespace that is the tenant's (``mine``): elsewhere, another tenant may have left it.
     """
-    made, unknown = [], []
+    made, unknown = {}, []
     for other in ROLES:
         for live in _list(_RBAC, "RoleBinding", name=binding_name(other)):
             place = live["metadata"]["namespace"], live["metadata"]["name"]
@@ -74,17 +85,17 @@ def _earlier_bindings(uid: str, namespace: str, role: str, mine: bool) -> Tuple[
                 continue
             here = mine and place[0] == namespace
             if uid in owner_uids(live) or (here and _wrote(live)):
-                made.append(place)
+                made[place] = live
             elif here:
                 unknown.append(place)
     return made, unknown
 
 
-def _names(places: List[Place]) -> str:
+def _names(places: Iterable[Place]) -> str:
     return ", ".join("/".join(place) for place in places)
 
 
-def _still_there(left: Optional[List[Place]]) -> str:
+def _still_there(left: Optional[Iterable[Place]]) -> str:
     if left is None:
         return "Elpio cannot tell whether a RoleBinding of an earlier spec is still there"
     return f"RoleBindings of an earlier spec are still there, and give their role: {_names(left)}"
@@ -98,7 +109,7 @@ class EarlierRightsLeft(ApplyFailed):
         Exception.__init__(self, f"{_still_there(left)}{why}. One that is being deleted waits for its finalizers")
 
 
-def _show_rights_left(patch: Any, status: Any, left: Optional[List[Place]], refused: Optional[NameTaken]) -> None:
+def _show_rights_left(patch: Any, status: Any, left: Optional[Iterable[Place]], refused: Optional[NameTaken]) -> None:
     """Not ready as long as a binding of an earlier spec still gives its role."""
     reason, message = "EarlierRoleBinding", _still_there(left)
     if refused:
@@ -127,6 +138,91 @@ def _earlier_namespaces(tenant: str, uid: str, namespace: str) -> str:
     return said
 
 
+class EarlierObjectsLeft(ApplyFailed):
+    """Objects that this change of the spec takes off, and that do not go."""
+
+    def __init__(self, left: Iterable[Thing], refusals: List[ApplyFailed]) -> None:
+        why = f" ({', '.join(map(str, refusals))})" if refusals else ""
+        Exception.__init__(
+            self, f"the spec no longer asks for {_things(left)}, still there{why}. Elpio tries again to delete it"
+        )
+
+
+def _things(things: Iterable[Thing]) -> str:
+    return ", ".join(" ".join(thing) for thing in sorted(things))
+
+
+def _taken_off(old: Any, name: str, namespace: str, asked: Set[Thing]) -> Set[Thing]:
+    """What the last spec that was applied asked for in this namespace, and this one does not.
+
+    kopf writes that spec on the resource, and replaces it once the handler has succeeded: a
+    change that came while the operator was down is seen, and a refused deletion comes back.
+    """
+    try:
+        before = TenantSpec.from_cr(dict((old or {}).get("spec") or {}))
+    except ValidationError:
+        # Of a version that accepted something else: nothing proves what this change takes off.
+        return set()
+    if not old or before.namespace_for(name) != namespace:
+        return set()
+    return {(obj["kind"], obj["metadata"]["name"]) for obj in render_tenant(name, before)} - asked
+
+
+def _earlier_objects(uid: str, namespace: str, asked: Set[Thing]) -> Dict[Thing, Tuple[str, Dict]]:
+    """What the tenant made in its namespace and its spec does not ask for, with its API version.
+
+    The owner is the proof. One that is being deleted is still there.
+    """
+    return {
+        (kind, live["metadata"]["name"]): (api_version, live)
+        for api_version, kind in _GUARDRAILS
+        for live in _list(api_version, kind, namespace)
+        if uid in owner_uids(live) and (kind, live["metadata"]["name"]) not in asked
+    }
+
+
+def _drop_taken_off(uid: str, namespace: str, asked: Set[Thing], taken_off: Set[Thing], logger: Any) -> Set[Thing]:
+    """Delete what this change of the spec takes off, and give what is left of the specs before.
+
+    The rest was there before the change, such as what a version up to 0.3.6 left. An upgrade must not
+    open a network or take a ``Secret`` from a pod: it stays, and the state names it. An earlier
+    service account always stays, since a pod can still run with it.
+    """
+    left = _earlier_objects(uid, namespace, asked)
+    going = {thing for thing in left if thing in taken_off and thing[0] != "ServiceAccount"}
+    refusals = {}
+    for thing in sorted(going):
+        api_version, live = left[thing]
+        try:
+            delete_stale(api_version, thing[0], live, logger)
+        except ApplyFailed as exc:
+            refusals[thing] = exc
+    if going:
+        # The answer to a deletion does not tell: a finalizer can hold what was accepted.
+        left = _earlier_objects(uid, namespace, asked)
+        held = going & set(left)
+        if held:
+            raise EarlierObjectsLeft(held, [refusals[thing] for thing in sorted(held) if thing in refusals])
+    return set(left)
+
+
+def _say_left(left: Set[Thing], spec: TenantSpec) -> str:
+    """What to say of the objects of the earlier specs that stay."""
+    said = ""
+    # Kubernetes makes "default" in every namespace, and the spec can still give rights to another.
+    known = {"default", *spec.rbac.serviceAccounts}
+    accounts = {thing for thing in left if thing[0] == "ServiceAccount"}
+    others = left - accounts
+    accounts = {thing for thing in accounts if thing[1] not in known}
+    if others:
+        said += f"; of an earlier spec, still there and in force: {_things(others)}. Delete what should not be there"
+        if any(kind == "NetworkPolicy" for kind, _ in others):
+            said += ". Without the NetworkPolicy, the other namespaces reach the pods of the tenant"
+    if accounts:
+        said += f"; of an earlier spec, without the role of the tenant: {_things(accounts)}. It stays for the pods that use it"
+    return said
+
+
 def _was_there_before(namespace: Any, tenant_created: Any) -> bool:
     """Whether a namespace existed before its Tenant, which then did not make it.
 
@@ -150,7 +246,7 @@ def _was_there_before(namespace: Any, tenant_created: Any) -> bool:
 @kopf.on.update(GROUP, VERSION, PLURAL)
 @kopf.on.resume(GROUP, VERSION, PLURAL)
 @brief_errors
-def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
+def reconcile_tenant(spec, meta, name, patch, logger, status, body, old=None, **_):
     parsed = TenantSpec.from_cr(dict(spec))
     owner = owner_reference("ElpioTenant", name, meta["uid"])
 
@@ -165,26 +261,26 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
         # Applied without its owner, it loses the one an earlier version gave it.
         namespace["metadata"].pop("ownerReferences", None)
     # None: not known yet.
-    left: Optional[List[Place]] = None
+    left: Optional[Dict[Place, Dict]] = None
     unknown: List[Place] = []
 
     def drop_earlier_bindings(everywhere: bool) -> None:
         nonlocal left, unknown
 
-        def to_drop(found: List[Place]) -> List[Place]:
+        def to_drop(found: Iterable[Place]) -> List[Place]:
             return [place for place in found if everywhere or place[0] == ns]
 
         left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role, mine)
-        found, refusals = to_drop(left), {}
+        made, found, refusals = left, to_drop(left), {}
         if not found:
             return
         # Each one is tried: one that resists does not keep the others.
-        for home, binding in found:
+        for place in found:
             try:
-                delete_stale(_RBAC, "RoleBinding", binding, home, logger)
+                delete_stale(_RBAC, "RoleBinding", made[place], logger)
             except ApplyFailed as exc:
-                logger.warning("RoleBinding %s/%s is not deleted: %s", home, binding, exc)
-                refusals[home, binding] = exc
+                logger.warning("RoleBinding %s/%s is not deleted: %s", *place, exc)
+                refusals[place] = exc
         # The answer to a deletion does not tell: a finalizer can hold what was accepted.
         left = None
         left, unknown = _earlier_bindings(meta["uid"], ns, parsed.rbac.role, mine)
@@ -215,7 +311,9 @@ def reconcile_tenant(spec, meta, name, patch, logger, status, body, **_):
             raise
         if left is None:
             drop_earlier_bindings(everywhere=True)
-        said = _earlier_namespaces(name, meta["uid"], ns)
+        asked = {(obj["kind"], obj["metadata"]["name"]) for obj in objects}
+        rest = _drop_taken_off(meta["uid"], ns, asked, _taken_off(old, name, ns, asked), logger)
+        said = _say_left(rest, parsed) + _earlier_namespaces(name, meta["uid"], ns)
     except NameTaken as exc:
         again = refuse(exc, status, patch, body)
         if left is None or left:

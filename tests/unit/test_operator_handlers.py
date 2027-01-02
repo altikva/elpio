@@ -19,7 +19,7 @@ import copy
 import itertools
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import kopf
 import pytest
@@ -30,6 +30,7 @@ from pydantic import ValidationError
 
 from elpio import k8s
 from elpio.k8s import ApplyFailed
+from elpio.models.tenant import TenantSpec
 from elpio.operator import (
     autoscalers,
     common,
@@ -38,6 +39,7 @@ from elpio.operator import (
     task_handlers,
     tenant_handlers,
 )
+from elpio.tenant import render_tenant
 
 LOG = logging.getLogger("test")
 NOW = "2026-01-02T03:04:05Z"
@@ -79,6 +81,8 @@ class FakeCluster:
         self.deleted = []
         # The same, as ``namespace/name``.
         self.places = []
+        # What someone else does between the read and the deletion.
+        self.before_delete = lambda: None
         # The names whose deletion alone is refused, with the error.
         self.refused = {}
         self.errors = {}
@@ -91,6 +95,11 @@ class FakeCluster:
         """An object made by the resource under test, unless it says otherwise."""
         own = {"metadata": {"ownerReferences": [{"uid": META["uid"]}]}}
         self.objects[(api_version, kind, name)] = {**own, **obj}
+
+    def replace(self, api_version, kind, name):
+        """Someone deletes the object and makes another one of that name."""
+        live = self.objects[(api_version, kind, name)]
+        self.objects[(api_version, kind, name)] = {**live, "metadata": {**live["metadata"], "uid": "uid-of-another"}}
 
 
 class _FakeResource:
@@ -119,19 +128,30 @@ class _FakeResource:
             and name in ("", obj.get("metadata", {}).get("name"))
             and namespace in (None, obj.get("metadata", {}).get("namespace") or namespace)
         ]
+        for (_, _, known), obj in self.cluster.objects.items():
+            if obj in items:
+                meta = obj.setdefault("metadata", {})
+                for key, value in (("uid", "uid-of-it"), ("name", known), ("namespace", namespace)):
+                    meta.setdefault(key, value)
         return _Found({"items": items})
 
     def _raise(self, verb):
         if verb in self.cluster.errors:
             raise self.cluster.errors[verb]
 
-    def delete(self, name, namespace, **kwargs):
+    def delete(self, name, namespace, body):
         self._raise("delete")
+        self.cluster.before_delete()
         if name in self.cluster.refused:
             raise self.cluster.refused[name]
         key = (*self.key, f"{namespace}/{name}")
         key = key if key in self.cluster.objects else (*self.key, name)
+        if key not in self.cluster.objects:
+            raise ApiException(status=404)
         meta = self.cluster.objects[key].get("metadata", {})
+        assert body["propagationPolicy"] == "Background"
+        if body["preconditions"]["uid"] != meta["uid"]:
+            raise ApiException(status=409)
         self.cluster.deleted.append(name)
         self.cluster.places.append(f"{namespace}/{name}")
         if meta.get("finalizers"):
@@ -177,7 +197,7 @@ class FakeEngine:
             }
         ]
 
-    def url_for(self, name, namespace):
+    def url_for(self, name, namespace, spec):
         return f"http://{name}.{namespace}.test"
 
     def domain_refs(self, spec):
@@ -344,7 +364,7 @@ def test_service_readiness_reads_the_engine_primary_child(
 
     result = _reconcile_service(kopf.Patch(), spec=spec)
 
-    assert cluster.reads[-1] == (api_version, kind, "hello", "demo")
+    assert (api_version, kind, "hello", "demo") in cluster.reads
     assert result["ready"] is True
 
 
@@ -404,7 +424,7 @@ def test_service_settle_is_silent_when_readiness_is_unchanged(monkeypatch, clust
     _use_engine(monkeypatch, FakeEngine())
     patch = kopf.Patch()
 
-    _settle_service(patch, {"ready": False})
+    _settle_service(patch, {"ready": False, "url": "http://hello.demo.test"})
 
     assert not patch.status
     assert not events
@@ -414,6 +434,7 @@ HOST = "api.example.com"
 MAPPING = ("serving.knative.dev/v1beta1", "DomainMapping", HOST)
 CERTIFICATE = ("cert-manager.io/v1", "Certificate", HOST)
 DOMAIN_SPEC = {**SERVICE_SPEC, "ingress": {"host": HOST, "tls": True}}
+INSIDE = "http://hello.demo.svc.cluster.local"
 
 
 def _ready(status, reason="", message=""):
@@ -493,18 +514,300 @@ def test_service_domain_without_tls_does_not_look_for_a_certificate(monkeypatch,
     assert "Certificate" not in {read[1] for read in cluster.reads}
 
 
+IMAGE = "ghcr.io/acme/hello:1"
+
+
+def _pods(cluster, *pods, total=None, updated=None, available=0, seen=1):
+    """The Deployment of the service, and its pods as ``(image, waiting reason)``."""
+    total = len(pods) if total is None else total
+    container = {"name": "hello", "image": IMAGE}
+    deployment = {
+        "metadata": {"generation": 1, "ownerReferences": [{"uid": META["uid"]}]},
+        "spec": {"template": {"spec": {"containers": [container]}}},
+        "status": {
+            "observedGeneration": seen,
+            "replicas": total,
+            "updatedReplicas": total if updated is None else updated,
+            "availableReplicas": available,
+        },
+    }
+    cluster.seed("apps/v1", "Deployment", "hello", deployment)
+    for key in [key for key in cluster.objects if key[1] == "Pod"]:
+        del cluster.objects[key]
+    for number, (image, reason) in enumerate(pods):
+        state = {"waiting": {"reason": reason}} if reason else {"running": {}}
+        pod = {
+            "metadata": {"labels": {"elpio.io/service": "hello"}},
+            "spec": {"containers": [{"image": image}]},
+            "status": {"containerStatuses": [{"state": state}]},
+        }
+        cluster.seed("v1", "Pod", f"hello-{number}", pod)
+
+
+@pytest.fixture
+def on_keda(monkeypatch, cluster, events):
+    """Run the timer or the reconciliation, and keep the status as the cluster would."""
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    cluster.seed("keda.sh/v1alpha1", "ScaledObject", "hello", _ready_child())
+    status = {}
+
+    def run(handler=_settle_service):
+        patch = kopf.Patch()
+        handler(patch, status)
+        status.update(patch.status)
+        ready = next(c for c in status["conditions"] if c["type"] == "Ready")
+        assert status["ready"] is (ready["status"] == "True")
+        return ready["status"], ready["reason"], ready["message"]
+
+    run.status = status
+    return run
+
+
+def test_keda_service_that_never_started_says_so_then_is_proved(on_keda, cluster):
+    _pods(cluster)
+    ready, reason, message = on_keda(_reconcile_service)
+    assert (ready, reason) == ("True", "NotStarted")
+    assert "no pod has started since the last change" in message
+
+    _pods(cluster, (IMAGE, "ContainerCreating"))
+    assert on_keda()[:2] == ("True", "NotStarted")
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+    # Asleep, then the operator starts again: what was seen still holds.
+    _pods(cluster)
+    assert on_keda()[:2] == ("True", "Reconciled")
+    assert on_keda(_reconcile_service)[:2] == ("True", "Reconciled")
+    # On its way up again.
+    _pods(cluster, (IMAGE, "ContainerCreating"))
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+
+@pytest.mark.parametrize("why", ["ErrImagePull", "CrashLoopBackOff", "CreateContainerConfigError"])
+def test_keda_service_whose_pod_does_not_start_is_not_ready(on_keda, cluster, events, why):
+    _pods(cluster)
+    on_keda(_reconcile_service)
+    events.clear()
+
+    _pods(cluster, (IMAGE, why))
+    ready, reason, message = on_keda()
+    assert (ready, reason) == ("False", "PodCannotStart")
+    assert message == f"its pod does not start: {why}, image {IMAGE}"
+    assert [(e["type"], e["reason"], e["message"]) for e in events] == [("Warning", "PodCannotStart", message)]
+
+    # Kubernetes goes from one reason to another between two attempts, then KEDA gives up.
+    for pods in ([(IMAGE, "ImagePullBackOff")], [(IMAGE, "")], []):
+        _pods(cluster, *pods)
+        assert on_keda() == (ready, reason, message)
+    assert len(events) == 1
+
+
+def test_keda_service_is_ready_again_once_a_pod_starts(on_keda, cluster):
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    assert on_keda(_reconcile_service)[0] == "False"
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+
+def test_keda_service_forgets_a_failure_when_its_spec_changes(on_keda, cluster):
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    assert on_keda(_reconcile_service)[0] == "False"
+
+    on_keda.status["observedGeneration"] = META["generation"] - 1
+    # The controller of the Deployment has not seen the new version yet: its pods are those of before.
+    _pods(cluster, (IMAGE, "ErrImagePull"), seen=0)
+    assert on_keda(_reconcile_service)[:2] == ("True", "NotStarted")
+
+
+def test_keda_service_says_when_only_the_version_before_answers(on_keda, cluster):
+    _pods(cluster, ("ghcr.io/acme/hello:0", ""), (IMAGE, "ErrImagePull"), updated=1, available=1)
+    ready, reason, message = on_keda(_reconcile_service)
+    assert (ready, reason) == ("False", "PodCannotStart")
+    assert message.endswith(f"image {IMAGE}. The version before still answers")
+
+
+def test_keda_service_is_not_blamed_for_the_pods_of_the_version_before(on_keda, cluster):
+    _pods(cluster, ("ghcr.io/acme/hello:0", "ErrImagePull"), (IMAGE, "ContainerCreating"), updated=1)
+    assert on_keda(_reconcile_service)[:2] == ("True", "NotStarted")
+
+
+def test_keda_service_with_a_pod_that_runs_is_ready_whatever_another_does(on_keda, cluster):
+    _pods(cluster, (IMAGE, ""), (IMAGE, "CrashLoopBackOff"), available=1)
+    assert on_keda(_reconcile_service)[:2] == ("True", "Reconciled")
+
+
+def _slow_pod(cluster, *, started=None, scheduled=True, not_ready=0.0):
+    """One pod that is not ready. The times are in minutes before now."""
+
+    def ago(minutes):
+        return (datetime.now(timezone.utc) - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    _pods(cluster, (IMAGE, ""))
+    status = {"conditions": [{"type": "Ready", "status": "False", "lastTransitionTime": ago(not_ready)}]}
+    if scheduled is not True:
+        unscheduled = {"type": "PodScheduled", "status": "False", "lastTransitionTime": ago(scheduled)}
+        status["conditions"].append({**unscheduled, "message": "0/3 nodes are available: node-a is full"})
+    if started is not None:
+        status["containerStatuses"] = [{"state": {"running": {"startedAt": ago(started)}}}]
+    pod = {
+        "metadata": {"labels": {"elpio.io/service": "hello"}},
+        "spec": {"containers": [{"image": IMAGE}]},
+        "status": status,
+    }
+    cluster.seed("v1", "Pod", "hello-0", pod)
+
+
+@pytest.mark.parametrize(
+    "pod, why",
+    [
+        (
+            {"scheduled": 4, "not_ready": 4},
+            "its pod does not start: no node has taken it for more than 3 minutes",
+        ),
+        (
+            {"started": 4, "not_ready": 5},
+            "its pod is not ready: it has been running for more than 3 minutes, "
+            "and its readiness probe does not pass",
+        ),
+    ],
+)
+def test_keda_service_whose_pod_waits_too_long_is_not_ready(on_keda, cluster, pod, why):
+    _slow_pod(cluster, **pod)
+    assert on_keda() == ("False", "PodCannotStart", f"{why}, image {IMAGE}")
+
+    _pods(cluster, (IMAGE, ""), available=1)
+    assert on_keda()[:2] == ("True", "Reconciled")
+
+
+@pytest.mark.parametrize(
+    "pod",
+    [
+        {"scheduled": 2, "not_ready": 2},
+        {"started": 2, "not_ready": 2},
+        # The pull of the image took ten minutes, and the container has just started.
+        {"started": 1, "not_ready": 11},
+        # It ran for an hour, and its probe has just failed.
+        {"started": 60, "not_ready": 1},
+        # The image is still being pulled.
+        {"not_ready": 11},
+    ],
+)
+def test_keda_service_gives_its_pod_the_time_to_start(on_keda, cluster, pod):
+    _slow_pod(cluster, **pod)
+    assert on_keda()[:2] == ("True", "NotStarted")
+
+
+def test_keda_service_without_the_right_to_read_pods_is_as_before(on_keda, cluster):
+    _pods(cluster, (IMAGE, "ErrImagePull"))
+    cluster.errors["list"] = ApiException(status=403)
+    assert on_keda()[:2] == ("True", "NotStarted")
+    cluster.errors["list"] = ApiException(status=500)
+    with pytest.raises(Exception):
+        on_keda()
+
+
 @pytest.mark.parametrize("engine_name", ["knative", "keda"])
 def test_service_without_a_domain_object_has_no_domain_condition(
     monkeypatch, cluster, events, engine_name
 ):
     monkeypatch.setenv("ELPIO_ENGINE", engine_name)
-    spec = SERVICE_SPEC if engine_name == "knative" else DOMAIN_SPEC
+    spec = SERVICE_SPEC if engine_name == "knative" else {**SERVICE_SPEC, "ingress": {"host": HOST}}
     old = {"type": "DomainReady", "status": "True", "lastTransitionTime": EARLIER}
     patch = kopf.Patch()
 
     _reconcile_service(patch, status={"conditions": [old]}, spec=spec)
 
     assert set(_conditions(patch)) == {"Ready", "SpecApplied"}
+
+
+def test_keda_service_says_that_its_domain_is_not_in_https(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    patch = kopf.Patch()
+
+    _reconcile_service(patch, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)["DomainReady"]
+    assert (shown["status"], shown["reason"]) == ("False", "TlsNotSupported")
+    assert HOST in shown["message"] and "keda" in shown["message"]
+
+
+def test_keda_service_settle_tells_once_that_the_domain_is_not_in_https(monkeypatch, cluster, events):
+    # A service of an earlier version has no condition: the timer adds it, without a change of the spec.
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    first = kopf.Patch()
+    _settle_service(first, {"ready": False}, spec=DOMAIN_SPEC)
+    assert _conditions(first)["DomainReady"]["reason"] == "TlsNotSupported"
+    assert _conditions(first)["Ready"]["reason"] == "Progressing"
+    assert "ready" not in first.status
+    assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
+
+    status = {"ready": False, "url": first.status["url"], "conditions": first.status["conditions"]}
+    second = kopf.Patch()
+    _settle_service(second, status, spec=DOMAIN_SPEC)
+    assert not second.status
+    assert len(events) == 1
+
+    third = kopf.Patch()
+    _settle_service(third, status, spec={**SERVICE_SPEC, "ingress": {"host": HOST}})
+    assert set(_conditions(third)) == {"Ready"}
+    assert len(events) == 1
+
+
+def test_keda_service_that_runs_stays_ready_when_its_domain_is_not_in_https(monkeypatch, cluster, events):
+    monkeypatch.setenv("ELPIO_ENGINE", "keda")
+    monkeypatch.setattr(handlers, "_serves", lambda child: True)
+    ready = {"type": "Ready", "status": "True", "reason": "Reconciled", "lastTransitionTime": EARLIER}
+    monkeypatch.setattr(handlers, "start_condition", lambda *_: {k: ready[k] for k in ("type", "status", "reason")})
+    patch = kopf.Patch()
+
+    _settle_service(patch, {"ready": True, "conditions": [ready]}, spec=DOMAIN_SPEC)
+
+    shown = _conditions(patch)
+    assert shown["DomainReady"]["reason"] == "TlsNotSupported"
+    assert (shown["Ready"]["status"], shown["Ready"]["lastTransitionTime"]) == ("True", EARLIER)
+    assert "ready" not in patch.status
+    assert [e["reason"] for e in events] == ["DomainNotReady"]
+
+
+@pytest.mark.parametrize(
+    "engine_name, ingress, mapping, certificate, metric, url",
+    [
+        ("knative", {}, None, None, "concurrency", INSIDE),
+        ("knative", {"host": HOST}, "True", None, "concurrency", f"http://{HOST}"),
+        ("knative", {"host": HOST}, "False", None, "concurrency", INSIDE),
+        ("knative", {"host": HOST, "tls": True}, "True", "True", "concurrency", f"https://{HOST}"),
+        # Never in HTTPS before the certificate is there.
+        ("knative", {"host": HOST, "tls": True}, "True", "False", "concurrency", INSIDE),
+        # Only the interceptor wakes the service up, and no URL alone can name it to the interceptor.
+        ("keda", {}, None, None, "concurrency", None),
+        ("keda", {}, None, None, "rps", None),
+        ("keda", {"host": HOST}, None, None, "concurrency", f"http://{HOST}"),
+        ("keda", {"host": HOST, "tls": True}, None, None, "concurrency", f"http://{HOST}"),
+        # On cpu the service does not sleep, and the interceptor has no route to it.
+        ("keda", {"host": HOST}, None, None, "cpu", f"{INSIDE}:8080"),
+    ],
+)
+def test_service_shows_an_address_that_answers(
+    monkeypatch, cluster, events, engine_name, ingress, mapping, certificate, metric, url
+):
+    monkeypatch.setenv("ELPIO_ENGINE", engine_name)
+    if mapping:
+        cluster.seed(*MAPPING, _ready(mapping))
+    if certificate:
+        cluster.seed(*CERTIFICATE, _ready(certificate))
+    spec = {**SERVICE_SPEC, "ingress": ingress, "scaling": {"metric": metric}}
+    patch = kopf.Patch()
+    _reconcile_service(patch, spec=spec)
+    assert patch.status["url"] == url
+
+    # The timer corrects what an earlier version wrote, with nothing else to say.
+    status = {**patch.status, "url": "http://wrong.example.com"}
+    later = kopf.Patch()
+    _settle_service(later, status, spec=spec)
+    assert later.status == {"url": url}
+    again = kopf.Patch()
+    _settle_service(again, {**status, "url": url}, spec=spec)
+    assert not again.status
 
 
 def _settled_domain(monkeypatch, cluster, status=None):
@@ -523,7 +826,9 @@ def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, clust
     assert _conditions(first)["DomainReady"]["reason"] == "DomainAlreadyClaimed"
     assert [(e["type"], e["reason"]) for e in events] == [("Warning", "DomainNotReady")]
 
-    status = {"ready": True, "conditions": first.status["conditions"]}
+    # Its domain does not answer: the address inside the cluster does.
+    assert first.status["url"] == INSIDE
+    status = {"ready": True, "url": INSIDE, "conditions": first.status["conditions"]}
     assert not _settled_domain(monkeypatch, cluster, status).status
     assert len(events) == 1
 
@@ -535,8 +840,9 @@ def test_service_settle_follows_the_domain_of_a_ready_service(monkeypatch, clust
     assert len(events) == 1
 
     cluster.seed(*MAPPING, _ready("True"))
-    status = {"ready": True, "conditions": second.status["conditions"]}
+    status = {"ready": True, "url": INSIDE, "conditions": second.status["conditions"]}
     last = _settled_domain(monkeypatch, cluster, status)
+    assert last.status["url"] == f"https://{HOST}"
     assert _conditions(last)["DomainReady"]["status"] == "True"
     assert _conditions(last)["Ready"]["status"] == "True"
     assert [(e["type"], e["reason"]) for e in events[1:]] == [("Normal", "DomainReady")]
@@ -1085,8 +1391,8 @@ def _steps(monkeypatch, fail_on=None):
 
     def spy(verb, call):
         def run(self, *args, **kwargs):
-            body = kwargs.get("body")
-            step = (verb, self.key[1], body["metadata"]["name"] if body else kwargs["name"])
+            name = kwargs["body"]["metadata"]["name"] if verb == "apply" else kwargs["name"]
+            step = (verb, self.key[1], name)
             steps.append(step)
             if step == fail_on and not refused:
                 refused.append(step)
@@ -1694,6 +2000,16 @@ def test_function_resume_tidies_without_building_again(cluster, events):
     assert cluster.deleted == ["hello-build"]
 
 
+def test_function_leaves_a_run_that_took_the_name_of_an_old_one(cluster, events):
+    _seed_run(cluster, "hello-build")
+    _seed_run(cluster, "hello-build-1")
+    _seed_run(cluster, "hello-build-2")
+    cluster.before_delete = lambda: cluster.replace("tekton.dev/v1", "PipelineRun", "hello-build")
+    _reconcile_function(kopf.Patch())
+    assert cluster.deleted == []
+    assert ("tekton.dev/v1", "PipelineRun", "hello-build") in cluster.objects
+
+
 @pytest.mark.parametrize("verb", ["list", "merge", "delete"])
 def test_function_reconcile_records_the_build_when_cleanup_fails(cluster, events, caplog, verb):
     _seed_run(cluster, "hello-build")
@@ -1870,6 +2186,72 @@ def test_task_that_keda_cannot_watch_says_what_to_change(cluster, events):
     assert _ready_reason(patch) == "QueueNotWatched"
     assert "minReplicas" in _conditions(patch)["Ready"]["message"]
     assert events[0]["reason"] == "QueueNotWatched"
+
+
+NATS_SPEC = {**TASK_SPEC, "broker": {"type": "nats", "address": "nats:4222"}}
+
+
+def _settle_twice(spec=NATS_SPEC):
+    """Two passes of the timer: the second one finds the state that the first one wrote."""
+    patch = kopf.Patch()
+    _settle_task(patch, spec=spec)
+    _settle_task(kopf.Patch(), spec=spec, status=dict(patch.status))
+    return patch
+
+
+def test_a_nats_task_that_keda_cannot_watch_gets_one_dispatcher(cluster, events):
+    _seed_task(cluster, watched="False")
+    cluster.objects[("apps/v1", "Deployment", "hello")]["metadata"]["resourceVersion"] = "7"
+    patch = kopf.Patch()
+    _settle_task(patch, spec=NATS_SPEC)
+    assert _ready_reason(patch) == "QueueNotWatched"
+    assert "one dispatcher is started" in _conditions(patch)["Ready"]["message"]
+    assert not cluster.merged
+    _settle_task(kopf.Patch(), spec=NATS_SPEC, status=dict(patch.status))
+    assert cluster.merged == [("hello", {"metadata": {"resourceVersion": "7"}, "spec": {"replicas": 1}})]
+
+
+@pytest.mark.parametrize("watched", ["True", "Unknown"])
+def test_a_nats_task_waits_for_the_answer_of_keda(cluster, events, watched):
+    _seed_task(cluster, watched=watched)
+    _settle_twice()
+    assert not cluster.merged
+
+
+def test_a_nats_task_whose_dispatcher_runs_keeps_its_size(cluster, events):
+    _seed_task(cluster, watched="False", replicas=1)
+    _settle_twice()
+    assert not cluster.merged
+
+
+def test_a_nats_task_leaves_alone_the_deployment_of_someone_else(cluster, events):
+    _seed_task(cluster, watched="False")
+    cluster.objects[("apps/v1", "Deployment", "hello")]["metadata"]["labels"] = {}
+    _settle_twice()
+    assert not cluster.merged
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        TASK_SPEC,
+        {**NATS_SPEC, "minReplicas": 1},
+        {**NATS_SPEC, "broker": {**NATS_SPEC["broker"], "auth": {"secretName": "gone", "passwordEnv": "P"}}},
+    ],
+)
+def test_no_dispatcher_is_started_when_it_would_not_help(cluster, events, spec):
+    _seed_task(cluster, watched="False")
+    _settle_twice(spec)
+    assert not cluster.merged
+
+
+def test_a_size_that_keda_changed_meanwhile_is_kept(cluster, events):
+    _seed_task(cluster, watched="False")
+    cluster.errors["merge"] = ApiException(status=409)
+    _settle_twice()
+    cluster.errors["merge"] = ApiException(status=403)
+    with pytest.raises(kopf.TemporaryError):
+        _settle_twice()
 
 
 def _roll(cluster, image="dispatcher:2", old=1, new=1, available=1, stuck=False, seen=True):
@@ -2411,9 +2793,11 @@ def test_a_task_with_a_wrong_address_is_not_applied(cluster, events):
 # -- ElpioTenant --------------------------------------------------------------
 
 
-def _reconcile_tenant(patch, spec, status=None, meta=META):
+def _reconcile_tenant(patch, spec, status=None, meta=META, old=None):
+    """``old``: the last spec that was applied, as kopf keeps it on the resource."""
     return tenant_handlers.reconcile_tenant(
-        spec=spec, meta=meta, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY
+        spec=spec, meta=meta, name="acme", patch=patch, logger=LOG, status=status or {}, body=BODY,
+        old=None if old is None else {"spec": old},
     )
 
 
@@ -2601,6 +2985,130 @@ def test_an_error_on_a_tenant_never_quotes_the_spec_or_the_answer(
         assert " in refuse_the_secret\n" in caplog.text
     for shown in (str(failed.value), caplog.text, json.dumps([dict(patch), events])):
         assert CANARY not in shown
+
+
+FULL = {
+    "resourceQuota": {"pods": 5},
+    "limits": {},
+    "networkIsolation": True,
+    "secrets": [{"name": "registry", "data": {"a": "1"}}, {"name": "kept", "data": {}}],
+}
+BARE = {"networkIsolation": False, "secrets": [{"name": "kept", "data": {}}]}
+TAKEN_OFF = ["LimitRange elpio-limits", "NetworkPolicy elpio-isolation", "ResourceQuota elpio-quota", "Secret registry"]
+
+
+def _made(cluster, spec=FULL, uid=META["uid"]):
+    """The objects that a tenant of this spec has in the cluster."""
+    owner = {"kind": "ElpioTenant", "name": "acme", "uid": uid}
+    for obj in render_tenant("acme", TenantSpec.from_cr(spec), owner=owner):
+        cluster.objects[(obj["apiVersion"], obj["kind"], obj["metadata"]["name"])] = obj
+
+
+def _there(cluster):
+    """What ``FULL`` asks for and ``BARE`` does not, as it is in the cluster."""
+    return sorted(f"{kind} {name}" for _, kind, name in cluster.objects if f"{kind} {name}" in TAKEN_OFF)
+
+
+def test_a_change_of_the_spec_deletes_what_it_takes_off_and_nothing_else(cluster):
+    _made(cluster)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, BARE, old=FULL)
+    assert _there(cluster) == []
+    assert sorted(cluster.deleted) == ["elpio-isolation", "elpio-limits", "elpio-quota", "registry"]
+    assert patch.status["ready"] is True
+    assert _message(patch) == "namespace acme provisioned"
+
+
+@pytest.mark.parametrize(
+    "old",
+    [
+        # The operator starts again, or it is another version.
+        BARE,
+        # This change takes off something else.
+        {**BARE, "labels": {"team": "a"}},
+        # It comes back from another namespace: that one had them, and this one from before.
+        {**FULL, "namespace": "other"},
+        # Nothing tells what it takes off.
+        None,
+        {**FULL, "rbac": {"role": "root"}},
+    ],
+)
+def test_what_an_earlier_version_left_stays_and_is_named(cluster, old):
+    _made(cluster)
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, BARE, old=old)
+    assert cluster.deleted == []
+    assert _there(cluster) == TAKEN_OFF
+    assert patch.status["ready"] is True
+    assert ", ".join(TAKEN_OFF) in _message(patch)
+    assert "Without the NetworkPolicy, the other namespaces reach the pods" in _message(patch)
+
+
+def test_a_tenant_does_not_delete_an_object_of_someone_else(cluster):
+    _made(cluster, uid="someone-else")
+    for key in [key for key in cluster.objects if key[2] not in ("registry", "elpio-quota", "elpio-limits")]:
+        del cluster.objects[key]
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, BARE, old=FULL)
+    assert cluster.deleted == []
+    assert _message(patch) == "namespace acme provisioned"
+
+
+def test_a_refused_deletion_is_told_and_comes_back(cluster, events):
+    _made(cluster)
+    cluster.refused["registry"] = ApiException(status=403)
+    patch = kopf.Patch()
+    # An error: kopf keeps the spec of before, and calls again with it.
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, BARE, old=FULL)
+    assert _there(cluster) == ["Secret registry"]
+    applied = _conditions(patch)["SpecApplied"]
+    assert applied["status"] == "False"
+    assert "Secret registry, still there" in applied["message"]
+
+    cluster.refused.clear()
+    again = kopf.Patch()
+    _reconcile_tenant(again, BARE, status=dict(patch.status), old=FULL)
+    assert _there(cluster) == []
+    assert _conditions(again)["SpecApplied"]["status"] == "True"
+
+
+def test_an_object_that_a_finalizer_holds_is_not_gone(cluster, events):
+    _made(cluster)
+    cluster.objects[("v1", "Secret", "registry")]["metadata"]["finalizers"] = ["example.com/hold"]
+    patch = kopf.Patch()
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, BARE, old=FULL)
+    assert "Secret registry, still there" in _conditions(patch)["SpecApplied"]["message"]
+
+
+def test_a_service_account_of_before_stays_without_the_role(cluster):
+    _made(cluster, {"serviceAccount": "first"})
+    patch = kopf.Patch()
+    _reconcile_tenant(patch, {"serviceAccount": "second"}, old={"serviceAccount": "first"})
+    assert cluster.deleted == []
+    binding = next(o for o in cluster.applied if o["kind"] == "RoleBinding")
+    assert [s["name"] for s in binding["subjects"]] == ["second"]
+    assert "without the role of the tenant: ServiceAccount first" in _message(patch)
+
+    still = {"serviceAccount": "second", "rbac": {"serviceAccounts": ["first"]}}
+    _reconcile_tenant(patch, still, old={"serviceAccount": "second"})
+    assert _message(patch) == "namespace acme provisioned"
+
+
+def test_a_tenant_that_moves_leaves_its_first_namespace_as_it_is(cluster):
+    _made(cluster)
+    _reconcile_tenant(kopf.Patch(), {**BARE, "namespace": "other"}, old=FULL)
+    assert cluster.deleted == ["elpio-tenant-edit"]
+    assert _there(cluster) == TAKEN_OFF
+
+
+def test_kopf_keeps_the_spec_of_before_until_the_handler_succeeds():
+    """What the deletions rest on: written on the resource, and compared when the operator starts."""
+    stored = kopf.OperatorSettings().persistence.diffbase_storage
+    patch = kopf.Patch()
+    stored.store(body=kopf.Body({"metadata": {}, "spec": FULL}), patch=patch, essence={"spec": FULL})
+    assert stored.fetch(body=kopf.Body({**patch, "spec": BARE}))["spec"] == FULL
 
 
 BINDING, SPACE = ("rbac.authorization.k8s.io/v1", "RoleBinding"), ("v1", "Namespace")
@@ -2862,6 +3370,18 @@ def test_every_earlier_binding_that_resists_is_named(cluster, events):
     assert "acme/elpio-tenant-admin, acme/elpio-tenant-edit" in _message(patch)
 
 
+def test_a_binding_that_took_the_name_of_an_earlier_one_stays(cluster, events):
+    _bound(cluster, "admin")
+    cluster.before_delete = lambda: cluster.replace(*BINDING, "elpio-tenant-admin")
+    patch = kopf.Patch()
+    # It still has the owner of the one before: read again, it is not gone.
+    with pytest.raises(kopf.TemporaryError):
+        _reconcile_tenant(patch, VIEW)
+    assert cluster.deleted == []
+    assert cluster.objects[(*BINDING, "elpio-tenant-admin")]["metadata"]["uid"] == "uid-of-another"
+    assert patch.status["ready"] is False
+
+
 def test_an_earlier_binding_that_went_in_the_meantime_is_gone(cluster, monkeypatch):
     _bound(cluster, "admin")
 
@@ -2917,3 +3437,109 @@ def test_a_tenant_says_that_its_namespace_before_is_still_there(cluster, deleted
     third = kopf.Patch()
     _reconcile_tenant(third, {}, status=dict(second.status))
     assert _message(third) == "namespace acme provisioned"
+
+
+ROOT = 'container has runAsNonRoot and image will run as root (pod: "hello-1_demo(5f0c)", container: hello)'
+
+
+def _revision(cluster, *states, last="hello-00002", serving="hello-00001", seen=1, ready="False"):
+    """A Knative service, and the pod of its last revision as ``(container, state)``."""
+    for key in [key for key in cluster.objects if key[1] == "Pod"]:
+        del cluster.objects[key]
+    child = {
+        "metadata": {"generation": 1, "ownerReferences": [{"uid": META["uid"]}]},
+        "status": {
+            "observedGeneration": seen,
+            "latestCreatedRevisionName": last,
+            "latestReadyRevisionName": serving,
+            "conditions": [{"type": "Ready", "status": ready}],
+        },
+    }
+    cluster.seed("serving.knative.dev/v1", "Service", "hello", child)
+    if states:
+        pod = {
+            "metadata": {"labels": {"serving.knative.dev/revision": last}},
+            # Knative writes the digest of the image in the pod.
+            "spec": {"containers": [{"image": "ghcr.io/acme/hello@sha256:" + "a" * 64}]},
+            "status": {
+                "conditions": [
+                    {"type": "Ready", "status": "False", "lastTransitionTime": "2026-12-01T10:00:00Z"}
+                ],
+                "containerStatuses": [{"name": name, "state": state} for name, state in states],
+            },
+        }
+        cluster.seed("v1", "Pod", "hello-1", pod)
+
+
+PROXY = ("queue-proxy", {"running": {"startedAt": "2026-12-01T10:00:00Z"}})
+REFUSED = ("user-container", {"waiting": {"reason": "CreateContainerConfigError", "message": ROOT}})
+
+
+@pytest.fixture
+def on_knative(on_keda, monkeypatch):
+    monkeypatch.setenv("ELPIO_ENGINE", "knative")
+    return on_keda
+
+
+@pytest.mark.parametrize("serving, more", [(None, ""), ("hello-00001", ". The version before still answers")])
+def test_knative_service_says_why_its_last_revision_does_not_start(on_knative, cluster, events, serving, more):
+    _revision(cluster, serving=serving)
+    assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+    events.clear()
+
+    _revision(cluster, PROXY, REFUSED, serving=serving)
+    shown = on_knative()
+    assert shown == (
+        "False",
+        "PodCannotStart",
+        "its pod does not start: CreateContainerConfigError "
+        f"(container has runAsNonRoot and image will run as root), image {IMAGE}{more}",
+    )
+    assert [(e["type"], e["reason"], e["message"]) for e in events] == [("Warning", "PodCannotStart", shown[2])]
+
+    # Knative gives up, and takes the pod away.
+    _revision(cluster, serving=serving)
+    assert on_knative() == shown
+    assert len(events) == 1
+
+    _revision(cluster, serving="hello-00002", ready="True")
+    assert on_knative()[:2] == ("True", "Reconciled")
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        # Knative has not seen the change yet: its last revision is the one of before.
+        {"seen": 0},
+        # The revision works: something else is late, such as the route.
+        {"serving": "hello-00002"},
+        {"last": None},
+    ],
+)
+def test_knative_service_does_not_blame_a_pod_for_something_else(on_knative, cluster, child):
+    _revision(cluster, PROXY, REFUSED, **child)
+    assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+
+
+def test_knative_service_forgets_a_failure_when_its_spec_changes(on_knative, cluster):
+    _revision(cluster, PROXY, REFUSED)
+    assert on_knative(_reconcile_service)[1] == "PodCannotStart"
+
+    on_knative.status["observedGeneration"] = META["generation"] - 1
+    _revision(cluster, last="hello-00003")
+    assert on_knative(_reconcile_service)[:2] == ("False", "Progressing")
+    assert on_knative()[:2] == ("False", "Progressing")
+
+    _revision(cluster, last="hello-00003", serving="hello-00003", ready="True")
+    assert on_knative()[:2] == ("True", "Reconciled")
+
+
+def test_keda_service_repeats_why_kubernetes_refuses_its_container(on_keda, cluster):
+    _pods(cluster, (IMAGE, "CreateContainerConfigError"))
+    pod = cluster.objects[("v1", "Pod", "hello-0")]
+    pod["status"]["containerStatuses"][0]["state"]["waiting"]["message"] = ROOT
+    message = on_keda(_reconcile_service)[2]
+    assert message == (
+        "its pod does not start: CreateContainerConfigError "
+        f"(container has runAsNonRoot and image will run as root), image {IMAGE}"
+    )

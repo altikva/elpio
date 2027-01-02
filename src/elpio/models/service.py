@@ -217,6 +217,7 @@ class ElpioServiceSpec(BaseModel):
     scaling: Scaling = Field(default_factory=Scaling)
     ingress: Ingress = Field(default_factory=Ingress)
     serviceAccount: Optional[str] = None
+    unprivileged: bool = False
     traffic: List[TrafficTarget] = Field(default_factory=list)
 
     @field_validator("image", mode="before")

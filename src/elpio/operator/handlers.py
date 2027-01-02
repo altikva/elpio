@@ -54,6 +54,7 @@ from elpio.operator.common import (
     show_applied,
     show_not_applied,
 )
+from elpio.operator.pods import CANNOT_START, revision_condition, start_condition
 from elpio.status import condition, merge_conditions, now_rfc3339
 
 
@@ -133,7 +134,10 @@ def _issuer_problem(certificate: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 def _domain_condition(
     engine: ServingEngine, spec: ElpioServiceSpec, namespace: str
 ) -> Optional[Dict[str, Any]]:
-    """The ``DomainReady`` condition, or ``None`` for a service without a domain.
+    """The ``DomainReady`` condition, or ``None`` when there is nothing to say of a domain.
+
+    An engine that makes no object for the domain cannot serve it in HTTPS: asked to, it
+    says so here, and the service goes on in HTTP.
 
     It carries the reason and the words of Knative or cert-manager, or names the
     ``Certificate`` of someone else that takes the Secret of this one, or the issuer
@@ -143,7 +147,16 @@ def _domain_condition(
     """
     refs = engine.domain_refs(spec)
     if not refs:
-        return None
+        host = spec.ingress.host
+        if not (host and spec.ingress.tls):
+            return None
+        return condition(
+            "DomainReady",
+            False,
+            reason="TlsNotSupported",
+            message=f"{host} is not served in HTTPS: the {engine.name} engine makes no certificate. "
+            "Set ingress.tls to false, and put an ingress that has the certificate in front",
+        )
     waiting = []
     for api_version, kind, name in refs:
         ref = {"apiVersion": api_version, "kind": kind, "metadata": {"name": name, "namespace": namespace}}
@@ -169,15 +182,33 @@ def _domain_condition(
     )
 
 
-def _readiness_conditions(
-    status, ready: bool, engine_name: str, domain: Optional[Dict[str, Any]]
-) -> List[Dict[str, Any]]:
-    if ready:
-        update = condition("Ready", True, reason="Reconciled", message=f"served by the {engine_name} engine")
-    else:
-        update = condition(
-            "Ready", False, reason="Progressing", message=f"waiting for the {engine_name} child to become Ready"
+def _url(
+    engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, domain: Optional[Dict[str, Any]]
+) -> Optional[str]:
+    """The domain once it is served, in HTTPS only if it has its certificate, else the address of the engine."""
+    if domain and domain["status"] == "True":
+        return f"{'https' if spec.ingress.tls else 'http'}://{spec.ingress.host}"
+    return engine.url_for(name, namespace, spec)
+
+
+def _ready_state(
+    engine: ServingEngine, spec: ElpioServiceSpec, name: str, namespace: str, shown: Optional[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """The ``Ready`` condition, from the child of the engine and from the pods."""
+    api_version, kind = _primary_child_ref(engine, spec)
+    child = get_object(api_version, kind, name, namespace)
+    if not _serves(child):
+        stuck = revision_condition(child, namespace, str(spec.image), shown) if engine.name == "knative" else None
+        return stuck or condition(
+            "Ready", False, reason="Progressing", message=f"waiting for the {engine.name} child to become Ready"
         )
+    if engine.name == "keda":
+        # Knative tries each version once before it says that it is ready.
+        return start_condition(name, namespace, shown, engine.name)
+    return condition("Ready", True, reason="Reconciled", message=f"served by the {engine.name} engine")
+
+
+def _merged(status, update: Dict[str, Any], domain: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
     # A service that has no domain any more must not keep the old condition.
     existing = [c for c in status.get("conditions") or [] if domain or c.get("type") != "DomainReady"]
     return merge_conditions(existing, [update, domain] if domain else [update], now_rfc3339())
@@ -217,10 +248,10 @@ def _about_keda(exc: ApplyFailed, spec: ElpioServiceSpec, name: str, namespace: 
     return said
 
 
-def _shown_domain(status) -> Optional[Dict[str, Any]]:
-    """The ``DomainReady`` condition of a status, without its timestamp."""
+def _shown(status, kind: str) -> Optional[Dict[str, Any]]:
+    """The condition ``kind`` of a status, without its timestamp."""
     for cond in status.get("conditions") or []:
-        if cond.get("type") == "DomainReady":
+        if cond.get("type") == kind:
             return {key: value for key, value in cond.items() if key != "lastTransitionTime"}
     return None
 
@@ -255,16 +286,17 @@ def reconcile(spec, meta, name, namespace, patch, logger, status, body, **_):
         apply_all(objects, logger, f"{engine.name} engine", before=partial(release_secret, **mine))
         remove_stale(engine.replaceable, objects, **mine)
 
-        api_version, kind = _primary_child_ref(engine, parsed)
-        child = get_object(api_version, kind, name, namespace)
-        ready = _serves(child)
+        # What was seen of the pods of another spec says nothing of this one.
+        same = status.get("observedGeneration") == meta.get("generation")
+        state = _ready_state(engine, parsed, name, namespace, _shown(status, "Ready") if same else None)
+        ready = state["status"] == "True"
         domain = _domain_condition(engine, parsed, namespace)
 
         patch.status["engine"] = engine.name
-        patch.status["url"] = engine.url_for(name, namespace)
+        patch.status["url"] = _url(engine, parsed, name, namespace, domain)
         patch.status["observedGeneration"] = meta.get("generation")
         patch.status["ready"] = ready
-        patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
+        patch.status["conditions"] = _merged(status, state, domain)
         show_applied(patch, status)
     except ApplyFailed as exc:
         metrics.record_reconcile("ElpioService", "error", time.monotonic() - started)
@@ -300,25 +332,32 @@ def settle_service(spec, status, name, namespace, patch, logger, body, **_):
         return
     parsed = ElpioServiceSpec.from_cr(dict(spec))
     engine = get_engine()
-    api_version, kind = _primary_child_ref(engine, parsed)
-    child = get_object(api_version, kind, name, namespace)
-    ready = _serves(child)
+    before = _shown(status, "Ready")
+    state = _ready_state(engine, parsed, name, namespace, before)
+    ready = state["status"] == "True"
 
     domain = _domain_condition(engine, parsed, namespace)
-    shown = _shown_domain(status)
+    shown = _shown(status, "DomainReady")
+
+    url = _url(engine, parsed, name, namespace, domain)
+    if url != status.get("url"):
+        patch.status["url"] = url
 
     turned = ready != status.get("ready")
-    if not turned and domain == shown:
+    stuck = state["reason"] == CANNOT_START
+    started = (engine.name == "keda" or stuck) and state["reason"] != (before or {}).get("reason")
+    if not turned and not started and domain == shown:
         return
-    patch.status["conditions"] = _readiness_conditions(status, ready, engine.name, domain)
-    if turned:
+    patch.status["conditions"] = _merged(status, state, domain)
+    if turned or (started and stuck):
+        kind = _primary_child_ref(engine, parsed)[1]
         logger.info("ElpioService %s/%s child %s readiness -> %s", namespace, name, kind, ready)
         patch.status["ready"] = ready
         kopf.event(
             body,
             type="Normal" if ready else "Warning",
-            reason="Ready" if ready else "Progressing",
-            message=f"{kind} readiness -> {ready}",
+            reason="Ready" if ready else state["reason"],
+            message=state["message"] if stuck else f"{kind} readiness -> {ready}",
         )
     if domain and (shown is None or domain["status"] != shown.get("status")):
         logger.info("ElpioService %s/%s domain ready -> %s", namespace, name, domain["status"])
@@ -340,6 +379,7 @@ def on_delete(name, namespace, logger, **_):
 # Importing these modules registers their kopf handlers when the operator loads
 # this entrypoint (`kopf run -m elpio.operator.handlers`).
 from elpio.operator import (  # noqa: E402,F401
+    crds,
     function_handlers,
     task_handlers,
     tenant_handlers,

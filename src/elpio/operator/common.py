@@ -242,10 +242,12 @@ def made_by(
             yield live
 
 
-def delete_stale(api_version: str, kind: str, name: str, namespace: str, logger: Any) -> None:
+def delete_stale(api_version: str, kind: str, live: Dict[str, Any], logger: Any) -> None:
+    """Delete an object as it was read, and not another one that has its name by now."""
+    name = live["metadata"]["name"]
     with refusals_of(kind, name):
-        delete_object(api_version, kind, name, namespace)
-    logger.info("deleted %s %s/%s, no longer in the spec", kind, namespace, name)
+        delete_object(api_version, kind, live)
+    logger.info("deleted %s %s/%s, no longer in the spec", kind, live["metadata"]["namespace"], name)
 
 
 def release_secret(
@@ -264,7 +266,7 @@ def release_secret(
         name = live["metadata"]["name"]
         same_secret = (live.get("spec") or {}).get("secretName") == obj["spec"]["secretName"]
         if same_secret and name != obj["metadata"]["name"]:
-            delete_stale(api_version, kind, name, namespace, logger)
+            delete_stale(api_version, kind, live, logger)
 
 
 def remove_stale(
@@ -279,9 +281,8 @@ def remove_stale(
     wanted = {(obj["apiVersion"], obj["kind"], obj["metadata"]["name"]) for obj in objects}
     for api_version, kind in kinds:
         for live in made_by(api_version, kind, namespace, label_selector, uid):
-            name = live["metadata"]["name"]
-            if (api_version, kind, name) not in wanted:
-                delete_stale(api_version, kind, name, namespace, logger)
+            if (api_version, kind, live["metadata"]["name"]) not in wanted:
+                delete_stale(api_version, kind, live, logger)
 
 
 def refuse(exc: NameTaken, status: Any, patch: Any, body: Any) -> kopf.TemporaryError:

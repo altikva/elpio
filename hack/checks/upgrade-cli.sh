@@ -64,6 +64,35 @@ elpio delete hello
 left() { [ -z "$(kubectl get esvc,ksvc -n default -o name)" ]; }
 until_ok 60 "the service is gone" left
 note "the quickstart of the README works to the end"
+
+step "The engine stays when the command runs again"
+engine() { kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="ELPIO_ENGINE")].value}'; }
+installs() { # <what it says> <engine that it leaves> [options]
+  local said=$1 left=$2
+  shift 2
+  elpio install "$@" | tee installed.txt
+  grep -qF "$said" installed.txt || fail "elpio install $* does not say: $said"
+  [ "$(engine)" = "$left" ] || fail "elpio install $* leaves the engine $(engine), expected $left"
+}
+installs "engine changed from knative to keda" keda --engine keda
+# A setting made by hand has to stay as well.
+kubectl set env deploy/elpio-operator -n elpio-system ELPIO_CLUSTER_ISSUER=company-ca
+installs "engine keda, unchanged" keda
+kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env}' | grep -q company-ca ||
+  fail "elpio install removes a setting of the operator"
+# One that a copy of the manifests has goes with the next file that lacks it, as upgrade.md says.
+cp -R "$PRODUCT_DIR/deploy" own
+sed -i.bak 's/^          env:$/&\n            - { name: ELPIO_TENANT_ALLOWED_NAMESPACES, value: of-the-copy }/' own/operator/deployment.yaml
+rm own/operator/deployment.yaml.bak
+settings() { kubectl get deploy elpio-operator -n elpio-system -o jsonpath='{.spec.template.spec.containers[0].env}'; }
+elpio install --manifests own
+[[ "$(settings)" == *of-the-copy* ]] || fail "elpio install --manifests does not take a setting of the copy"
+elpio install
+[[ "$(settings)" != *of-the-copy* ]] || fail "a setting of a copy stays: guides/upgrade.md is wrong"
+[[ "$(settings)" == *company-ca* ]] || fail "a setting made by hand is gone"
+note "a setting of a copy of the manifests goes with the next elpio install, one made by kubectl set env stays"
+operator_runs "$VERSION"
+note "elpio install keeps the engine and the settings of the operator"
 kind delete cluster --name "$CLUSTER"
 
 step "Another cluster, for the upgrade"
@@ -106,3 +135,38 @@ kubectl patch esvc hello -n "$NS" --type merge -p "{\"spec\":{\"env\":[{\"name\"
 until_ok 180 "a change to the service goes through" answers hello / "Hello $VERSION"
 elpio status hello -n "$NS"
 note "elpio install: $OLD to $VERSION, service kept"
+
+step "The CRDs go before the service, with the operator in place"
+crds_gone() {
+  local names
+  names=$(kubectl get crd -o name) && ! grep -q 'elpio\.io' <<<"$names"
+}
+service_gone() {
+  local names
+  names=$(kubectl get ksvc -n "$NS" -o name) && [ -z "$names" ]
+}
+kubectl delete -f "$PRODUCT_DIR/deploy/crds" --wait=false
+until_ok 120 "the CRDs are gone" crds_gone
+until_ok 120 "what the service made is gone" service_gone
+note "the deletion of the CRDs ends with the operator in place"
+
+step "The operator goes first, and comes back"
+elpio install
+operator_runs "$VERSION"
+kubectl apply -n "$NS" -f - <<EOF
+apiVersion: elpio.io/v1alpha1
+kind: ElpioService
+metadata: { name: hello }
+spec:
+  image: { repository: ghcr.io/knative/helloworld-go, tag: latest }
+EOF
+until_ok 300 "the service is Ready" is esvc/hello '{.status.ready}' true
+kubectl delete deploy/elpio-operator -n elpio-system --cascade=foreground
+kubectl delete -f "$PRODUCT_DIR/deploy/crds" --wait=false
+sleep 15
+# Without this, the end of the step would prove nothing.
+if crds_gone; then fail "the CRDs went without the operator: this check is out of date"; fi
+kubectl apply -f "$PRODUCT_DIR/deploy/operator"
+until_ok 180 "the CRDs are gone" crds_gone
+until_ok 120 "what the service made is gone" service_gone
+note "an operator that is put back ends the deletion of the CRDs"

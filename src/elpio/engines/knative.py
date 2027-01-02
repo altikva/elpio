@@ -23,6 +23,7 @@ from elpio.engines.base import (
     container_env,
     container_env_from,
     container_resources,
+    container_security,
     external_secret,
 )
 from elpio.models.service import ElpioServiceSpec, TrafficTarget
@@ -82,6 +83,7 @@ class KnativeEngine(ServingEngine):
         if spec.envFrom:
             container["envFrom"] = [container_env_from(f) for f in spec.envFrom]
         container.update(container_resources(spec))
+        container.update(container_security(spec))
         if spec.readinessProbe:
             probe: Dict[str, Any] = {
                 "httpGet": {"path": spec.readinessProbe.path, "port": spec.port}
@@ -175,9 +177,8 @@ class KnativeEngine(ServingEngine):
                 o["metadata"]["ownerReferences"] = [owner]
         return objects
 
-    def url_for(self, name: str, namespace: str) -> str:
-        # The authoritative URL comes from the KnativeService status; this is a
-        # cluster-local fallback for status before the route is provisioned.
+    def url_for(self, name: str, namespace: str, spec: ElpioServiceSpec) -> Optional[str]:
+        # For the pods of the cluster. It wakes the service up too.
         return f"http://{name}.{namespace}.svc.cluster.local"
 
     def entrances(self) -> Tuple[str, ...]:

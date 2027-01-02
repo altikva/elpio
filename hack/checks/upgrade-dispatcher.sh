@@ -331,3 +331,7 @@ wait "$one" || bad=1
 wait "$zero" || bad=1
 [ "$bad" = 0 ] || fail "a step failed, see above"
 note "a dispatcher that does not start is reported, at one replica and from zero, and going back works"
+
+# On clusters of its own, once this one is no longer needed.
+kind delete cluster --name "$CLUSTER"
+PRODUCT_DIR="$product" bash "$(dirname "$0")/nats-at-zero.sh"

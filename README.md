@@ -14,7 +14,7 @@ Elpio is an [Altikva](https://altikva.com) open-source product, released under t
 License 2.0. The name is a coined mark rooted in Greek *elpis* ("hope") — part of the Altikva
 family lineage *ha-tikva* (Hebrew) → *Spero* (Latin) → *Elpio*.
 
-> **Status: alpha (v0.3.6).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
+> **Status: alpha (v0.3.7).** All four reconcilers ship: `ElpioService` (Knative/KEDA serving),
 > `ElpioFunction` (Tekton + Buildpacks), `ElpioTask` (KEDA + broker), and `ElpioTenant` (namespace,
 > RBAC, quotas, network isolation). Alongside them: OIDC auth, an admission webhook, a multi-cluster
 > management API, a Helm chart, and CI. The operator emits Prometheus metrics and Kubernetes Events,
@@ -71,13 +71,17 @@ Each `ElpioService` also supports:
   `externalSecrets` synced from an external store via the External Secrets Operator (0.16 or
   later), so nothing sensitive lives inline in the spec. A running pod keeps the value it started
   with: a changed secret is read by the next pod.
-- **Custom domains + automatic TLS** — set `ingress.host` (and `ingress.tls: true`) to get a
+- **Custom domains + automatic TLS (Knative engine)**: set `ingress.host` (and `ingress.tls: true`) to get a
   Knative `DomainMapping` plus a cert-manager `Certificate` for the host. The cluster needs a
   `ClusterIssuer` named `letsencrypt`, or [the one that you name](#choosing-the-certificate-issuer),
   and Knative must be allowed to claim the domain: set
   `autocreate-cluster-domain-claims: "true"` in the `config-network` ConfigMap, or create a
   `ClusterDomainClaim` for each host. The `DomainReady` condition of the service tells whether
   the domain is served and, when it is not, why; `Ready` is about the service itself.
+- **Custom domains (KEDA engine)**: the interceptor answers for `ingress.host` in HTTP only. Elpio
+  makes no certificate with this engine: with `ingress.tls: true`, `DomainReady` is `False` with the
+  reason `TlsNotSupported`, and the service goes on in HTTP. For HTTPS, leave `ingress.tls` out and put
+  in front of the interceptor an ingress that has the certificate and keeps the `Host` header.
 - **Traffic splitting** — pin `traffic` percentages across named revisions (Knative engine).
 
 ```yaml
@@ -174,6 +178,25 @@ To go back:
 
 The service keeps the same `ScaledObject` during the change: only what it measures is replaced.
 
+### Copies on different nodes
+
+To keep a service answering when a node is lost, set `scaling.minScale` to 2 or more. Elpio adds no
+placement rule of its own, since a preference for different nodes is already there:
+
+- **Knative engine:** from Knative 1.15.0, each revision prefers nodes that do not run it yet. This is
+  the default of `default-affinity-type` in the ConfigMap `config-deployment` of `knative-serving`. An
+  administrator can turn it off, and an older Knative does not have it.
+- **Both engines:** the default scheduler of Kubernetes prefers to spread the pods of a Deployment over
+  the nodes and the zones.
+
+It is a preference, not a guarantee: two copies can share a node, for example when the other nodes are
+full. Pods that run are not moved when a node comes back. To see where the copies are:
+
+```bash
+kubectl get pods -o wide -l serving.knative.dev/service=hello   # Knative engine
+kubectl get pods -o wide -l elpio.io/service=hello              # KEDA engine
+```
+
 ### HTTP add-on in another namespace (KEDA engine)
 
 KEDA asks the HTTP add-on for the load of a service at the address that the add-on's chart gives it in
@@ -194,6 +217,10 @@ others may work and have not been tried.
 | Tekton Pipelines | 1.18 | |
 | cert-manager | 1.22 | |
 | External Secrets Operator | 2.14, 3.0 | 0.16 or later |
+
+An engine or an add-on can be installed while the operator runs, with no restart. The operator remembers
+for ten seconds that a kind is absent, so it can take that long to see the new one. A service that was
+refused because of it is tried again every minute.
 
 ## Changes made by hand
 
@@ -220,6 +247,29 @@ cluster refused, while `Ready` still tells whether what runs does. Because every
 can run the bundled in-cluster [Spero](https://github.com/altikva/spero) supervisor with
 `--set spero.enabled=true` on the Helm chart.
 
+## Is my image good?
+
+The `REASON` that `elpio status` shows, from the `Ready` condition, tells what is known of the image:
+
+| Reason | `READY` | Meaning |
+|--------|---------|---------|
+| `NotStarted` | `true` | KEDA engine only: a request can wake the service, but no pod has started since the last change of the spec |
+| `Reconciled` | `true` | a pod of this version has started; the service can be asleep since |
+| `PodCannotStart` | `false` | its pod does not start: the message has the reason of Kubernetes and the image. It ends by itself when a pod starts, or when the spec changes |
+
+**`kubectl wait --for=condition=Ready` does not prove the image with the KEDA engine**: nothing starts a pod
+before the first request. To prove a new version, send it a request, then look at `elpio status`. The
+state follows within 15 seconds. With Knative, each version is started once before the service is ready:
+of the image, the state says `Progressing` while it starts, then `Reconciled` or `PodCannotStart`, and never
+`NotStarted`.
+
+`PodCannotStart` shows at once when Kubernetes reports an error of the container, such as an image that does not
+exist. It takes three minutes when no node takes the pod, or when the pod runs and its readiness probe does not
+pass. A service that needs longer to start has it in the meantime, and it ends when the pod is ready. It is the
+same on a cluster that adds nodes on demand, when the new node takes more than three minutes to arrive.
+To know more, describe the pods: `kubectl describe pods -l elpio.io/service=<name>` with the KEDA engine,
+`kubectl describe pods -l serving.knative.dev/service=<name>` with Knative.
+
 ## Security
 
 A few install-time knobs harden a deployment:
@@ -228,6 +278,11 @@ A few install-time knobs harden a deployment:
   example, `ghcr.io/altikva,registry.mycorp.io`) so the admission webhook only admits images
   from registries you trust. Leaving it empty accepts images from any registry, which is the
   default for the base install.
+- **Run a service without privileges.** With `unprivileged: true` in its spec, the container runs as a
+  user other than root, has no Linux capability, cannot gain privileges, and uses the default seccomp
+  profile of the runtime. It is off by default, since an image that runs as root does not start this
+  way: the service then shows `PodCannotStart` with the reason of Kubernetes. The image has to name its
+  user by a number, such as `USER 65532`: Kubernetes refuses a name, which it cannot check.
 - **Tighten admission further.** Opt in to `ELPIO_BAN_LATEST=1` to reject mutable `:latest` image
   tags, and `ELPIO_REQUIRE_REQUESTS=1` to require CPU/memory requests on every service.
 - **Admission webhook needs cert-manager.** The webhook serves over TLS, so the cluster must
@@ -244,15 +299,21 @@ A few install-time knobs harden a deployment:
 
 ## Quickstart
 
+New to it? [From an empty cluster to the first answer](https://github.com/altikva/elpio/blob/main/guides/getting-started.md)
+installs an engine and Elpio, sends the first request, then sets up HTTPS. See also how to
+[upgrade and go back](https://github.com/altikva/elpio/blob/main/guides/upgrade.md) and how to
+[uninstall](https://github.com/altikva/elpio/blob/main/guides/uninstall.md).
+
 ```bash
 pip install elpio                  # the elpio CLI
 
 # point kubectl at any cluster (kind, minikube, GKE, EKS, ...) that has a
 # serving engine installed — Knative Serving (default) or KEDA.
-elpio install                      # applies the CRDs + operator
+elpio install                      # applies the CRDs + operator, for Knative the first time
+                                   # with KEDA: elpio install --engine keda
 elpio deploy -f hello.yaml         # the ElpioService shown above
 elpio services                     # list ElpioServices
-elpio status hello                 # readiness, conditions, URL
+elpio status hello                 # readiness, its reason, URL
 elpio logs hello                   # logs of its running pods: none before it is
                                    # reconciled, or once scaled to zero
 elpio rollback hello               # back to the previous revision (Knative engine)
@@ -313,6 +374,13 @@ tenant.
 As long as one of these bindings is there, even held by a finalizer, it gives its role: the tenant is not ready,
 with the reason `EarlierRoleBinding`, and its state names it. Elpio tries again, and leaves the finalizer alone.
 
+A change of the spec also deletes what it takes off: a `Secret`, the quota, the limits, or the `NetworkPolicy` when
+`networkIsolation` becomes `false`, which opens the namespace. Only an object that the tenant made goes. One that was
+already out of the spec before the change stays, such as what a version up to 0.3.6 left: the state of the tenant
+names it. So does one that a spec added without ever being applied in full, and that the next one takes off. An
+earlier `serviceAccount` always stays, without the role of the tenant, for the pods that use it. **A pod that still
+uses a `Secret` that is deleted can no longer start**: first change what uses it, then take it off `secrets`.
+
 A member with the `admin` role can give rights to others. Those `RoleBindings` are not from Elpio, and stay when
 the role of the tenant goes down. Read all of them after such a change:
 `kubectl get rolebindings -n <namespace> -o wide`.
@@ -348,7 +416,11 @@ can watch the queue and its dispatcher stays up; otherwise its `Ready` condition
 address is not accepted: use a host name. **NATS** needs the HTTP monitoring endpoint of the server
 too, since KEDA reads the stream there: port 8222 of the same host, unless `broker.monitoringAddress`
 says otherwise. Set `broker.stream` when the stream is not named like the queue, and `broker.account`
-when the server configures accounts.
+when the server configures accounts. KEDA reads a consumer named `<queue>-workers`, which the dispatcher
+creates: a task at zero starts one dispatcher for that, then goes back to zero. If the consumer is deleted, a
+task at rest creates it again by itself. A dispatcher that runs receives nothing more, until
+`kubectl rollout restart deployment/<task>`. In both cases the new consumer receives all that the stream still
+holds, messages already handled included: the service that handles them must accept one twice.
 
 **Credentials and TLS** come from Secrets of the task's namespace
 ([example](https://github.com/altikva/elpio/blob/main/examples/task-secure-broker.yaml)):
@@ -432,7 +504,7 @@ src/elpio/
   tenant.py    ElpioTenant rendering (namespace, RBAC, quotas, NetworkPolicy)
   cli.py       the `elpio` command
 deploy/        CRDs + operator manifests (+ Helm chart, optional Spero)
-docs/          architecture & guides
+guides/        first steps, upgrade, uninstall
 ```
 
 ## License

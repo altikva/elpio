@@ -8,9 +8,14 @@
 # Description: Tasks on real Redis, RabbitMQ and NATS servers: open, with a
 #              password, over TLS, at zero and at one replica, and misconfigured.
 set -euo pipefail
+
+# The oldest and the newest KEDA that the README names: a missing queue is not told the same way.
+if [ -z "${KEDA_VERSION:-}" ]; then
+  for version in 2.15.1 2.21.2; do KEDA_VERSION=$version bash "$0"; done
+  exit 0
+fi
 . "$(dirname "$0")/lib.sh"
 
-export KEDA_VERSION="${KEDA_VERSION:-2.15.1}"
 KINDS="redis rabbitmq nats"
 MODES="open auth tls"
 # Made up for this run. The odd one cannot go in a URL.
@@ -211,8 +216,9 @@ for kind in $KINDS; do
 done
 for kind in $KINDS; do
   for mode in $MODES; do
-    until_ok 120 "$kind $mode: ready at zero" says "zero-$kind-$mode" Reconciled
-    until_ok 60 "$kind $mode: no dispatcher before a message" at_rest "zero-$kind-$mode"
+    # On NATS a first dispatcher creates the consumer, then KEDA stops it.
+    until_ok 240 "$kind $mode: ready at zero" says "zero-$kind-$mode" Reconciled
+    until_ok 180 "$kind $mode: no dispatcher before a message" at_rest "zero-$kind-$mode"
     queues "$kind" "$mode" "zero-$kind-$mode"
   done
 done
